@@ -26,8 +26,16 @@ jobs:
       - name: Build frontend and OpenCode plugin
         shell: powershell
         run: |
-          Push-Location plugins\opencode-tamumux; npm run build; Pop-Location
-          Push-Location desktop\frontend; npm ci; npm run build; Pop-Location
+          Push-Location plugins\opencode-tamumux
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+          Push-Location desktop\frontend
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
       - name: Install Inno Setup
         shell: powershell
         run: choco install innosetup -y --no-progress
@@ -173,7 +181,7 @@ jobs:
           fi
       - name: Build signing helper
         if: steps.gate.outputs.configured == 'true'
-        run: go build -o dist/tamumux-updater ./cmd/tamumux-updater
+        run: go build -o "${RUNNER_TEMP}/tamumux-updater" ./cmd/tamumux-updater
       - name: Write and sign release manifest
         if: steps.gate.outputs.configured == 'true'
         env:
@@ -227,12 +235,13 @@ jobs:
           (dist / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
           PY
           TAMUMUX_RELEASE_ED25519_PRIVATE_KEY="${RELEASE_ED25519_PRIVATE_KEY}" \
-            ./dist/tamumux-updater --sign-manifest dist/release-manifest.json --out dist/release-manifest.json
+            "${RUNNER_TEMP}/tamumux-updater" --sign-manifest dist/release-manifest.json --out dist/release-manifest.json
       - name: Generate SHA256SUMS.txt
         if: steps.gate.outputs.configured == 'true'
         run: |
+          rm -f dist/SHA256SUMS-*.txt
           cd dist
-          sha256sum * | grep -v ' SHA256SUMS' | grep -v tamumux-updater > SHA256SUMS.txt
+          sha256sum * | grep -v ' SHA256SUMS' > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Publish GitHub Release
         if: steps.gate.outputs.configured == 'true'
@@ -240,13 +249,20 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VERSION="${GITHUB_REF_NAME}"
-          NOTES="TamuMux ${VERSION}
+          cat > "${RUNNER_TEMP}/release-notes.md" <<EOF
+          ## TamuMux ${VERSION}
 
-          Signed release manifest: release-manifest.json
-          Verify SHA256SUMS.txt before installing.
-          Repository: ${{ github.repository }}
-          "
-          gh release create "$VERSION" dist/* --repo "${{ github.repository }}" --title "TamuMux ${VERSION}" --notes "$NOTES"
+          Per-user local TAMU gateway, CLI, TUI, and desktop app for Windows, macOS (arm64), and Linux (amd64).
+
+          ### Verification
+          - Signed release manifest: \`release-manifest.json\`
+          - Checksums: verify \`SHA256SUMS.txt\` before installing.
+          - Repository: ${GITHUB_REPOSITORY}
+          EOF
+          gh release create "$VERSION" dist/* \
+            --repo "${{ github.repository }}" \
+            --title "TamuMux ${VERSION}" \
+            --notes-file "${RUNNER_TEMP}/release-notes.md"
       - name: Unsigned development notice
         if: steps.gate.outputs.configured != 'true'
         run: |
