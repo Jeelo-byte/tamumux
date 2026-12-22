@@ -34,6 +34,8 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/frontend/package-lock.json
 
       - name: Check formatting
         shell: bash
@@ -44,6 +46,21 @@ jobs:
             echo "$unformatted"
             exit 1
           fi
+
+      - name: Desktop frontend checks
+        shell: bash
+        run: |
+          cd desktop/frontend
+          npm ci
+          npm run build
+          npm test
+
+      - name: Plugin build and tests
+        shell: bash
+        working-directory: plugins/opencode-tamumux
+        run: |
+          npm run build
+          npm test
 
       - name: Vet
         run: go vet ./...
@@ -63,18 +80,3 @@ jobs:
               go build -o "${RUNNER_TEMP}/tamumux-build-check" "$pkg"
             fi
           done
-
-      - name: Plugin build and tests
-        shell: bash
-        working-directory: plugins/opencode-tamumux
-        run: |
-          npm run build
-          npm test
-
-      - name: Desktop frontend checks
-        shell: bash
-        run: |
-          cd desktop/frontend
-          npm ci
-          npm run build
-          npm test
