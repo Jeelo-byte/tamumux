@@ -125,9 +125,15 @@ EOF
 fi
 codesign --verify --deep --strict "$APP"
 
+DMG_STAGE="$DIST/dmgroot"
+rm -rf "$DMG_STAGE"
+mkdir -p "$DMG_STAGE"
+ditto "$APP" "$DMG_STAGE/TamuMux.app"
+ln -s /Applications "$DMG_STAGE/Applications"
+
 DMG="$OUT/TamuMux-${VERSION}-macos-arm64.dmg"
 rm -f "$DMG"
-hdiutil create -volname "TamuMux" -srcfolder "$APP" -ov -format UDZO "$DMG"
+hdiutil create -volname "TamuMux" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG"
 
 PKG_ROOT="$DIST/pkgroot"
 rm -rf "$PKG_ROOT"

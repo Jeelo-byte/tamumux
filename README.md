@@ -71,7 +71,7 @@ flowchart LR
 
 ### 1. Install
 - **Windows x64**: Run `TamuMux-Setup-<version>-windows-amd64.exe` (per-user install to `%LOCALAPPDATA%\Programs\TamuMux`, Start Menu shortcuts, optional PATH & login startup) or extract the portable `.zip`.
-- **macOS arm64**: Open `TamuMux-<version>-macos-arm64.dmg` (drag `TamuMux.app` to Applications), run `.pkg`, or extract the CLI `.tar.gz`.
+- **macOS arm64**: Open `TamuMux-<version>-macos-arm64.dmg` (drag `TamuMux.app` to `Applications`), run `.pkg`, or extract the CLI `.tar.gz`. For ad-hoc-signed (unnotarized) builds downloaded via a browser, clear quarantine once before opening: `xattr -dr com.apple.quarantine /Applications/TamuMux.app` (or allow in **System Settings → Privacy & Security → Open Anyway**).
 - **Linux x64**: Install `tamumux_<version>_amd64.deb`, use the AppDir/AppImage bundle, or extract the headless CLI `.tar.gz`.
 
 ### 2. Configure & Connect OpenCode (Terminal-Only Example)

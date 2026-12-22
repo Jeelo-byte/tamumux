@@ -252,7 +252,17 @@ jobs:
           cat > "${RUNNER_TEMP}/release-notes.md" <<EOF
           ## TamuMux ${VERSION}
 
-          Per-user local TAMU gateway, CLI, TUI, and desktop app for Windows, macOS (arm64), and Linux (amd64).
+          Per-user local TAMU gateway, CLI, TUI, and desktop app for Windows (amd64), macOS (arm64), and Linux (amd64).
+
+          ### Install
+          - **Windows (amd64):** Run \`TamuMux-Setup-${VERSION#v}-windows-amd64.exe\` (or extract the portable \`.zip\`). If Windows SmartScreen warns about an unrecognized publisher, click **More info → Run anyway**.
+          - **macOS (arm64):** Open \`TamuMux-${VERSION#v}-macos-arm64.dmg\` and drag **TamuMux** into **Applications** (or install the \`.pkg\`). Because macOS builds are currently ad-hoc signed rather than Apple-notarized, clear the browser quarantine flag before first launch:
+            \`\`\`bash
+            xattr -dr com.apple.quarantine /Applications/TamuMux.app
+            open /Applications/TamuMux.app
+            \`\`\`
+            *(Or open it once, then allow it under **System Settings → Privacy & Security → Open Anyway**.)*
+          - **Linux (amd64):** Install \`tamumux_${VERSION#v}_amd64.deb\`, or extract the AppDir / headless CLI \`.tar.gz\`.
 
           ### Verification
           - Signed release manifest: \`release-manifest.json\`
