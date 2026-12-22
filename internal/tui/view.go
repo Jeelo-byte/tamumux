@@ -1,0 +1,331 @@
+package tui
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+
+	"github.com/jeelo-byte/tamumux/internal/api"
+)
+
+type row struct {
+	text, detail string
+	payload      any
+}
+
+func (m *Model) filteredRows() []row {
+	rows := m.rows()
+	query := strings.ToLower(strings.TrimSpace(m.search))
+	if query == "" {
+		return rows
+	}
+	var visible []row
+	for _, r := range rows {
+		if strings.Contains(strings.ToLower(r.text+" "+r.detail), query) {
+			visible = append(visible, r)
+		}
+	}
+	return visible
+}
+
+func (m *Model) rows() []row {
+	if m.offline {
+		return nil
+	}
+	var rows []row
+	switch m.view {
+	case Overview:
+		for _, bucket := range m.data.status.Buckets {
+			rows = append(rows, budgetRow(bucket))
+		}
+	case Keys:
+		for _, account := range m.data.accounts {
+			state := "PAUSED"
+			if account.Enabled {
+				state = "ACTIVE"
+			}
+			rows = append(rows, row{
+				text:   fmt.Sprintf("[%s] %s  •  %s  •  priority %d", state, account.Name, account.BudgetBucketID, account.Priority),
+				detail: account.ID + " " + account.OwnerID, payload: account})
+			for _, cred := range m.data.keys {
+				if cred.AccountID != account.ID {
+					continue
+				}
+				rows = append(rows, credentialRow(cred))
+			}
+		}
+		for _, cred := range m.data.keys {
+			found := false
+			for _, account := range m.data.accounts {
+				if cred.AccountID == account.ID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				rows = append(rows, credentialRow(cred))
+			}
+		}
+	case Models:
+		for _, model := range m.data.models {
+			flags := []string{string(model.BucketKey)}
+			if model.Stale {
+				flags = append(flags, "STALE")
+			}
+			if !model.HasKnownPrice {
+				flags = append(flags, "UNPRICED")
+			}
+			if model.SupportsStreaming {
+				flags = append(flags, "stream")
+			}
+			if model.SupportsTools {
+				flags = append(flags, "tools")
+			}
+			rows = append(rows, row{text: model.ID + "  [" + strings.Join(flags, " · ") + "]", payload: model})
+		}
+	case Usage:
+		for _, bucket := range m.data.usage.Buckets {
+			rows = append(rows, budgetRow(bucket))
+		}
+		for _, item := range m.data.usage.ByModel {
+			rows = append(rows, row{text: fmt.Sprintf("%s  %d requests  %s  %d unknown  %d ms avg",
+				item.Label, item.Requests, api.FormatMicroUSD(item.KnownCostMicroUSD), item.UnknownCostCount, item.AvgLatencyMs)})
+		}
+	case Events:
+		for _, ev := range m.live {
+			line := fmt.Sprintf("%s  %s  %s", ev.Timestamp.Local().Format("15:04:05"), ev.Type, ev.Summary)
+			rows = append(rows, row{text: line, detail: line})
+		}
+		for _, ev := range m.data.events {
+			line := fmt.Sprintf("%s  [%s] %s  %s", ev.Timestamp.Local().Format("15:04:05"), strings.ToUpper(ev.Level), ev.Category, ev.MessageRedacted)
+			rows = append(rows, row{text: line, detail: line + "\n" + ev.ReasonCode + " " + ev.LocalRequestID})
+		}
+	case Integrations:
+		for _, item := range m.data.clients {
+			state := "SETUP"
+			if item.Configured {
+				state = "CONFIGURED"
+			}
+			if item.Limitation != "" {
+				state = "WARN"
+			}
+			if item.ClientTrafficSeen {
+				state = "TRAFFIC SEEN"
+			}
+			rows = append(rows, row{text: fmt.Sprintf("[%s] %s  %s", state, item.Name, item.Version),
+				detail: integrationDetails(item), payload: item})
+		}
+	}
+	return rows
+}
+
+func credentialRow(cred api.Credential) row {
+	state := strings.ToUpper(string(cred.State))
+	if !cred.Enabled {
+		state = "DISABLED"
+	}
+	if state == "" && cred.Enabled {
+		state = "ACTIVE"
+	}
+	last := "unused"
+	if cred.LastUsedAt != nil {
+		last = cred.LastUsedAt.Local().Format("Jan 02 15:04")
+	}
+	return row{text: fmt.Sprintf("  [%s] %s  •  priority %d  •  %s", state, cred.Alias, cred.Priority, last),
+		detail: fmt.Sprintf("Key %s\nID: %s\nAccount: %s\nState: [%s]\nLast use: %s", cred.Alias, cred.ID, cred.AccountID, state, last), payload: cred}
+}
+
+func budgetRow(status api.BucketStatus) row {
+	state := "ACTIVE"
+	switch {
+	case status.Bucket.ExhaustedUntil != nil && status.Bucket.ExhaustedUntil.After(time.Now()), status.HardStopped:
+		state = "EXHAUSTED"
+	case status.WarningTriggered, status.HasUnknownCosts:
+		state = "WARN"
+	}
+	balance := "remaining unknown"
+	if status.ProjectedRemainingMicroUSD != nil {
+		balance = api.FormatMicroUSD(*status.ProjectedRemainingMicroUSD) + " projected"
+	}
+	reset := ""
+	if !status.ResetAt.IsZero() {
+		d := max(0, time.Until(status.ResetAt)).Round(time.Minute)
+		reset = "  reset " + d.String()
+	}
+	return row{text: fmt.Sprintf("[%s] %s  %s / %s  %s%s", state, status.Bucket.Name,
+		api.FormatMicroUSD(status.LocalSpendWindowMicroUSD), api.FormatMicroUSD(status.Bucket.DailyLimitMicroUSD), balance, reset),
+		detail: status.Bucket.ID + " " + status.EvidenceLabel + " " + status.CoverageLabel, payload: status}
+}
+
+var footer = [...]string{
+	"b snapshot · s stop · r rotate key · l show local key",
+	"n account · a key · x replace · e edit · t test · p pause · d remove · r rotate",
+	"Enter simulate · r refresh models · s change strategy",
+	"t today · m month · d 30 days · b snapshot",
+	"Enter details · / filter",
+	"i connect · p preview · v verify · d disconnect",
+	"c check · a apply · b rollback",
+}
+
+func (m *Model) View() string {
+	width, height := max(1, m.size.Width), max(1, m.size.Height)
+	running := "[OFFLINE]"
+	if !m.offline {
+		running = "[ACTIVE]"
+	}
+	heading := "TamuMux  " + running
+	if m.data.status.Profile != "" {
+		heading += "  " + m.data.status.Profile
+	}
+	var tabs []string
+	for i, label := range tabNames {
+		if View(i) == m.view {
+			label = "[" + label + "]"
+		}
+		tabs = append(tabs, label)
+	}
+	body := m.body(max(1, height-6))
+	content := append([]string{heading, strings.Join(tabs, "  "), ""}, body...)
+	for len(content) < height-3 {
+		content = append(content, "")
+	}
+	if len(content) > max(0, height-3) {
+		content = content[:max(0, height-3)]
+	}
+	feedback := m.feedback
+	if m.searching {
+		feedback = "/ " + m.search + "_"
+	} else if m.search != "" {
+		feedback = "Filter: " + m.search
+	}
+	controls := footer[m.view]
+	if m.offline {
+		controls = "Enter or s start service"
+	}
+	if m.detail != "" {
+		controls = "↑/↓ or j/k scroll · Esc close"
+	}
+	content = append(content, feedback, controls, "Tab switch view · ↑/↓ or j/k move · / search · ? help · q quit")
+	if len(content) > height {
+		content = content[:height]
+	}
+	for i, line := range content {
+		content[i] = ansi.Truncate(terminalText(line), width, "…")
+	}
+	if len(content) > 0 && os.Getenv("NO_COLOR") == "" {
+		content[0] = lipgloss.NewStyle().Bold(true).Render(content[0])
+	}
+	return strings.Join(content, "\n")
+}
+
+func terminalText(value string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, ansi.Strip(value))
+}
+
+func (m *Model) body(height int) []string {
+	switch {
+	case m.dialog != nil:
+		lines := append([]string{m.dialog.title, ""}, strings.Split(m.dialog.warning, "\n")...)
+		return append(lines, "", "Enter or y confirm · Esc or n cancel")
+	case m.form != nil:
+		lines := []string{m.form.title, ""}
+		for i, f := range m.form.fields {
+			cursor := "  "
+			if i == m.form.selected {
+				cursor = "› "
+			}
+			value := f.value
+			if f.masked {
+				value = strings.Repeat("•", len([]rune(value)))
+			}
+			lines = append(lines, cursor+f.label+": "+value)
+		}
+		return append(lines, "", "Tab next field · Enter continue/save · Ctrl+U clear · Esc cancel")
+	case m.showHelp:
+		return []string{"Keyboard shortcuts", "", "Tab / Shift+Tab   Next / previous view",
+			"↑ / ↓ or k / j    Move selection", "Enter            Open or run selected action",
+			"/                Filter the current list", "Esc              Close dialog or clear filter",
+			"F5               Refresh the current view", "?                Toggle help", "q / Ctrl+C       Quit", "",
+			footer[m.view]}
+	case m.detail != "":
+		lines := strings.Split(m.detail, "\n")
+		return lines[min(m.detailOffset, len(lines)-1):]
+	case m.offline:
+		return []string{"Local service is stopped or unavailable.", "", "Press Enter or s to start tamumuxd."}
+	}
+	var header []string
+	empty := "No entries available."
+	switch m.view {
+	case Overview:
+		header = []string{m.data.status.InferenceURL,
+			fmt.Sprintf("%d active requests  •  %d accounts  •  %d keys", m.data.status.ActiveInFlight,
+				m.data.status.AccountsCount, m.data.status.CredentialsCount)}
+		if m.data.status.LastRouteModel != "" {
+			header = append(header, "Last route: "+m.data.status.LastRouteModel+"  "+m.data.status.LastRouteReason)
+		}
+		empty = "No budget buckets available."
+	case Keys:
+		header = []string{"Accounts and keys"}
+		empty = "No accounts yet. Press n to add an account."
+	case Models:
+		header = []string{"Models and routing  •  " + string(m.data.routing.DefaultStrategy)}
+		empty = "No cached models. Press r to refresh discovery."
+	case Usage:
+		r := m.data.usage
+		header = []string{fmt.Sprintf("Usage (%s)  •  %d requests  •  %d failures", m.usageRange, r.TotalRequests, r.TotalFailures),
+			fmt.Sprintf("Estimated local cost %s  •  %d unknown  •  %s", api.FormatMicroUSD(r.KnownCostMicroUSD), r.UnknownCostCount, r.CoverageLabel),
+			fmt.Sprintf("Tokens  input %d  output %d  cached %d  reasoning %d", r.InputTokens, r.OutputTokens, r.CachedTokens, r.ReasoningTokens)}
+		empty = "No recorded usage."
+	case Events:
+		header = []string{"Live events and recent activity"}
+		empty = "No events yet."
+	case Integrations:
+		header = []string{"Local client connections"}
+	case Updates:
+		lines := []string{"Installed version: " + m.data.status.Version}
+		if m.update == nil {
+			return append(lines, "Press c to check for updates.")
+		}
+		if m.update.LatestVersion != "" {
+			lines = append(lines, "Latest version: "+m.update.LatestVersion)
+		}
+		if m.update.Diagnostic != "" {
+			lines = append(lines, m.update.Diagnostic)
+		}
+		if m.update.CanRollback {
+			lines = append(lines, "Rollback available: "+m.update.RollbackVersion)
+		}
+		if m.update.ReleaseNotes != "" {
+			lines = append(lines, strings.Split(m.update.ReleaseNotes, "\n")...)
+		}
+		return lines
+	}
+	rows := m.filteredRows()
+	if len(rows) == 0 {
+		if m.search != "" {
+			empty = "No matches."
+		}
+		return append(header, "", empty)
+	}
+	room := max(1, height-len(header)-1)
+	start := max(0, m.selection-room+1)
+	lines := append(header, "")
+	for i := start; i < len(rows) && i < start+room; i++ {
+		marker := "  "
+		if i == m.selection {
+			marker = "› "
+		}
+		lines = append(lines, marker+rows[i].text)
+	}
+	return lines
+}

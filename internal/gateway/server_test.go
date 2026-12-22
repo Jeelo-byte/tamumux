@@ -1,0 +1,256 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jeelo-byte/tamumux/internal/api"
+	"github.com/jeelo-byte/tamumux/internal/mocktamu"
+)
+
+func TestListenCollision(t *testing.T) {
+	l, err := Listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	a := l.Addr().(*net.TCPAddr)
+	if a.IP.String() != "127.0.0.1" {
+		t.Fatal(a)
+	}
+	if l2, err := Listen(a.Port); err == nil {
+		l2.Close()
+		t.Fatal("duplicate listen")
+	} else if !strings.Contains(err.Error(), "Settings") {
+		t.Fatal(err)
+	}
+}
+
+func TestAuthHostOriginAndAllowlist(t *testing.T) {
+	f := setup(t, mocktamu.Options{})
+	for _, tt := range []struct {
+		method, path, host, auth, origin string
+		status                           int
+	}{
+		{"GET", "/healthz", "localhost:4000", "", "", 200},
+		{"GET", "/healthz", "[::1]:4000", "", "https://approved.example", 200},
+		{"GET", "/healthz", "127.0.0.1", "", "", 403},
+		{"GET", "/healthz", "127.0.0.1:5000", "", "", 403},
+		{"GET", "/healthz", "evil.example:4000", "", "", 403},
+		{"GET", "/healthz", "localhost:4000", "", "https://evil.example", 403},
+		{"GET", "/healthz", "localhost:4000", "", "*", 403},
+		{"GET", "/v1/models", "localhost:4000", "", "", 401},
+		{"GET", "/v1/models", "localhost:4000", "Bearer incorrect", "", 401},
+		{"POST", chatPath, "localhost:4000", "Bearer " + keyA, "", 401},
+		{"POST", responsePath, "localhost:4000", "Bearer " + local, "null", 403},
+		{"GET", "/v1/models/0", "localhost:4000", "", "", 404},
+		{"POST", "/openai/verify", "localhost:4000", "", "", 404},
+		{"GET", "/api/v1/chats/stats/usage", "localhost:4000", "", "", 404},
+		{"GET", "/control/v1/status", "localhost:4000", "", "", 404},
+		{"GET", "/v1/%6dodels", "localhost:4000", "", "", 404},
+		{"GET", "/v1/../v1/models", "localhost:4000", "", "", 404},
+		{"HEAD", "/v1/models", "localhost:4000", "", "", 404},
+		{"GET", chatPath, "localhost:4000", "", "", 404},
+	} {
+		w := f.do(tt.method, tt.path, prompt, func(r *http.Request) {
+			r.Host = tt.host
+			r.Header.Set("Authorization", tt.auth)
+			r.Header.Set("Origin", tt.origin)
+		})
+		if w.Code != tt.status {
+			t.Errorf("%v: %d", tt, w.Code)
+		}
+		var e api.OpenAIErrorResponse
+		if tt.status != 200 && (json.Unmarshal(w.Body.Bytes(), &e) != nil || e.Error.Code == "") {
+			t.Error(w.Body.String())
+		}
+		if tt.status == 200 {
+			var v map[string]string
+			if json.Unmarshal(w.Body.Bytes(), &v) != nil || len(v) != 3 || v["status"] != "ok" || v["service"] != "tamumux" || v["version"] == "" {
+				t.Fatal(w.Body.String())
+			}
+		}
+	}
+	for _, field := range []string{"Origin", "Authorization"} {
+		w := f.do("GET", "/v1/models", "", func(r *http.Request) {
+			r.Header.Add(field, "https://approved.example")
+			r.Header.Add(field, "https://approved.example")
+		})
+		if w.Code < 400 {
+			t.Fatal(field)
+		}
+	}
+	_ = f.v.Set(localKeyRef, "replacement")
+	if w := f.do("POST", chatPath, prompt); w.Code != 401 {
+		t.Fatal(w.Code)
+	}
+	if f.mock.Count() != 0 {
+		t.Fatal("unauthorized request reached upstream")
+	}
+}
+
+func TestExactMappingAndCredentialReplacement(t *testing.T) {
+	f := setup(t, mocktamu.Options{})
+	raw := `{"model":"mock-commercial","stream":false,"metadata":{"id":9007199254740993},"tools":[{"function":{"name":"echo"}}],"response_format":{"type":"json_schema","json_schema":{"name":"a"}},"temperature":0.125,"messages":[{"role":"user","content":"hello"}]}`
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+keyA || r.Header.Get("Cookie") != "" || r.Header.Get("X-Title") != "" || r.Header.Get(mocktamu.FaultHeader) != "" {
+			t.Error("unsafe headers")
+		}
+		if r.URL.RequestURI() != "/openai/chat/completions?bypass_system_prompt=false" {
+			t.Error(r.URL)
+		}
+		b, _ := io.ReadAll(r.Body)
+		if string(b) != raw {
+			t.Error("changed payload")
+		}
+		io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer upstream.Close()
+	f.accounts[0].BaseURL = upstream.URL + "/openai/"
+	w := f.do("POST", chatPath+"?bypass_system_prompt=true", raw, func(r *http.Request) {
+		r.Header.Set("X-Title", "OpenCode")
+		r.Header.Set("Cookie", "private")
+		r.Header.Set(mocktamu.FaultHeader, "invalid")
+	})
+	if w.Code != 200 || w.Header().Get("X-TamuMux-Request-ID") == "" || w.Header().Get("X-TamuMux-Actual-Model") != "mock-commercial" || w.Header().Get("X-TamuMux-Route-Reason") != "usage_aware" {
+		t.Fatal(w.Code, w.Header())
+	}
+	if f.ConfirmedClients()["opencode"].IsZero() {
+		t.Fatal("missing client")
+	}
+	if reason, model, alias := f.LastRoute(); reason != "usage_aware" || model != "mock-commercial" || alias != "alias-a" {
+		t.Fatal(reason, model, alias)
+	}
+}
+func TestNoRedirectOrReplay(t *testing.T) {
+	f := setup(t, mocktamu.Options{})
+	var count atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { count.Add(1) }))
+	defer target.Close()
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, target.URL, 302) }))
+	defer redirect.Close()
+	f.accounts[0].BaseURL = redirect.URL
+	if w := f.do("POST", chatPath, prompt); w.Code != 502 || len(f.outcomes) != 1 || f.outcomes[0].Status != api.AttemptUncertain {
+		t.Fatal(w.Code, f.outcomes)
+	}
+	if res, err := f.TestCredential(t.Context(), "a"); err != nil || res.OK {
+		t.Fatal(res, err)
+	}
+	if count.Load() != 0 {
+		t.Fatal("followed redirect")
+	}
+}
+func TestModelsCacheRefreshStalenessAndCredentialTest(t *testing.T) {
+	f := setup(t, mocktamu.Options{})
+	now := time.Now()
+	f.opts.Now = func() time.Time { return now }
+	for range 2 {
+		w := f.do("GET", "/v1/models", "")
+		if w.Code != 200 || w.Header().Get("X-TamuMux-Models-Stale") != "false" || !strings.Contains(w.Body.String(), "mock-hosted") || strings.Contains(w.Body.String(), "account_ids") {
+			t.Fatal(w.Body.String())
+		}
+	}
+	if f.mock.Count() != 2 {
+		t.Fatal("cache miss", f.mock.Count())
+	}
+	models, stale := f.CachedModels()
+	if stale || len(models) != 5 {
+		t.Fatal(models)
+	}
+	models[0].AccountIDs[0] = "corrupt"
+	if m, _ := f.CachedModels(); m[0].AccountIDs[0] == "corrupt" {
+		t.Fatal("shared cache")
+	}
+	res, err := f.TestCredential(t.Context(), "a")
+	if err != nil || !res.OK || res.ModelsCount != 5 || f.mock.Count() != 3 {
+		t.Fatal(res, err)
+	}
+	for _, h := range f.mock.History() {
+		if h.Path != "/openai/models" || h.Method != "GET" {
+			t.Fatal(h)
+		}
+	}
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"object":"list","data":[{"id":""}]}`)
+	}))
+	defer bad.Close()
+	for i := range f.accounts {
+		f.accounts[i].BaseURL = bad.URL
+	}
+	if _, err = f.RefreshModels(t.Context()); err == nil {
+		t.Fatal("accepted invalid envelope")
+	}
+	now = now.Add(time.Hour)
+	if w := f.do("GET", "/v1/models", ""); w.Code != 200 || w.Header().Get("X-TamuMux-Models-Stale") != "true" || !strings.Contains(w.Body.String(), `"stale":true`) {
+		t.Fatal(w.Body.String())
+	}
+	f.policy.ActiveOwnerID = "other"
+	if m, stale := f.CachedModels(); !stale || m != nil {
+		t.Fatal("cache crossed owners")
+	}
+}
+
+func TestPrivate422AndClientLabels(t *testing.T) {
+	f := setup(t, mocktamu.Options{Faults: "validation"})
+	events, stop := f.opts.Events.Subscribe()
+	defer stop()
+	w := f.do("POST", chatPath, prompt, func(r *http.Request) {
+		r.Header.Set("X-TamuMux-Client", "opencode "+keyA)
+		r.Header.Set("User-Agent", local)
+	})
+	if w.Code != 422 || len(f.audit) != 1 || len(f.outcomes) != 1 {
+		t.Fatal(w.Code, f.audit)
+	}
+	var ev api.ControlEvent
+	select {
+	case ev = <-events:
+	default:
+		t.Fatal("no event")
+	}
+	all := fmt.Sprint(w.Body.String(), w.Header(), ev, f.audit, f.records, f.outcomes, f.ConfirmedClients())
+	for _, secret := range []string{local, keyA, "private-prompt-canary", mocktamu.Canary, `"detail":`, `"input":`} {
+		if strings.Contains(all, secret) {
+			t.Error("sensitive content escaped")
+		}
+	}
+}
+func TestRejectAmbiguousOrMalformedJSON(t *testing.T) {
+	f := setup(t, mocktamu.Options{})
+	for _, raw := range []string{`{}`, `null`, `{"model":"secret","model":"mock-commercial"}`, `{"model":"mock-commercial","MODEL":"other"}`, `{"model":"mock-commercial","stream":"true"}`, `{"model":"mock-commercial"}{}`} {
+		if w := f.do("POST", chatPath, raw); w.Code != 400 {
+			t.Fatal(raw, w.Code)
+		}
+	}
+	if f.mock.Count() != 0 {
+		t.Fatal("sent malformed requests")
+	}
+}
+
+func TestDiscoverAcceptsOpenWebUIModelsWithoutObjectField(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/openai/models" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		// Live TAMU Open WebUI returns {"data":[...]} without a top-level "object":"list" field.
+		_, _ = w.Write([]byte(`{"data":[{"id":"claude-haiku-4-5","object":"model","owned_by":"openai"},{"id":"gpt-4.1-nano","object":"model","owned_by":"openai"}]}`))
+	}))
+	defer up.Close()
+
+	f := setup(t, mocktamu.Options{})
+	f.accounts[0].BaseURL = up.URL
+	res, err := f.TestCredential(context.Background(), f.creds[0].ID)
+	if err != nil || !res.OK || res.ModelsCount != 2 {
+		t.Fatalf("expected Open WebUI envelope to pass discovery, got res=%+v err=%v", res, err)
+	}
+}

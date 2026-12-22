@@ -1,0 +1,254 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: windows-amd64
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Build frontend and OpenCode plugin
+        shell: powershell
+        run: |
+          Push-Location plugins\opencode-tamumux; npm run build; Pop-Location
+          Push-Location desktop\frontend; npm ci; npm run build; Pop-Location
+      - name: Install Inno Setup
+        shell: powershell
+        run: choco install innosetup -y --no-progress
+      - name: Build Windows artifacts
+        shell: powershell
+        env:
+          UPDATE_REPO: ${{ github.repository }}
+          UPDATE_PUBLIC_KEY_HEX: ${{ vars.UPDATE_PUBLIC_KEY_HEX }}
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          $repo = $env:UPDATE_REPO
+          if (-not $repo) { throw "github.repository is empty; refusing to guess owner/repo" }
+          .\packaging\scripts\build-windows.ps1 -Version $version -Channel stable -UpdateRepo $repo -UpdatePublicKeyHex $env:UPDATE_PUBLIC_KEY_HEX -PackageManager standalone
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-amd64
+          path: |
+            dist/*.exe
+            dist/*.zip
+            dist/SHA256SUMS-windows.txt
+          if-no-files-found: error
+
+  build-macos:
+    name: macos-arm64
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Build frontend and OpenCode plugin
+        run: |
+          (cd plugins/opencode-tamumux && npm run build)
+          (cd desktop/frontend && npm ci && npm run build)
+      - name: Build macOS artifacts
+        env:
+          UPDATE_REPO: ${{ github.repository }}
+          UPDATE_PUBLIC_KEY_HEX: ${{ vars.UPDATE_PUBLIC_KEY_HEX }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -z "${UPDATE_REPO}" ]; then
+            echo "github.repository is empty; refusing to guess owner/repo" >&2
+            exit 1
+          fi
+          chmod +x packaging/macos/build-macos.sh
+          VERSION="$VERSION" CHANNEL=stable UPDATE_REPO="$UPDATE_REPO" UPDATE_PUBLIC_KEY_HEX="${UPDATE_PUBLIC_KEY_HEX:-}" PACKAGE_MANAGER=dmg packaging/macos/build-macos.sh
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-arm64
+          path: |
+            dist/*.dmg
+            dist/*.pkg
+            dist/*macos*cli.tar.gz
+            dist/SHA256SUMS-macos.txt
+          if-no-files-found: error
+
+  build-linux:
+    name: linux-amd64
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Install Linux desktop build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
+      - name: Build frontend and OpenCode plugin
+        run: |
+          (cd plugins/opencode-tamumux && npm run build)
+          (cd desktop/frontend && npm ci && npm run build)
+      - name: Build Linux artifacts
+        env:
+          UPDATE_REPO: ${{ github.repository }}
+          UPDATE_PUBLIC_KEY_HEX: ${{ vars.UPDATE_PUBLIC_KEY_HEX }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -z "${UPDATE_REPO}" ]; then
+            echo "github.repository is empty; refusing to guess owner/repo" >&2
+            exit 1
+          fi
+          chmod +x packaging/linux/build-linux.sh
+          VERSION="$VERSION" CHANNEL=stable UPDATE_REPO="$UPDATE_REPO" UPDATE_PUBLIC_KEY_HEX="${UPDATE_PUBLIC_KEY_HEX:-}" packaging/linux/build-linux.sh
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-amd64
+          path: |
+            dist/*.deb
+            dist/*.AppImage
+            dist/*.AppDir.tar.gz
+            dist/*linux*cli.tar.gz
+            dist/SHA256SUMS-linux.txt
+          if-no-files-found: error
+
+  publish:
+    name: sign-and-publish
+    needs: [build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Download artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist-in
+      - name: Assemble release directory
+        run: |
+          mkdir -p dist
+          find dist-in -type f -exec cp {} dist/ \;
+          ls -la dist
+      - name: Gate production signing
+        id: gate
+        env:
+          RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+          UPDATE_PUBLIC_KEY_HEX: ${{ vars.UPDATE_PUBLIC_KEY_HEX }}
+        run: |
+          if [ -z "${RELEASE_ED25519_PRIVATE_KEY}" ] || [ -z "${UPDATE_PUBLIC_KEY_HEX}" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Production signing is gated: RELEASE_ED25519_PRIVATE_KEY and UPDATE_PUBLIC_KEY_HEX are not configured."
+            echo "Artifacts were built, but no signed GitHub Release will be published."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build signing helper
+        if: steps.gate.outputs.configured == 'true'
+        run: go build -o dist/tamumux-updater ./cmd/tamumux-updater
+      - name: Write and sign release manifest
+        if: steps.gate.outputs.configured == 'true'
+        env:
+          RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+          UPDATE_REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, datetime
+          dist = pathlib.Path("dist")
+          version = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          repo = os.environ["UPDATE_REPO"]
+          mapping = [
+              ("windows", "amd64", "zip", f"TamuMux-{version}-windows-amd64-portable.zip"),
+              ("windows", "amd64", "inno", f"TamuMux-Setup-{version}-windows-amd64.exe"),
+              ("darwin", "arm64", "dmg", f"TamuMux-{version}-macos-arm64.dmg"),
+              ("darwin", "arm64", "pkg", f"TamuMux-{version}-macos-arm64.pkg"),
+              ("darwin", "arm64", "tar.gz", f"TamuMux-{version}-macos-arm64-cli.tar.gz"),
+              ("linux", "amd64", "deb", f"tamumux_{version}_amd64.deb"),
+              ("linux", "amd64", "appimage", f"TamuMux-{version}-linux-amd64.AppImage"),
+              ("linux", "amd64", "tar.gz", f"TamuMux-{version}-linux-amd64-cli.tar.gz"),
+          ]
+          artifacts = []
+          for os_name, arch, pkg, filename in mapping:
+              path = dist / filename
+              if not path.exists():
+                  # AppImage may be absent when only the AppDir tarball was produced.
+                  alt = dist / f"TamuMux-{version}-linux-amd64.AppDir.tar.gz"
+                  if pkg == "appimage" and alt.exists():
+                      path = alt
+                      filename = alt.name
+                  else:
+                      print(f"skip missing {filename}")
+                      continue
+              data = path.read_bytes()
+              artifacts.append({
+                  "os": os_name,
+                  "arch": arch,
+                  "package_type": pkg,
+                  "filename": filename,
+                  "url": f"https://github.com/{repo}/releases/download/v{version}/{filename}",
+                  "size": len(data),
+                  "sha256": hashlib.sha256(data).hexdigest(),
+              })
+          manifest = {
+              "version": version,
+              "channel": "stable",
+              "published_at": datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+              "release_notes": f"TamuMux {version}",
+              "artifacts": artifacts,
+          }
+          (dist / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+          TAMUMUX_RELEASE_ED25519_PRIVATE_KEY="${RELEASE_ED25519_PRIVATE_KEY}" \
+            ./dist/tamumux-updater --sign-manifest dist/release-manifest.json --out dist/release-manifest.json
+      - name: Generate SHA256SUMS.txt
+        if: steps.gate.outputs.configured == 'true'
+        run: |
+          cd dist
+          sha256sum * | grep -v ' SHA256SUMS' | grep -v tamumux-updater > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish GitHub Release
+        if: steps.gate.outputs.configured == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          NOTES="TamuMux ${VERSION}
+
+          Signed release manifest: release-manifest.json
+          Verify SHA256SUMS.txt before installing.
+          Repository: ${{ github.repository }}
+          "
+          gh release create "$VERSION" dist/* --repo "${{ github.repository }}" --title "TamuMux ${VERSION}" --notes "$NOTES"
+      - name: Unsigned development notice
+        if: steps.gate.outputs.configured != 'true'
+        run: |
+          echo "Release signing secrets are not configured in the protected release environment."
+          echo "Production publish is gated. Built artifacts remain available as workflow artifacts only."

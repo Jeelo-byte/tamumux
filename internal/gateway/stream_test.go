@@ -1,0 +1,273 @@
+package gateway
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jeelo-byte/tamumux/internal/api"
+	"github.com/jeelo-byte/tamumux/internal/mocktamu"
+)
+
+func TestByteTransparentSSE(t *testing.T) {
+	for _, tt := range []struct{ name, path, body, marker string }{
+		{"chat", chatPath, streaming, "🌎"},
+		{"tools", chatPath, `{"model":"mock-commercial","stream":true,"messages":[],"tools":[{"type":"function","function":{"name":"get_weather"}}]}`, `"arguments"`},
+		{"responses", responsePath, `{"model":"mock-commercial","stream":true,"input":"hello"}`, `response.completed`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := mocktamu.Options{Faults: "fragment,split-utf8,multiline"}
+			f := setup(t, opts)
+			baseline := mocktamu.NewServer(opts)
+			defer baseline.Close()
+			if tt.path == responsePath {
+				if _, err := f.RefreshModels(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				// Keep the deterministic IDs in sync with model discovery.
+				for range f.mock.Count() {
+					r, _ := http.NewRequest("GET", baseline.URL()+"/openai/models", nil)
+					r.Header.Set("Authorization", "Bearer mock")
+					resp, err := http.DefaultClient.Do(r)
+					if err != nil {
+						t.Fatal(err)
+					}
+					resp.Body.Close()
+				}
+			}
+			r, _ := http.NewRequest("POST", baseline.URL()+strings.Replace(tt.path, "/v1", "/openai", 1), strings.NewReader(tt.body))
+			r.Header.Set("Authorization", "Bearer mock")
+			resp, err := http.DefaultClient.Do(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			expected, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := f.do("POST", tt.path, tt.body)
+			if !w.Flushed || w.Code != 200 || !bytes.Equal(w.Body.Bytes(), expected) || !strings.Contains(w.Body.String(), tt.marker) {
+				t.Fatal(w.Code, w.Body.String())
+			}
+			if len(f.outcomes) != 1 {
+				t.Fatal(f.outcomes)
+			}
+			got := f.outcomes[0]
+			if got.Status != api.AttemptCompleted || got.TokenProvenance != api.TokenMeasured || got.InputTokens != 17 || got.OutputTokens != 6 || got.CachedTokens != 3 || got.ReasoningTokens != 2 || got.CostMicroUSD == nil || *got.CostMicroUSD != 29 {
+				t.Fatal(got)
+			}
+			if tt.path == responsePath && len(f.pins) != 1 {
+				t.Fatal("streamed response not pinned")
+			}
+		})
+	}
+}
+func TestObserverEveryByteAndCumulativeUsage(t *testing.T) {
+	stream := ": comment\r\n\r\n" + `data: {"choices":[{"delta":{"content":"🌎"}}]}` + "\r\n\r\n" + `data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"1234"}}]}}]}` + "\r\r" + `data: {"usage":{"prompt_tokens":15,"completion_tokens":3}}` + "\n\n" + `data: {"usage":` + "\r\n" + `data: {"prompt_tokens":15,"completion_tokens":7}}` + "\r\n\r\ndata: [DONE]\r\n\r\n"
+	var obs sseObserver
+	for _, b := range []byte(stream) {
+		obs.feed([]byte{b})
+	}
+	var out AttemptOutcome
+	obs.tokens(&out, 0, false)
+	if !obs.done || obs.failed || obs.partial || obs.runes != 5 || out.InputTokens != 15 || out.OutputTokens != 7 {
+		t.Fatal(obs, out)
+	}
+	obs.feed([]byte("data: " + strings.Repeat("x", eventLimit+200) + "\n\ndata: [DONE]\n\n"))
+	if !obs.partial || !obs.done || len(obs.data) > eventLimit {
+		t.Fatal("event size guard")
+	}
+}
+func TestMissingUsage(t *testing.T) {
+	for _, raw := range []string{prompt, streaming, `{"model":"mock-commercial","stream":true,"messages":[],"tools":[{"type":"function","function":{"name":"get_weather"}}]}`} {
+		f := setup(t, mocktamu.Options{Faults: "no-usage"})
+		if w := f.do("POST", chatPath, raw); w.Code != 200 {
+			t.Fatal(w.Code)
+		}
+		o := f.outcomes[0]
+		if o.Status != api.AttemptCompleted || o.TokenProvenance != api.TokenEstimated || o.InputTokens < 1 || o.OutputTokens < 1 {
+			t.Fatal(o)
+		}
+		if strings.Contains(raw, "tools") && o.OutputTokens < 6 {
+			t.Fatal("arguments omitted")
+		}
+	}
+}
+
+func startStream(t *testing.T, f *fixture) *http.Response {
+	t.Helper()
+	req, _ := http.NewRequest("POST", f.listen(t)+chatPath, strings.NewReader(streaming))
+	req.Header.Set("Authorization", "Bearer "+local)
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 200 {
+		resp.Body.Close()
+		t.Fatal(resp.Status)
+	}
+	return resp
+}
+func settled(t *testing.T, f *fixture) AttemptOutcome {
+	t.Helper()
+	select {
+	case o := <-f.finished:
+		return o
+	case <-time.After(3 * time.Second):
+		t.Fatal("no settlement")
+		return AttemptOutcome{}
+	}
+}
+
+func TestFirstChunkBeforeCompletion(t *testing.T) {
+	f := setup(t, mocktamu.Options{})
+	gate := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, `data: {"choices":[{"delta":{"content":"hi"}}]}`+"\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+			return
+		case <-gate:
+		}
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+	f.accounts[0].BaseURL = upstream.URL
+	resp := startStream(t, f)
+	defer resp.Body.Close()
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(resp.Body, buf); err != nil || string(buf) != "data:" {
+		t.Fatal(err, string(buf))
+	}
+	close(gate)
+	rest, err := io.ReadAll(resp.Body)
+	if err != nil || !bytes.Contains(rest, []byte("[DONE]")) || settled(t, f).Status != api.AttemptCompleted {
+		t.Fatal(err)
+	}
+}
+func TestClientDisconnectCancelsUpstream(t *testing.T) {
+	f := setup(t, mocktamu.Options{ChunkDelay: 10 * time.Second})
+	resp := startStream(t, f)
+	resp.Body.Close()
+	out := settled(t, f)
+	if out.Status != api.AttemptCancelled || out.CostMicroUSD != nil || f.mock.Count() != 1 {
+		t.Fatal(out)
+	}
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline) && f.mock.Cancelled() == 0; {
+		time.Sleep(time.Millisecond)
+	}
+	if f.mock.Cancelled() != 1 {
+		t.Fatal("upstream context still live")
+	}
+}
+func TestMidStreamDropNeverReplays(t *testing.T) {
+	f := setup(t, mocktamu.Options{Faults: "drop", ChunkDelay: 10 * time.Millisecond})
+	resp := startStream(t, f)
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err == nil || bytes.Contains(b, []byte("[DONE]")) || !bytes.Contains(b, []byte("Howdy")) {
+		t.Fatal(err, string(b))
+	}
+	out := settled(t, f)
+	if out.Status != api.AttemptUncertain || out.CostMicroUSD != nil || out.TokenProvenance != api.TokenPartial || f.mock.Count() != 1 {
+		t.Fatal(out)
+	}
+}
+func TestStreamIdleTimeout(t *testing.T) {
+	f := setup(t, mocktamu.Options{ChunkDelay: 5 * time.Second})
+	f.idle = 100 * time.Millisecond
+	resp := startStream(t, f)
+	defer resp.Body.Close()
+	_, err := io.ReadAll(resp.Body)
+	if err == nil || settled(t, f).Status != api.AttemptUncertain || f.mock.Count() != 1 {
+		t.Fatal(err)
+	}
+}
+
+func TestResponsesFormAndSessionIsolation(t *testing.T) {
+	f := setup(t, mocktamu.Options{})
+	raw := `{"model":"mock-commercial","input":[{"role":"user","content":"hello"}],"instructions":"brief","stream":false,"temperature":0.25,"max_output_tokens":128,"top_p":0.5,"tools":[],"tool_choice":"auto","text":{"format":{"type":"text"}},"truncation":"auto","metadata":{"tag":"a"},"store":true,"reasoning":{"effort":"low"}}`
+	var posts []string
+	u := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" {
+			b, _ := io.ReadAll(r.Body)
+			posts = append(posts, string(b))
+			r.Body = io.NopCloser(bytes.NewReader(b))
+		}
+		f.mock.ServeHTTP(w, r)
+	}))
+	defer u.Close()
+	f.accounts[0].BaseURL = u.URL
+	w := f.do("POST", responsePath, raw)
+	var p payload
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &p) != nil || p.ID == "" || len(posts) != 1 || posts[0] != raw {
+		t.Fatal(w.Body.String())
+	}
+	if pin := f.pins[p.ID]; pin != [3]string{"commercial", "a", "mock-commercial"} {
+		t.Fatal(pin)
+	}
+	cont := `{"model":"mock-commercial","input":null,"previous_response_id":"` + p.ID + `"}`
+	if w := f.do("POST", responsePath, cont); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	n := f.mock.Count()
+	if w := f.do("POST", responsePath, strings.Replace(cont, "mock-commercial", "protected.gpt-4.1", 1)); w.Code != 409 {
+		t.Fatal(w.Code)
+	}
+	if w := f.do("POST", responsePath, strings.Replace(cont, p.ID, "unknown", 1)); w.Code != 400 {
+		t.Fatal(w.Code)
+	}
+	f.invalid["a"] = true
+	if w := f.do("POST", responsePath, cont); w.Code != 409 {
+		t.Fatal(w.Code)
+	}
+	if w := f.do("POST", responsePath, `{"model":"mock-chat-only","input":"hello"}`); w.Code != 400 {
+		t.Fatal(w.Code)
+	}
+	if f.mock.Count() != n {
+		t.Fatal("sent mismatched continuation or unsupported model")
+	}
+}
+
+func TestTerminalEventDoesNotRequireUpstreamClose(t *testing.T) {
+	for _, tc := range []struct {
+		responses bool
+		data      string
+	}{
+		{false, "data: [DONE]\r\n\r\n"},
+		{true, "event: response.completed\ndata: {\"response\":{\"id\":\"resp_1\",\"status\":\"completed\"}}\n\n"},
+	} {
+		f := setup(t, mocktamu.Options{})
+		rd, wr := io.Pipe()
+		finished := make(chan api.AttemptStatus, 1)
+		w := httptest.NewRecorder()
+		go func() {
+			defer rd.Close()
+			status, _ := f.relay(t.Context(), w, rd, &sseObserver{responses: tc.responses})
+			finished <- status
+		}()
+		for _, b := range []byte(tc.data) {
+			if _, err := wr.Write([]byte{b}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		select {
+		case status := <-finished:
+			if status != api.AttemptCompleted || w.Body.String() != tc.data {
+				t.Fatal(status, w.Body.String())
+			}
+		case <-time.After(time.Second):
+			wr.Close()
+			t.Fatal("waited for EOF after terminal event")
+		}
+		wr.Close()
+	}
+}

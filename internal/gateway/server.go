@@ -1,0 +1,305 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jeelo-byte/tamumux/internal/api"
+	"github.com/jeelo-byte/tamumux/internal/config"
+	"github.com/jeelo-byte/tamumux/internal/version"
+)
+
+const (
+	maxBody     = 16 << 20
+	localKeyRef = "local_bearer_key"
+)
+
+type Server struct {
+	opts                 Options
+	client               *http.Client
+	idle, ttl            time.Duration
+	mu                   sync.RWMutex
+	clients              map[string]time.Time
+	reason, model, alias string
+	models               []api.ModelInfo
+	modelOwner           string
+	refreshed            time.Time
+	refresh              chan struct{}
+	throttle             map[string]time.Time
+	failures             map[string]int
+}
+
+// Listen accepts only a port so configuration cannot widen the bind address.
+// Port zero requests an ephemeral loopback port for integration tests.
+func Listen(port int) (net.Listener, error) {
+	if port < 0 || port > 65535 {
+		return nil, errors.New("invalid inference port, choose a port from 1 through 65535")
+	}
+	l, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		return nil, fmt.Errorf("cannot bind 127.0.0.1:%d. Stop the process using this port or change the inference port in Settings: %w", port, err)
+	}
+	return l, nil
+}
+
+func seconds(v, def int) time.Duration {
+	if v <= 0 {
+		v = def
+	}
+	return time.Duration(v) * time.Second
+}
+
+func New(opts Options) *Server {
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	if opts.Accounting == nil {
+		opts.Accounting = AccountingFuncs{}
+	}
+	if opts.LocalKeyRef == "" {
+		opts.LocalKeyRef = localKeyRef
+	}
+	if opts.Settings.InferencePort == 0 {
+		opts.Settings.InferencePort = config.DefaultInferencePort
+	}
+	opts.Settings.AllowedOrigins = slices.Clone(opts.Settings.AllowedOrigins)
+	c, d := opts.Settings, config.DefaultSettings()
+	connect := seconds(c.ConnectTimeoutSeconds, d.ConnectTimeoutSeconds)
+	tr := &http.Transport{
+		DialContext:         (&net.Dialer{Timeout: connect, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout: connect, ResponseHeaderTimeout: seconds(c.TTFBTimeoutSeconds, d.TTFBTimeoutSeconds),
+		IdleConnTimeout: 90 * time.Second, MaxIdleConns: 64, MaxIdleConnsPerHost: 8, DisableCompression: true,
+	}
+	return &Server{opts: opts, client: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("upstream redirect refused") }},
+		idle: seconds(c.IdleTimeoutSeconds, d.IdleTimeoutSeconds), ttl: seconds(c.ModelsCacheTTLSeconds, d.ModelsCacheTTLSeconds),
+		clients: map[string]time.Time{}, throttle: map[string]time.Time{}, failures: map[string]int{}, refresh: make(chan struct{}, 1)}
+}
+func (s *Server) Close() { s.client.CloseIdleConnections() }
+func (s *Server) ConfirmedClients() map[string]time.Time {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := map[string]time.Time{}
+	for k, v := range s.clients {
+		out[k] = v
+	}
+	return out
+}
+func (s *Server) LastRoute() (reason, model, alias string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.reason, s.model, s.alias
+}
+
+func respond(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+func problem(w http.ResponseWriter, status int, code, msg string) {
+	kind := "invalid_request_error"
+	switch {
+	case status == 401:
+		kind = "authentication_error"
+	case status == 429:
+		kind = "rate_limit_error"
+	case status >= 500:
+		kind = "server_error"
+	}
+	respond(w, status, api.OpenAIErrorResponse{Error: api.OpenAIError{Message: msg, Type: kind, Code: code}})
+}
+
+func (s *Server) allowed(r *http.Request) bool {
+	port := ":" + strconv.Itoa(s.opts.Settings.InferencePort)
+	if r.Host != "127.0.0.1"+port && r.Host != "localhost"+port && r.Host != "[::1]"+port {
+		return false
+	}
+	if r.URL.IsAbs() || len(r.Header.Values("Origin")) > 1 {
+		return false
+	}
+	origin := r.Header.Get("Origin")
+	return origin == "" || (origin != "*" && origin != "null" && !strings.ContainsAny(origin, " ,\t") && slices.Contains(s.opts.Settings.AllowedOrigins, origin))
+}
+func (s *Server) authorized(r *http.Request) bool {
+	if s.opts.Vault == nil || len(r.Header.Values("Authorization")) != 1 {
+		return false
+	}
+	key, err := s.opts.Vault.Get(s.opts.LocalKeyRef)
+	if err != nil || key == "" {
+		return false
+	}
+	want := sha256.Sum256([]byte("Bearer " + key))
+	got := sha256.Sum256([]byte(r.Header.Get("Authorization")))
+	return subtle.ConstantTimeCompare(want[:], got[:]) == 1
+}
+
+// Only canonical client labels are retained. User-supplied header values can
+// contain arbitrary identifiers, API keys or request text.
+func identify(r *http.Request) string {
+	for _, v := range []string{r.Header.Get("X-TamuMux-Client"), r.Header.Get("X-Title"), r.UserAgent()} {
+		v = strings.ToLower(v)
+		if strings.Contains(v, "tamumux") {
+			return ""
+		}
+		for _, name := range []string{"opencode", "continue", "cline", "cursor", "aider", "codex", "openai-python", "openai-node", "curl", "generic"} {
+			if strings.Contains(v, name) {
+				return name
+			}
+		}
+	}
+	return ""
+}
+func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serve) }
+func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if !s.allowed(r) {
+		problem(w, 403, "forbidden", "Use the configured loopback URL and an allowed origin.")
+		return
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Vary", "Origin")
+	}
+	switch r.Method + " " + r.URL.EscapedPath() {
+	case "GET /healthz":
+		respond(w, 200, map[string]string{"status": "ok", "service": "tamumux", "version": version.Version})
+		return
+	case "GET /v1/models", "POST /v1/chat/completions", "POST /v1/responses":
+	default:
+		problem(w, 404, "not_found", "Unknown inference endpoint.")
+		return
+	}
+	if !s.authorized(r) {
+		problem(w, 401, "invalid_local_key", "Supply the current TamuMux local bearer key.")
+		return
+	}
+	id := make([]byte, 16)
+	if _, err := rand.Read(id); err != nil {
+		problem(w, 500, "request_id", "Unable to create request.")
+		return
+	}
+	rid := hex.EncodeToString(id)
+	w.Header().Set("X-TamuMux-Request-ID", rid)
+	client := identify(r)
+	if client != "" {
+		s.mu.Lock()
+		s.clients[client] = s.opts.Now()
+		s.mu.Unlock()
+	}
+	if s.opts.Store == nil {
+		problem(w, 503, "unavailable", "Inference storage is unavailable.")
+		return
+	}
+	if r.Method == "GET" {
+		s.serveModels(w, r)
+		return
+	}
+	s.generate(w, r, rid, client)
+}
+
+// A timer belongs to exactly one outstanding read. Backpressure from a slow
+// downstream write must not consume the next upstream idle window.
+type idleReader struct {
+	io.ReadCloser
+	timeout time.Duration
+	cancel  context.CancelFunc
+}
+
+func (rd *idleReader) Read(p []byte) (int, error) {
+	t := time.AfterFunc(rd.timeout, rd.cancel)
+	n, err := rd.ReadCloser.Read(p)
+	if !t.Stop() && err == nil {
+		err = context.DeadlineExceeded
+	}
+	return n, err
+}
+func (rd *idleReader) Close() error { rd.cancel(); return rd.ReadCloser.Close() }
+
+func upstreamURL(a api.Account, path string) (string, error) {
+	u, err := url.Parse(a.BaseURL)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" ||
+		(u.Scheme != "https" && !(u.Scheme == "http" && (net.ParseIP(u.Hostname()).IsLoopback() || u.Hostname() == "localhost"))) {
+		return "", errors.New("upstream requires an HTTPS origin or loopback address")
+	}
+	prefix := strings.Trim(a.UpstreamPrefix, "/")
+	if prefix == "" && a.ProviderType != api.ProviderOpenAICompatible {
+		prefix = "openai"
+	}
+	if strings.ContainsAny(prefix, "?#\\%") || strings.Contains(prefix, "..") {
+		return "", errors.New("invalid upstream prefix")
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+	if prefix != "" && !strings.HasSuffix(u.Path, "/"+prefix) {
+		u.Path += "/" + prefix
+	}
+	u.Path += path
+	u.RawPath = ""
+	if path == "/chat/completions" && a.ProviderType != api.ProviderOpenAICompatible {
+		u.RawQuery = "bypass_system_prompt=false"
+	}
+	return u.String(), nil
+}
+
+func (s *Server) call(ctx context.Context, a api.Account, c api.Credential, path string, body []byte) (*http.Response, error) {
+	dest, err := upstreamURL(a, path)
+	if err != nil {
+		return nil, err
+	}
+	if c.AccountID != a.ID || c.VaultRef == "" || c.VaultRef == s.opts.LocalKeyRef || s.opts.Vault == nil {
+		return nil, errors.New("invalid credential reference")
+	}
+	key, err := s.opts.Vault.Get(c.VaultRef)
+	if err != nil || strings.TrimSpace(key) == "" {
+		return nil, errors.New("upstream key unavailable")
+	}
+	method := http.MethodGet
+	if body != nil {
+		method = http.MethodPost
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	req, err := http.NewRequestWithContext(ctx, method, dest, bytes.NewReader(body))
+	if err != nil {
+		cancel()
+		return nil, errors.New("invalid upstream URL")
+	}
+	req.GetBody = nil // forbid implicit POST replays
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Accept-Encoding", "identity")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	// Include a blocked request upload in the time-to-first-byte budget.
+	tr := s.client.Transport.(*http.Transport)
+	t := time.AfterFunc(tr.ResponseHeaderTimeout+tr.TLSHandshakeTimeout, cancel)
+	resp, err := s.client.Do(req)
+	t.Stop()
+	if err != nil {
+		cancel()
+		return nil, errors.New("upstream transport failed")
+	}
+	resp.Body = &idleReader{resp.Body, s.idle, cancel}
+	return resp, nil
+}
+func readLimited(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if int64(len(data)) > limit {
+		return nil, errors.New("body too large")
+	}
+	return data, err
+}

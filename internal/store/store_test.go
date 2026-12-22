@@ -1,0 +1,711 @@
+package store
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jeelo-byte/tamumux/internal/api"
+)
+
+func ptr[T any](v T) *T { return &v }
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func instant(t *testing.T, s string) time.Time {
+	t.Helper()
+	v, err := time.Parse(time.RFC3339, s)
+	must(t, err)
+	return v
+}
+
+func openTest(t *testing.T) (*Store, string) {
+	t.Helper()
+	// Spaces and non-ASCII characters are normal in Windows profile paths.
+	path := filepath.Join(t.TempDir(), "José data", "tamumux.db")
+	s, err := Open(path)
+	must(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	return s, path
+}
+
+func addAccount(t *testing.T, s *Store, id string) api.Account {
+	t.Helper()
+	a, err := s.UpsertAccount(api.Account{
+		ID: id, OwnerID: DefaultOwnerID, BudgetBucketID: DefaultCommercialBucketID, Name: id,
+		BaseURL: "https://chat-api.tamu.ai", Enabled: true, AllowedModels: []string{"m"},
+		ModelAliases: map[string]string{"fast": "m"},
+	})
+	must(t, err)
+	return a
+}
+
+func settle(t *testing.T, s *Store, id string, at time.Time, cost *int64, status api.AttemptStatus) {
+	t.Helper()
+	must(t, s.FinalizeAttempt(api.AttemptRecord{
+		ID: id, BucketID: DefaultCommercialBucketID, BucketKey: api.BucketCommercialCloud, AccountID: "a", AccountName: "Account",
+		CredentialID: "c", CredentialAlias: "key", UpstreamModel: "m", ClientName: "cline", Status: status,
+		StartedAt: at, FinishedAt: &at, InputTokens: 100, OutputTokens: 10, TokenProvenance: api.TokenMeasured,
+		CostMicroUSD: cost, LatencyMs: 100,
+	}))
+}
+
+func TestOpenSeedsDefaultsOnceWithPragmas(t *testing.T) {
+	s, path := openTest(t)
+	for pragma, want := range map[string]string{"journal_mode": "wal", "busy_timeout": "5000", "foreign_keys": "1"} {
+		var got string
+		must(t, s.db.QueryRow("PRAGMA "+pragma).Scan(&got))
+		if got != want {
+			t.Errorf("%s = %s, want %s", pragma, got, want)
+		}
+	}
+	owner, err := s.GetOwner(DefaultOwnerID)
+	must(t, err)
+	if owner.Kind != api.OwnerIndividual {
+		t.Fatalf("owner kind %s", owner.Kind)
+	}
+	want := map[string]int64{DefaultCommercialBucketID: 20_000_000, DefaultHostedBucketID: 100_000_000, DefaultUnknownBucketID: 0}
+	buckets, err := s.ListBuckets()
+	must(t, err)
+	if len(buckets) != len(want) {
+		t.Fatalf("%d buckets", len(buckets))
+	}
+	for _, b := range buckets {
+		if b.DailyLimitMicroUSD != want[b.ID] || b.ResetTimezone != "America/Chicago" || b.ResetHour != 0 ||
+			b.HardCapEnabled || b.WarnThresholdPct != 80 {
+			t.Errorf("bad default bucket %+v", b)
+		}
+	}
+	p, err := s.GetRoutingPolicy()
+	must(t, err)
+	if p.DefaultStrategy != api.StrategyUsageAware || p.UnknownBalancePolicy != api.UnknownPolicyConservative || p.FallbackConsent {
+		t.Fatalf("bad default policy %+v", p)
+	}
+
+	b := buckets[0]
+	b.DailyLimitMicroUSD = 7
+	_, err = s.UpsertBucket(b)
+	must(t, err)
+	must(t, s.Close())
+	s2, err := Open(path)
+	must(t, err)
+	defer s2.Close()
+	if got, _ := s2.GetBucket(b.ID); got.DailyLimitMicroUSD != 7 {
+		t.Fatal("reopening overwrote user settings")
+	}
+}
+
+func TestNewerSchemaIsRefused(t *testing.T) {
+	s, path := openTest(t)
+	_, err := s.db.Exec("PRAGMA user_version = 99")
+	must(t, err)
+	must(t, s.Close())
+	if s2, err := Open(path); err == nil {
+		_ = s2.Close()
+		t.Fatal("opened a database from a newer version")
+	}
+}
+
+func TestInMemoryStore(t *testing.T) {
+	s, err := Open(":memory:")
+	must(t, err)
+	defer s.Close()
+	addAccount(t, s, "a")
+	if _, err := s.QueryUsage(api.UsageQuery{}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAccountAndCredentialCRUD(t *testing.T) {
+	s, _ := openTest(t)
+	a := addAccount(t, s, "a")
+	if a.Weight != 1 || a.ModelAliases["fast"] != "m" || a.CreatedAt.IsZero() {
+		t.Fatalf("bad round trip %+v", a)
+	}
+	a.Name = "renamed"
+	a, err := s.UpsertAccount(a)
+	must(t, err)
+	c, err := s.UpsertCredential(api.Credential{AccountID: "a", Alias: "tamu_personal", VaultRef: "tamumux/default/k", HasSecret: true, Enabled: true})
+	must(t, err)
+	if c.ID == "" || c.State != api.CredStateActive {
+		t.Fatalf("bad credential %+v", c)
+	}
+	must(t, s.TouchCredentialUsed(c.ID, instant(t, "2026-12-22T10:00:00Z")))
+
+	until := instant(t, "2026-12-22T12:00:00Z")
+	must(t, s.UpdateCredentialHealth(c.ID, api.CredStateCooldown, &until, "http_503"))
+	must(t, s.UpdateCredentialHealth(c.ID, api.CredStateCooldown, ptr(until.Add(-time.Hour)), "http_503"))
+	if c, _ = s.GetCredential(c.ID); !c.CooldownUntil.Equal(until) || c.LastUsedAt == nil {
+		t.Fatalf("cooldown was shortened: %+v", c)
+	}
+	must(t, s.UpdateCredentialHealth(c.ID, api.CredStateInvalid, nil, "http_401"))
+	must(t, s.UpdateCredentialHealth(c.ID, api.CredStateCooldown, &until, "http_503"))
+	if c, _ = s.GetCredential(c.ID); c.State != api.CredStateInvalid || c.CooldownUntil != nil {
+		t.Fatalf("cooldown revived an invalid key: %+v", c)
+	}
+
+	must(t, s.DeleteAccount("a"))
+	if _, err := s.GetCredential(c.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("credential survived its account: %v", err)
+	}
+	if err := s.DeleteAccount("a"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second delete: %v", err)
+	}
+	if _, err := s.UpsertCredential(api.Credential{AccountID: "missing", Alias: "x"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("orphan credential: %v", err)
+	}
+}
+
+func TestStoreEnforcesOwnerIsolation(t *testing.T) {
+	s, _ := openTest(t)
+	other, err := s.UpsertOwner(api.Owner{ID: "other", Name: "Other"})
+	must(t, err)
+	for _, b := range DefaultTAMUBuckets(other.ID) {
+		_, err := s.UpsertBucket(b)
+		must(t, err)
+	}
+	_, err = s.UpsertAccount(api.Account{OwnerID: other.ID, BudgetBucketID: DefaultCommercialBucketID, Name: "x"})
+	if !errors.Is(err, ErrIsolation) {
+		t.Errorf("account joined another owner's bucket: %v", err)
+	}
+	_, err = s.UpsertBucket(api.BudgetBucket{OwnerID: DefaultOwnerID, BucketKey: api.BucketCommercialCloud})
+	if !errors.Is(err, ErrIsolation) {
+		t.Errorf("individual got a second commercial allowance: %v", err)
+	}
+	b, err := s.GetBucket(DefaultCommercialBucketID)
+	must(t, err)
+	b.OwnerID = other.ID
+	if _, err = s.UpsertBucket(b); !errors.Is(err, ErrIsolation) {
+		t.Errorf("bucket changed owner: %v", err)
+	}
+
+	pool, err := s.UpsertOwner(api.Owner{ID: "pool", Name: "Pool", Kind: api.OwnerOrgPool, InstitutionalApprovalRef: "MOU-1"})
+	must(t, err)
+	for i := 0; i < 2; i++ {
+		_, err = s.UpsertBucket(api.BudgetBucket{OwnerID: pool.ID, BucketKey: api.BucketCommercialCloud})
+		must(t, err)
+	}
+	pool.Kind = api.OwnerIndividual
+	if _, err = s.UpsertOwner(pool); !errors.Is(err, ErrIsolation) {
+		t.Errorf("pool with several allowances became an individual: %v", err)
+	}
+}
+
+func TestPriceVersions(t *testing.T) {
+	s, _ := openTest(t)
+	jan, jun := instant(t, "2026-01-01T00:00:00Z"), instant(t, "2026-06-01T00:00:00Z")
+	for _, p := range []api.ModelPrice{
+		{ModelID: "m", EffectiveFrom: jan, InputMicroUSDPerMTok: 1},
+		{ModelID: "m", EffectiveFrom: jun, InputMicroUSDPerMTok: 2},
+		{ModelID: "m", EffectiveFrom: jun, InputMicroUSDPerMTok: 3},
+		{ModelID: "m", BucketKey: api.BucketTAMUSHosted, EffectiveFrom: jan, InputMicroUSDPerMTok: 9, CachedInputMicroUSDPerMTok: ptr(int64(0))},
+	} {
+		_, err := s.UpsertModelPrice(p)
+		must(t, err)
+	}
+	check := func(want int64, p *api.ModelPrice, err error) {
+		t.Helper()
+		must(t, err)
+		if (p == nil) != (want == 0) || (p != nil && p.InputMicroUSDPerMTok != want) {
+			t.Errorf("price %+v, want %d", p, want)
+		}
+	}
+	p, err := s.FindEffectivePrice("m", jan.Add(-time.Second))
+	check(0, p, err)
+	p, err = s.FindEffectivePrice("m", jun)
+	check(3, p, err)
+	p, err = s.FindEffectivePrice("missing", jun)
+	check(0, p, err)
+	p, err = s.FindEffectivePriceForBucket("m", api.BucketTAMUSHosted, jun)
+	check(9, p, err)
+	if p.CachedInputMicroUSDPerMTok == nil {
+		t.Error("an explicit zero cached rate was lost")
+	}
+	p, err = s.FindEffectivePriceForBucket("m", api.BucketCommercialCloud, jan)
+	check(1, p, err)
+}
+
+func TestFinalizeIsIdempotent(t *testing.T) {
+	s, _ := openTest(t)
+	at := instant(t, "2026-12-22T15:00:00-06:00")
+	day := func() (int64, int64) {
+		spend, unknown, err := s.SumWindowSpend(DefaultCommercialBucketID, at.Add(-time.Hour), at.Add(time.Hour))
+		must(t, err)
+		return spend, unknown
+	}
+	must(t, s.CreateAttempt(api.AttemptRecord{ID: "x", BucketID: DefaultCommercialBucketID, StartedAt: at, ReservedMicroUSD: 500}))
+	if spend, unknown := day(); spend != 0 || unknown != 0 {
+		t.Fatal("a reservation counted as spend")
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.FinalizeAttempt(api.AttemptRecord{ID: "x", RequestID: "r", Status: api.AttemptCompleted, FinishedAt: &at, CostMicroUSD: ptr(int64(600_000))}); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	must(t, s.FinalizeAttempt(api.AttemptRecord{ID: "x", Status: api.AttemptFailed, FinishedAt: &at, CostMicroUSD: ptr(int64(9_000_000))}))
+	must(t, s.CreateAttempt(api.AttemptRecord{ID: "x", BucketID: DefaultCommercialBucketID, StartedAt: at}))
+	if spend, _ := day(); spend != 600_000 {
+		t.Fatalf("spend %d after duplicate finalize, want 600000", spend)
+	}
+	got, err := s.GetAttempt("x")
+	must(t, err)
+	if got.Status != api.AttemptCompleted || !got.Finalized || got.RequestID != "r" || got.ReservedMicroUSD != 500 {
+		t.Fatalf("duplicate changed the record: %+v", got)
+	}
+}
+
+func TestUnknownCostIsNeverZero(t *testing.T) {
+	s, _ := openTest(t)
+	at := instant(t, "2026-12-22T15:00:00-06:00")
+	settle(t, s, "priced", at, ptr(int64(100)), api.AttemptCompleted)
+	settle(t, s, "unpriced", at, nil, api.AttemptCompleted)
+	settle(t, s, "interrupted", at, nil, api.AttemptUncertain)
+	settle(t, s, "rejected", at, nil, api.AttemptRejected)
+	spend, unknown, err := s.SumWindowSpend(DefaultCommercialBucketID, at, at.Add(time.Second))
+	must(t, err)
+	if spend != 100 || unknown != 2 {
+		t.Fatalf("spend=%d unknown=%d, want 100 and 2", spend, unknown)
+	}
+	must(t, s.FinalizeAttempt(api.AttemptRecord{ID: "contradiction", FinishedAt: &at, CostMicroUSD: ptr(int64(0)), CostProvenance: api.CostUnknown}))
+	if a, _ := s.GetAttempt("contradiction"); a.CostMicroUSD != nil {
+		t.Fatal("unknown cost stored as a number")
+	}
+}
+
+func TestSnapshotLedgerReferenceExample(t *testing.T) {
+	s, _ := openTest(t)
+	two := instant(t, "2025-12-22T14:00:00-06:00")
+	project := func(now time.Time) api.BucketStatus {
+		t.Helper()
+		b, err := s.GetBucket(DefaultCommercialBucketID)
+		must(t, err)
+		st, err := s.BucketStatus(b, 0, 0, now)
+		must(t, err)
+		return st
+	}
+	settle(t, s, "yesterday", two.Add(-24*time.Hour), ptr(int64(3_000_000)), api.AttemptCompleted)
+	settle(t, s, "before", two.Add(-time.Hour), ptr(int64(5_000_000)), api.AttemptCompleted)
+	settle(t, s, "same instant", two, ptr(int64(250_000)), api.AttemptCompleted)
+	if st := project(two); st.ProjectedRemainingMicroUSD != nil || st.LocalSpendWindowMicroUSD != 5_250_000 {
+		t.Fatalf("without snapshot: %+v", st)
+	}
+
+	_, err := s.RecordSnapshot(api.BalanceSnapshot{BucketID: DefaultCommercialBucketID, ReportedRemainingMicroUSD: 14_000_000, CapturedAt: two})
+	must(t, err)
+	settle(t, s, "after 1", two.Add(10*time.Minute), ptr(int64(400_000)), api.AttemptCompleted)
+	settle(t, s, "after 2", two.Add(20*time.Minute), ptr(int64(200_000)), api.AttemptCompleted)
+	if st := project(two.Add(time.Hour)); *st.ProjectedRemainingMicroUSD != 13_400_000 {
+		t.Fatalf("projected %s, want $13.40", api.FormatMicroUSD(*st.ProjectedRemainingMicroUSD))
+	}
+
+	_, err = s.RecordSnapshot(api.BalanceSnapshot{BucketID: DefaultCommercialBucketID, ReportedRemainingMicroUSD: 12_900_000, CapturedAt: two.Add(30 * time.Minute)})
+	must(t, err)
+	st := project(two.Add(time.Hour))
+	if *st.ProjectedRemainingMicroUSD != 12_900_000 {
+		t.Fatalf("projected %s, want $12.90", api.FormatMicroUSD(*st.ProjectedRemainingMicroUSD))
+	}
+	if st.LocalSpendWindowMicroUSD != 5_850_000 {
+		t.Fatalf("superseding snapshot altered local spend: %d", st.LocalSpendWindowMicroUSD)
+	}
+	settle(t, s, "after 3", two.Add(40*time.Minute), ptr(int64(100_000)), api.AttemptCompleted)
+	if st := project(two.Add(time.Hour)); *st.ProjectedRemainingMicroUSD != 12_800_000 {
+		t.Fatalf("projection after second snapshot: %d", *st.ProjectedRemainingMicroUSD)
+	}
+	if history, _ := s.ListSnapshots(DefaultCommercialBucketID); len(history) != 2 {
+		t.Fatalf("history has %d snapshots", len(history))
+	}
+	if st := project(two.Add(24 * time.Hour)); st.LatestSnapshot != nil || st.LocalSpendWindowMicroUSD != 0 {
+		t.Fatalf("state leaked past the reset: %+v", st)
+	}
+}
+
+func TestSpendWindowsAcrossDST(t *testing.T) {
+	s, _ := openTest(t)
+	b, err := s.GetBucket(DefaultCommercialBucketID)
+	must(t, err)
+	for i, tc := range []struct{ first, last, next string }{
+		{"2026-03-08T00:00:00-06:00", "2026-03-08T23:59:59-05:00", "2026-03-09T00:00:00-05:00"},
+		{"2026-11-01T00:00:00-05:00", "2026-11-01T23:59:59-06:00", "2026-11-02T00:00:00-06:00"},
+	} {
+		for j, at := range []string{tc.first, tc.last, tc.next} {
+			settle(t, s, fmt.Sprintf("%d-%d", i, j), instant(t, at), ptr(int64(1)), api.AttemptCompleted)
+		}
+		st, err := s.BucketStatus(b, 0, 0, instant(t, tc.last))
+		must(t, err)
+		if st.LocalSpendWindowMicroUSD != 2 {
+			t.Errorf("DST day %s: spend %d, want 2", tc.first, st.LocalSpendWindowMicroUSD)
+		}
+	}
+}
+
+func TestQueryUsage(t *testing.T) {
+	s, _ := openTest(t)
+	now := instant(t, "2026-12-22T15:00:00-06:00")
+	must(t, s.CreateRequest(api.RequestRecord{ID: "r1", OwnerID: DefaultOwnerID, RequestedModel: "fast", CreatedAt: now}))
+	// Two attempts for one request, then one unlinked attempt.
+	for i, st := range []api.AttemptStatus{api.AttemptRejected, api.AttemptCompleted} {
+		rec := api.AttemptRecord{
+			ID: fmt.Sprint("r1-", i), RequestID: "r1", BucketID: DefaultCommercialBucketID, AccountID: "a", AccountName: "Account",
+			CredentialID: fmt.Sprint("c", i), CredentialAlias: fmt.Sprint("key ", i), UpstreamModel: "m", ClientName: "opencode",
+			Status: st, StartedAt: now, FinishedAt: &now, LatencyMs: 200,
+		}
+		if st == api.AttemptCompleted {
+			rec.InputTokens, rec.CachedTokens, rec.TokenProvenance, rec.CostMicroUSD = 1000, 400, api.TokenMeasured, ptr(int64(2000))
+		}
+		must(t, s.FinalizeAttempt(rec))
+	}
+	settle(t, s, "solo", now, nil, api.AttemptCompleted)
+	settle(t, s, "earlier this month", now.AddDate(0, 0, -10), ptr(int64(10)), api.AttemptCompleted)
+	settle(t, s, "last month", now.AddDate(0, 0, -25), ptr(int64(100)), api.AttemptCompleted)
+	settle(t, s, "too old", now.AddDate(0, 0, -40), ptr(int64(1000)), api.AttemptCompleted)
+
+	rep, err := s.QueryUsage(api.UsageQuery{Range: "today"}, now)
+	must(t, err)
+	if rep.TotalRequests != 2 || rep.TotalAttempts != 3 || rep.TotalFailures != 1 || rep.KnownCostMicroUSD != 2000 ||
+		rep.UnknownCostCount != 1 || rep.CachedTokens != 400 || rep.MeasuredCoverage != 100 {
+		t.Fatalf("today: %+v", rep)
+	}
+	if len(rep.ByModel) != 1 || len(rep.ByAlias) != 3 || len(rep.ByAccount) != 1 || len(rep.ByBucket) != 1 ||
+		len(rep.ByClient) != 2 || len(rep.Buckets) != 3 || rep.ByBucket[0].Label != "Commercial cloud" {
+		t.Fatalf("breakdowns: %+v", rep)
+	}
+	for _, tc := range []struct {
+		q    api.UsageQuery
+		cost int64
+	}{
+		{api.UsageQuery{Range: "month"}, 2010},
+		{api.UsageQuery{Range: "30d"}, 2110},
+		{api.UsageQuery{Range: "custom", From: ptr(now.AddDate(0, 0, -50)), To: ptr(now.AddDate(0, 0, -30))}, 1000},
+		{api.UsageQuery{Range: "today", ClientName: "opencode"}, 2000},
+		{api.UsageQuery{Range: "today", ClientName: "cline"}, 0},
+		{api.UsageQuery{Range: "today", Model: "fast"}, 2000},
+		{api.UsageQuery{Range: "today", OwnerID: "someone else"}, 0},
+		{api.UsageQuery{Range: "today", BucketID: DefaultHostedBucketID}, 0},
+	} {
+		rep, err := s.QueryUsage(tc.q, now)
+		must(t, err)
+		if rep.KnownCostMicroUSD != tc.cost {
+			t.Errorf("%+v: cost %d, want %d", tc.q, rep.KnownCostMicroUSD, tc.cost)
+		}
+	}
+	for _, bad := range []api.UsageQuery{{Range: "decade"}, {Range: "custom"}, {GroupBy: "prompt"}, {Range: "custom", From: &now, To: &now}} {
+		if _, err := s.QueryUsage(bad, now); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%+v accepted: %v", bad, err)
+		}
+	}
+}
+
+func TestSessionPinOutlivesAccount(t *testing.T) {
+	s, _ := openTest(t)
+	addAccount(t, s, "a")
+	must(t, s.SetSessionPin("resp", "a", "c", "m"))
+	must(t, s.DeleteAccount("a"))
+	acct, cred, model, ok, err := s.GetSessionPin("resp")
+	if err != nil || !ok || acct != "a" || cred != "c" || model != "m" {
+		t.Fatalf("pin lost: %s %s %s %v %v", acct, cred, model, ok, err)
+	}
+	if _, _, _, ok, err := s.GetSessionPin("nope"); ok || err != nil {
+		t.Fatalf("missing pin: %v %v", ok, err)
+	}
+	if n, err := s.PruneSessionPins(time.Now().Add(time.Hour)); n != 1 || err != nil {
+		t.Fatalf("pruned %d, %v", n, err)
+	}
+}
+
+func TestAuditSearchAndPrune(t *testing.T) {
+	s, _ := openTest(t)
+	must(t, s.AppendAudit(api.AuditEvent{Timestamp: time.Now().AddDate(0, 0, -40), Category: "route", MessageRedacted: "old"}))
+	for i := 0; i < 5; i++ {
+		must(t, s.AppendAudit(api.AuditEvent{Category: "route", MessageRedacted: fmt.Sprintf("event %d at 100%%", i)}))
+	}
+	if ev, err := s.ListAudit(2, ""); err != nil || len(ev) != 2 || !strings.HasPrefix(ev[0].MessageRedacted, "event 4") {
+		t.Fatalf("newest first: %+v %v", ev, err)
+	}
+	if ev, _ := s.ListAudit(0, "100%"); len(ev) != 5 {
+		t.Fatalf("literal search found %d", len(ev))
+	}
+	if ev, _ := s.ListAudit(0, "e%t"); len(ev) != 0 {
+		t.Fatal("wildcards in a search were interpreted")
+	}
+	if n, err := s.PruneAudit(30, 3); n != 3 || err != nil {
+		t.Fatalf("pruned %d, %v", n, err)
+	}
+}
+
+func TestSecretsNeverReachDisk(t *testing.T) {
+	s, path := openTest(t)
+	const canary = "sk-canary0123456789abcdefSECRET"
+	addAccount(t, s, "a")
+	for name, err := range map[string]error{
+		"alias":     second(s.UpsertCredential(api.Credential{AccountID: "a", Alias: canary})),
+		"vault ref": second(s.UpsertCredential(api.Credential{AccountID: "a", Alias: "k", VaultRef: canary})),
+		"account":   second(s.UpsertAccount(api.Account{OwnerID: DefaultOwnerID, BudgetBucketID: DefaultCommercialBucketID, Name: canary})),
+		"base URL":  second(s.UpsertAccount(api.Account{OwnerID: DefaultOwnerID, BudgetBucketID: DefaultCommercialBucketID, Name: "n", BaseURL: "https://u:" + canary + "@host"})),
+		"owner":     second(s.UpsertOwner(api.Owner{Name: "o", Notes: canary})),
+	} {
+		if !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s accepted a secret: %v", name, err)
+		}
+	}
+	now := time.Now()
+	must(t, s.AppendAudit(api.AuditEvent{MessageRedacted: "Authorization: Bearer " + canary, ReasonCode: canary, CredentialAlias: canary, Model: canary}))
+	must(t, s.CreateRequest(api.RequestRecord{ID: "r", RequestedModel: canary, ClientName: canary, RouteReason: canary}))
+	must(t, s.CompleteRequest(api.RequestRecord{ID: "r", Status: "failed", RouteReason: canary}))
+	must(t, s.FinalizeAttempt(api.AttemptRecord{ID: "x", FinishedAt: &now, ReasonCode: canary, UpstreamModel: canary}))
+	_, err := s.RecordSnapshot(api.BalanceSnapshot{BucketID: DefaultCommercialBucketID, Note: canary})
+	must(t, err)
+
+	backup := filepath.Join(t.TempDir(), "copy.db")
+	must(t, s.BackupTo(backup))
+	for _, f := range []string{path, path + "-wal", backup} {
+		data, err := os.ReadFile(f)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), "canary0123456789") {
+			t.Errorf("secret found in %s", filepath.Base(f))
+		}
+	}
+}
+
+func second[T any](_ T, err error) error { return err }
+
+func TestBackupIsConsistentAndReplaceable(t *testing.T) {
+	s, path := openTest(t)
+	addAccount(t, s, "a")
+	dest := filepath.Join(t.TempDir(), "back ups", "tamumux.db")
+	must(t, s.BackupTo(dest))
+	addAccount(t, s, "b")
+	must(t, s.BackupTo(dest))
+	if err := s.BackupTo(path); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("overwrote the live database: %v", err)
+	}
+	copied, err := Open(dest)
+	must(t, err)
+	defer copied.Close()
+	if accounts, err := copied.ListAccounts(); err != nil || len(accounts) != 2 {
+		t.Fatalf("backup has %d accounts, %v", len(accounts), err)
+	}
+	if left, _ := filepath.Glob(dest + ".tmp*"); len(left) != 0 {
+		t.Fatalf("temporary files left: %v", left)
+	}
+}
+
+func TestRecoverInterruptedAfterRestart(t *testing.T) {
+	s, path := openTest(t)
+	at := instant(t, "2026-12-22T10:00:00-06:00")
+	must(t, s.CreateAttempt(api.AttemptRecord{ID: "x", BucketID: DefaultCommercialBucketID, StartedAt: at, ReservedMicroUSD: 700}))
+	if n, err := s.RecoverInterrupted(); n != 0 || err != nil {
+		t.Fatalf("recovered this process's own reservation: %d %v", n, err)
+	}
+	must(t, s.Close())
+	s2, err := Open(path)
+	must(t, err)
+	defer s2.Close()
+	if n, err := s2.RecoverInterrupted(); n != 1 || err != nil {
+		t.Fatalf("recovered %d, %v", n, err)
+	}
+	a, err := s2.GetAttempt("x")
+	must(t, err)
+	if a.Status != api.AttemptUncertain || a.CostMicroUSD != nil || !a.Finalized {
+		t.Fatalf("bad recovery: %+v", a)
+	}
+	if held, _ := s2.SumUnknownReserved(DefaultCommercialBucketID, at.Add(-time.Hour), at.Add(time.Hour)); held != 700 {
+		t.Fatalf("held %d", held)
+	}
+}
+
+func TestConcurrentWritersAndReaders(t *testing.T) {
+	s, _ := openTest(t)
+	at := instant(t, "2026-12-22T15:00:00-06:00")
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				id := fmt.Sprintf("%d-%d", i, j)
+				rec := api.AttemptRecord{ID: id, BucketID: DefaultCommercialBucketID, StartedAt: at, FinishedAt: &at, Status: api.AttemptCompleted, CostMicroUSD: ptr(int64(1))}
+				if err := errors.Join(s.CreateAttempt(rec), s.FinalizeAttempt(rec)); err != nil {
+					t.Error(err)
+				}
+				if _, err := s.ListAccounts(); err != nil {
+					t.Error(err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if spend, _, err := s.SumWindowSpend(DefaultCommercialBucketID, at, at.Add(1)); spend != 160 || err != nil {
+		t.Fatalf("spend %d, %v", spend, err)
+	}
+}
+
+func TestAccountOwnerIsImmutable(t *testing.T) {
+	s, _ := openTest(t)
+	a := addAccount(t, s, "a")
+	other, err := s.UpsertOwner(api.Owner{ID: "other", Name: "Other"})
+	must(t, err)
+	b, err := s.UpsertBucket(DefaultTAMUBuckets(other.ID)[0])
+	must(t, err)
+	a.OwnerID, a.BudgetBucketID = other.ID, b.ID // consistent, but still a transfer
+	if _, err = s.UpsertAccount(a); !errors.Is(err, ErrIsolation) {
+		t.Fatalf("account changed owner: %v", err)
+	}
+	if got, _ := s.GetAccount("a"); got.OwnerID != DefaultOwnerID || got.BudgetBucketID != DefaultCommercialBucketID {
+		t.Fatalf("rejected transfer was stored: %+v", got)
+	}
+}
+
+func TestCredentialAccountIsImmutable(t *testing.T) {
+	s, _ := openTest(t)
+	addAccount(t, s, "a")
+	addAccount(t, s, "b")
+	c, err := s.UpsertCredential(api.Credential{AccountID: "a", Alias: "k", HasSecret: true})
+	must(t, err)
+	moved := c
+	moved.AccountID = "b"
+	if _, err = s.UpsertCredential(moved); !errors.Is(err, ErrIsolation) {
+		t.Fatalf("credential changed account: %v", err)
+	}
+	c.Alias = "renamed"
+	if c, err = s.UpsertCredential(c); err != nil || c.AccountID != "a" || c.Alias != "renamed" {
+		t.Fatalf("ordinary update: %+v %v", c, err)
+	}
+}
+
+func TestBaseURLIsFixedWhileAKeyIsStored(t *testing.T) {
+	s, _ := openTest(t)
+	a := addAccount(t, s, "a")
+	move := func(url string) error {
+		next := a
+		next.BaseURL = url
+		_, err := s.UpsertAccount(next)
+		return err
+	}
+	must(t, move("https://one.example")) // no keys yet
+	c, err := s.UpsertCredential(api.Credential{AccountID: "a", Alias: "k"})
+	must(t, err)
+	must(t, move("https://two.example")) // metadata without a secret
+	c.HasSecret, c.State = true, api.CredStateDisabled
+	c, err = s.UpsertCredential(c)
+	must(t, err)
+	if err := move("https://evil.example"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a stored key was redirected: %v", err)
+	}
+	if got, _ := s.GetAccount("a"); got.BaseURL != "https://two.example" {
+		t.Fatalf("rejected URL was stored: %s", got.BaseURL)
+	}
+	a.Name = "renamed"
+	must(t, move("https://two.example")) // other edits still work
+	must(t, s.DeleteCredential(c.ID))
+	must(t, move("https://three.example"))
+}
+
+func TestAccountProviderMatchesBucket(t *testing.T) {
+	s, _ := openTest(t)
+	a := addAccount(t, s, "a")
+	for _, p := range []api.ProviderType{api.ProviderOpenAICompatible, api.ProviderMock} {
+		a.ProviderType = p
+		if _, err := s.UpsertAccount(a); !errors.Is(err, ErrIsolation) {
+			t.Errorf("%s account joined a TAMU bucket: %v", p, err)
+		}
+	}
+	generic, err := s.UpsertBucket(api.BudgetBucket{OwnerID: DefaultOwnerID, ProviderType: api.ProviderOpenAICompatible, BucketKey: api.BucketCustom})
+	must(t, err)
+	if _, err = s.UpsertAccount(api.Account{OwnerID: DefaultOwnerID, BudgetBucketID: generic.ID, Name: "x"}); !errors.Is(err, ErrIsolation) {
+		t.Errorf("TAMU account joined a generic bucket: %v", err)
+	}
+	// The bucket side cannot break the match either, which would free its
+	// allowance category for a second TAMU bucket.
+	b, err := s.GetBucket(DefaultCommercialBucketID)
+	must(t, err)
+	b.ProviderType = api.ProviderOpenAICompatible
+	if _, err = s.UpsertBucket(b); !errors.Is(err, ErrIsolation) {
+		t.Errorf("bucket in use changed provider: %v", err)
+	}
+}
+
+func TestIndividualTAMUBucketsAreCanonicalAndUnique(t *testing.T) {
+	s, _ := openTest(t)
+	for _, key := range []api.BucketKey{"", api.BucketUnknown, api.BucketCommercialCloud, api.BucketTAMUSHosted, api.BucketCustom, "commercial_cloud_2"} {
+		if _, err := s.UpsertBucket(api.BudgetBucket{OwnerID: DefaultOwnerID, BucketKey: key}); !errors.Is(err, ErrIsolation) {
+			t.Errorf("extra TAMU bucket %q: %v", key, err)
+		}
+	}
+	b, err := s.GetBucket(DefaultUnknownBucketID)
+	must(t, err)
+	b.BucketKey = api.BucketCustom
+	if _, err = s.UpsertBucket(b); !errors.Is(err, ErrIsolation) {
+		t.Errorf("existing bucket became custom: %v", err)
+	}
+	// Other providers, and approved pools, are not limited.
+	_, err = s.UpsertBucket(api.BudgetBucket{OwnerID: DefaultOwnerID, ProviderType: api.ProviderOpenAICompatible, BucketKey: api.BucketCustom})
+	must(t, err)
+	pool, err := s.UpsertOwner(api.Owner{ID: "pool", Name: "Pool", Kind: api.OwnerOrgPool, InstitutionalApprovalRef: "MOU-1"})
+	must(t, err)
+	_, err = s.UpsertBucket(api.BudgetBucket{OwnerID: pool.ID, BucketKey: api.BucketCustom})
+	must(t, err)
+	pool.Kind = api.OwnerIndividual
+	if _, err = s.UpsertOwner(pool); !errors.Is(err, ErrIsolation) {
+		t.Errorf("pool with a custom TAMU bucket became an individual: %v", err)
+	}
+}
+
+func TestFutureSnapshotsCannotHideSpend(t *testing.T) {
+	s, _ := openTest(t)
+	record := func(at time.Time) (api.BalanceSnapshot, error) {
+		return s.RecordSnapshot(api.BalanceSnapshot{BucketID: DefaultCommercialBucketID, ReportedRemainingMicroUSD: 9_000_000, CapturedAt: at})
+	}
+	for _, d := range []time.Duration{3 * time.Minute, time.Hour, 24 * time.Hour} {
+		if _, err := record(time.Now().Add(d)); !errors.Is(err, ErrInvalid) {
+			t.Errorf("snapshot %s ahead: %v", d, err)
+		}
+	}
+	// Clock skew is tolerated, but must not open a blind spot.
+	snap, err := record(time.Now().Add(time.Minute))
+	must(t, err)
+	if snap.CapturedAt.After(time.Now()) {
+		t.Fatalf("stored a future capture time %s", snap.CapturedAt)
+	}
+
+	// A future row that is already on disk is ignored until its time comes.
+	s, _ = openTest(t)
+	now := instant(t, "2025-12-22T14:00:00-06:00")
+	insert := func(id string, at time.Time, remaining int64) {
+		_, err := s.db.Exec(`INSERT INTO snapshots (`+snapshotCols+`) VALUES (?,?,?,?,?,?,?)`, id, DefaultCommercialBucketID, remaining, toNS(at), api.SnapshotManual, "", toNS(now))
+		must(t, err)
+	}
+	insert("future", now.Add(time.Hour), 20_000_000)
+	b, err := s.GetBucket(DefaultCommercialBucketID)
+	must(t, err)
+	if st, err := s.BucketStatus(b, 0, 0, now); err != nil || st.LatestSnapshot != nil {
+		t.Fatalf("future snapshot in use: %+v %v", st, err)
+	}
+	insert("current", now.Add(-time.Hour), 10_000_000)
+	settle(t, s, "spend", now.Add(-time.Minute), ptr(int64(4_000_000)), api.AttemptCompleted)
+	st, err := s.BucketStatus(b, 0, 0, now)
+	must(t, err)
+	if st.ProjectedRemainingMicroUSD == nil || *st.ProjectedRemainingMicroUSD != 6_000_000 {
+		t.Fatalf("spend hidden by a future snapshot: %+v", st)
+	}
+	if snap, err := s.LatestSnapshot(b.ID, st.WindowStart, now.Add(-time.Hour)); err != nil || snap == nil || snap.ID != "current" {
+		t.Fatalf("a snapshot taken exactly now counts: %+v %v", snap, err)
+	}
+}

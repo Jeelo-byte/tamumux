@@ -1,0 +1,13 @@
+[Unit]
+Description=TamuMux per-user gateway daemon
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/tamumuxd
+Restart=on-failure
+RestartSec=2
+Environment=TAMUMUX_PROFILE=default
+
+[Install]
+WantedBy=default.target

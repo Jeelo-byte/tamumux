@@ -1,0 +1,33 @@
+{
+  "name": "opencode-tamumux",
+  "version": "2.0.0",
+  "description": "Read-only TamuMux local gateway health and usage status plugin for OpenCode",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "commands",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node ./scripts/build.mjs",
+    "test": "node --test ./test/*.test.mjs"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "tamumux",
+    "tamu",
+    "openai-compatible"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

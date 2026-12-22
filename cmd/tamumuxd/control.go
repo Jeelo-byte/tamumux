@@ -1,0 +1,896 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jeelo-byte/tamumux/internal/accounting"
+	"github.com/jeelo-byte/tamumux/internal/api"
+	"github.com/jeelo-byte/tamumux/internal/config"
+	"github.com/jeelo-byte/tamumux/internal/integrations"
+	"github.com/jeelo-byte/tamumux/internal/ipc"
+	"github.com/jeelo-byte/tamumux/internal/store"
+	"github.com/jeelo-byte/tamumux/internal/updater"
+	"github.com/jeelo-byte/tamumux/internal/vault"
+	"github.com/jeelo-byte/tamumux/internal/version"
+)
+
+func (d *Daemon) controlMux() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/control/v1/ping", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "version": version.Version, "profile": d.paths.Profile})
+	})
+
+	mux.HandleFunc("/control/v1/status", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		writeJSON(w, http.StatusOK, d.buildStatus(r.Context()))
+	})
+
+	mux.HandleFunc("/control/v1/service/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		var req struct {
+			Drain bool `json:"drain"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			_ = d.Shutdown(context.Background(), req.Drain)
+		}()
+	})
+
+	mux.HandleFunc("/control/v1/settings", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			d.mu.RLock()
+			s := d.settings
+			d.mu.RUnlock()
+			writeJSON(w, http.StatusOK, s)
+		case http.MethodPut:
+			var next config.Settings
+			if err := json.NewDecoder(r.Body).Decode(&next); err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid settings JSON")
+				return
+			}
+			if next.InferencePort <= 0 || next.InferencePort > 65535 {
+				writeErr(w, http.StatusBadRequest, "inference_port must be 1..65535")
+				return
+			}
+			if next.DefaultResetTimezone == "" {
+				next.DefaultResetTimezone = config.DefaultResetTimezone
+			}
+			if _, err := time.LoadLocation(next.DefaultResetTimezone); err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid timezone: "+next.DefaultResetTimezone)
+				return
+			}
+			d.mu.Lock()
+			prevAutostart := d.settings.StartAtLogin
+			d.settings = next
+			d.mu.Unlock()
+			if err := config.SaveSettings(d.paths, next); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if prevAutostart != next.StartAtLogin {
+				_ = d.applyAutostart(next.StartAtLogin)
+			}
+			d.bus.Publish("settings", "settings updated", nil)
+			writeJSON(w, http.StatusOK, next)
+		default:
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	})
+
+	mux.HandleFunc("/control/v1/local-key/reveal", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		var req struct {
+			Confirm bool `json:"confirm"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !req.Confirm {
+			writeErr(w, http.StatusBadRequest, "explicit confirmation required to reveal local key")
+			return
+		}
+		key, err := d.vault.Get(localKeyVaultRef)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "local key unavailable in vault")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"local_key": key})
+	})
+
+	mux.HandleFunc("/control/v1/local-key/rotate", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		var req struct {
+			Confirm bool `json:"confirm"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !req.Confirm {
+			writeErr(w, http.StatusBadRequest, "explicit confirmation required to rotate local key")
+			return
+		}
+		key, err := vault.GenerateLocalBearerKey()
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if err := d.vault.Set(localKeyVaultRef, key); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		_ = d.store.AppendAudit(api.AuditEvent{
+			Level:           "warn",
+			Category:        "security",
+			ReasonCode:      "local_key_rotated",
+			MessageRedacted: "local bearer key rotated; update connected IDE clients",
+		})
+		d.bus.Publish("status", "local bearer key rotated", nil)
+		writeJSON(w, http.StatusOK, map[string]string{"local_key": key})
+	})
+
+	mux.HandleFunc("/control/v1/owners", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			list, err := d.store.ListOwners()
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, list)
+		case http.MethodPost:
+			var o api.Owner
+			if err := json.NewDecoder(r.Body).Decode(&o); err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid owner JSON")
+				return
+			}
+			saved, err := d.store.UpsertOwner(o)
+			if err != nil {
+				writeStoreErr(w, err)
+				return
+			}
+			// Ensure individual owners get their isolated TAMU budget buckets without overwriting existing ones.
+			if saved.Kind == api.OwnerIndividual {
+				existing, _ := d.store.ListBuckets()
+				hasKey := map[api.BucketKey]bool{}
+				for _, b := range existing {
+					if b.OwnerID == saved.ID && b.ProviderType == api.ProviderTAMU {
+						hasKey[b.BucketKey] = true
+					}
+				}
+				for _, b := range store.DefaultTAMUBuckets(saved.ID) {
+					if !hasKey[b.BucketKey] {
+						_, _ = d.store.UpsertBucket(b)
+					}
+				}
+			}
+			d.bus.Publish("owner", "owner saved: "+saved.Name, saved)
+			writeJSON(w, http.StatusOK, saved)
+		default:
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	})
+
+	mux.HandleFunc("/control/v1/buckets", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			list, err := d.router.BucketStatuses(r.Context())
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, list)
+		case http.MethodPut:
+			var b api.BudgetBucket
+			if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid bucket JSON")
+				return
+			}
+			saved, err := d.store.UpsertBucket(b)
+			if err != nil {
+				writeStoreErr(w, err)
+				return
+			}
+			d.bus.Publish("bucket", "budget updated: "+saved.Name, saved)
+			writeJSON(w, http.StatusOK, saved)
+		default:
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	})
+
+	mux.HandleFunc("/control/v1/accounts", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			list, err := d.store.ListAccounts()
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, list)
+		case http.MethodPut:
+			var a api.Account
+			if err := json.NewDecoder(r.Body).Decode(&a); err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid account JSON")
+				return
+			}
+			saved, err := d.store.UpsertAccount(a)
+			if err != nil {
+				writeStoreErr(w, err)
+				return
+			}
+			d.bus.Publish("account", "account saved: "+saved.Name, saved)
+			writeJSON(w, http.StatusOK, saved)
+		default:
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	})
+
+	mux.HandleFunc("/control/v1/accounts/", func(w http.ResponseWriter, r *http.Request) {
+		id, err := url.PathUnescape(strings.TrimPrefix(r.URL.Path, "/control/v1/accounts/"))
+		if err != nil || id == "" {
+			writeErr(w, http.StatusBadRequest, "missing account id")
+			return
+		}
+		if r.Method != http.MethodDelete {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		// Collect credential vault refs before DB delete; remove from vault only after DB delete succeeds.
+		var vaultRefs []string
+		if creds, err := d.store.ListCredentials(); err == nil {
+			for _, c := range creds {
+				if c.AccountID == id && c.VaultRef != "" {
+					vaultRefs = append(vaultRefs, c.VaultRef)
+				}
+			}
+		}
+		if err := d.store.DeleteAccount(id); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		for _, ref := range vaultRefs {
+			_ = d.vault.Delete(ref)
+		}
+		d.bus.Publish("account", "account removed: "+id, map[string]string{"id": id})
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+
+	mux.HandleFunc("/control/v1/credentials", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			list, err := d.store.ListCredentials()
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, list)
+		case http.MethodPut:
+			var req ipc.UpsertCredentialRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid credential JSON")
+				return
+			}
+			cred := api.Credential{
+				ID:        req.ID,
+				AccountID: req.AccountID,
+				Alias:     req.Alias,
+				Priority:  req.Priority,
+				Enabled:   req.Enabled,
+			}
+			var existingCred *api.Credential
+			if cred.ID != "" {
+				if existing, err := d.store.GetCredential(cred.ID); err == nil {
+					existingCred = &existing
+					if cred.AccountID != "" && cred.AccountID != existing.AccountID {
+						writeErr(w, http.StatusBadRequest, "credential account association is immutable; create a new credential on the target account")
+						return
+					}
+					cred.AccountID = existing.AccountID
+					cred.VaultRef = existing.VaultRef
+					cred.HasSecret = existing.HasSecret
+					cred.State = existing.State
+					cred.CooldownUntil = existing.CooldownUntil
+					cred.LastErrorCode = existing.LastErrorCode
+					cred.LastTestedAt = existing.LastTestedAt
+					cred.LastUsedAt = existing.LastUsedAt
+					cred.CreatedAt = existing.CreatedAt
+				}
+			} else {
+				cred.ID = newCredentialID()
+			}
+			// Verify account exists before touching the OS vault.
+			if _, err := d.store.GetAccount(cred.AccountID); err != nil {
+				writeStoreErr(w, err)
+				return
+			}
+			if cred.VaultRef == "" {
+				cred.VaultRef = "cred_" + cred.ID
+			}
+			newSecret := strings.TrimSpace(req.Secret)
+			var prevSecret string
+			var hadPrevSecret bool
+			if newSecret != "" {
+				if existingCred != nil {
+					if old, gerr := d.vault.Get(cred.VaultRef); gerr == nil {
+						prevSecret = old
+						hadPrevSecret = true
+					}
+				}
+				cred.HasSecret = true
+				if cred.State == api.CredStateInvalid || cred.State == api.CredStateCooldown || cred.State == "" {
+					cred.State = api.CredStateActive
+					cred.CooldownUntil = nil
+					cred.LastErrorCode = ""
+				}
+			} else {
+				cred.HasSecret = d.vault.Has(cred.VaultRef)
+			}
+			if !cred.Enabled {
+				cred.State = api.CredStateDisabled
+			} else if cred.State == "" || cred.State == api.CredStateDisabled {
+				cred.State = api.CredStateActive
+			}
+			// Write SQLite metadata first (validates alias/secrets/constraints), then write vault; rollback on failure.
+			saved, err := d.store.UpsertCredential(cred)
+			if err != nil {
+				writeStoreErr(w, err)
+				return
+			}
+			if newSecret != "" {
+				if err := d.vault.Set(cred.VaultRef, newSecret); err != nil {
+					if existingCred == nil {
+						_ = d.store.DeleteCredential(saved.ID)
+					} else if hadPrevSecret {
+						_ = d.vault.Set(cred.VaultRef, prevSecret)
+					}
+					writeErr(w, http.StatusInternalServerError, "vault write failed: "+err.Error())
+					return
+				}
+			}
+			_ = d.store.AppendAudit(api.AuditEvent{
+				Level:           "info",
+				Category:        "credential",
+				CredentialAlias: saved.Alias,
+				ReasonCode:      "credential_saved",
+				MessageRedacted: "credential saved: " + saved.Alias,
+			})
+			d.bus.Publish("credential", "credential saved: "+saved.Alias, saved)
+			writeJSON(w, http.StatusOK, saved)
+		default:
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	})
+
+	mux.HandleFunc("/control/v1/credentials/", func(w http.ResponseWriter, r *http.Request) {
+		rest := strings.TrimPrefix(r.URL.Path, "/control/v1/credentials/")
+		if strings.HasSuffix(rest, "/test") {
+			if r.Method != http.MethodPost {
+				writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			id, err := url.PathUnescape(strings.TrimSuffix(rest, "/test"))
+			if err != nil || id == "" {
+				writeErr(w, http.StatusBadRequest, "missing credential id")
+				return
+			}
+			res, err := d.gateway.TestCredential(r.Context(), id)
+			if err != nil {
+				writeStoreErr(w, err)
+				return
+			}
+			if cred, gerr := d.store.GetCredential(id); gerr == nil {
+				now := time.Now().UTC()
+				cred.LastTestedAt = &now
+				if res.OK && cred.State == api.CredStateInvalid {
+					cred.State = api.CredStateActive
+					cred.LastErrorCode = ""
+				}
+				_, _ = d.store.UpsertCredential(cred)
+			}
+			d.bus.Publish("credential", "credential tested: "+id, res)
+			writeJSON(w, http.StatusOK, res)
+			return
+		}
+		if r.Method != http.MethodDelete {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		id, err := url.PathUnescape(rest)
+		if err != nil || id == "" {
+			writeErr(w, http.StatusBadRequest, "missing credential id")
+			return
+		}
+		var vaultRef string
+		if cred, gerr := d.store.GetCredential(id); gerr == nil {
+			vaultRef = cred.VaultRef
+		}
+		if err := d.store.DeleteCredential(id); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		if vaultRef != "" {
+			_ = d.vault.Delete(vaultRef)
+		}
+		d.bus.Publish("credential", "credential removed locally: "+id, map[string]string{"id": id})
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+
+	mux.HandleFunc("/control/v1/routing/policy", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			p, err := d.store.GetRoutingPolicy()
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, p)
+		case http.MethodPut:
+			var p api.RoutingPolicy
+			if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid policy JSON")
+				return
+			}
+			saved, err := d.store.UpsertRoutingPolicy(p)
+			if err != nil {
+				writeStoreErr(w, err)
+				return
+			}
+			d.bus.Publish("policy", "routing policy updated", saved)
+			writeJSON(w, http.StatusOK, saved)
+		default:
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	})
+
+	mux.HandleFunc("/control/v1/routing/simulate", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		var req api.SimulateRouteRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid simulate JSON")
+			return
+		}
+		res, err := d.router.Simulate(r.Context(), req)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("/control/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		refresh := r.URL.Query().Get("refresh") == "true"
+		models, stale := d.gateway.CachedModels()
+		if refresh || len(models) == 0 {
+			if fresh, err := d.gateway.RefreshModels(r.Context()); err == nil {
+				models = fresh
+				stale = false
+			}
+		}
+		// Mark whether each model has a known price.
+		now := time.Now().UTC()
+		for i := range models {
+			p, _ := d.store.FindEffectivePriceForBucket(models[i].ID, models[i].BucketKey, now)
+			models[i].HasKnownPrice = p != nil
+			models[i].Stale = stale
+		}
+		writeJSON(w, http.StatusOK, models)
+	})
+
+	mux.HandleFunc("/control/v1/prices", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			list, err := d.store.ListModelPrices()
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, list)
+		case http.MethodPut:
+			var p api.ModelPrice
+			if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid price JSON")
+				return
+			}
+			saved, err := d.store.UpsertModelPrice(p)
+			if err != nil {
+				writeStoreErr(w, err)
+				return
+			}
+			d.bus.Publish("price", "price saved for "+saved.ModelID, saved)
+			writeJSON(w, http.StatusOK, saved)
+		default:
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	})
+
+	mux.HandleFunc("/control/v1/snapshots", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			list, err := d.store.ListSnapshots(r.URL.Query().Get("bucket_id"))
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, list)
+		case http.MethodPost:
+			var snap api.BalanceSnapshot
+			if err := json.NewDecoder(r.Body).Decode(&snap); err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid snapshot JSON")
+				return
+			}
+			saved, err := d.store.RecordSnapshot(snap)
+			if err != nil {
+				writeStoreErr(w, err)
+				return
+			}
+			d.bus.Publish("snapshot", "balance snapshot recorded", saved)
+			writeJSON(w, http.StatusOK, saved)
+		default:
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+	})
+
+	mux.HandleFunc("/control/v1/usage/report", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		var q api.UsageQuery
+		if err := json.NewDecoder(r.Body).Decode(&q); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid usage query")
+			return
+		}
+		rep, err := d.store.QueryUsage(q, time.Now().UTC())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		// Merge live active reservations ONLY into the filtered buckets already in rep.Buckets.
+		if bs, err := d.router.BucketStatuses(r.Context()); err == nil {
+			byID := make(map[string]api.BucketStatus, len(bs))
+			for _, b := range bs {
+				byID[b.Bucket.ID] = b
+			}
+			for i := range rep.Buckets {
+				if live, ok := byID[rep.Buckets[i].Bucket.ID]; ok {
+					rep.Buckets[i] = live
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, rep)
+	})
+
+	mux.HandleFunc("/control/v1/usage/export", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		var req struct {
+			Query  api.UsageQuery `json:"query"`
+			Format string         `json:"format"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid export request")
+			return
+		}
+		rep, err := d.store.QueryUsage(req.Query, time.Now().UTC())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		switch strings.ToLower(req.Format) {
+		case "csv":
+			data, err := accounting.ExportUsageCSV(rep)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		default:
+			data, err := accounting.ExportUsageJSON(rep)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		}
+	})
+
+	mux.HandleFunc("/control/v1/audit", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		events, err := d.store.ListAudit(limit, r.URL.Query().Get("q"))
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, events)
+	})
+
+	mux.HandleFunc("/control/v1/requests", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		reqs, err := d.store.ListRequests(limit)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, reqs)
+	})
+
+	mux.HandleFunc("/control/v1/doctor", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		writeJSON(w, http.StatusOK, d.runDoctor(r.Context()))
+	})
+
+	mux.HandleFunc("/control/v1/integrations", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		list := d.integrations.List(r.Context())
+		seen := d.gateway.ConfirmedClients()
+		for i := range list {
+			if ts, ok := seen[list[i].ID]; ok {
+				list[i].ClientTrafficSeen = true
+				t := ts
+				list[i].LastClientTrafficAt = &t
+			}
+		}
+		writeJSON(w, http.StatusOK, list)
+	})
+
+	mux.HandleFunc("/control/v1/integrations/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		rest := strings.TrimPrefix(r.URL.Path, "/control/v1/integrations/")
+		parts := strings.Split(rest, "/")
+		if len(parts) != 2 {
+			writeErr(w, http.StatusNotFound, "unknown integration action")
+			return
+		}
+		id, _ := url.PathUnescape(parts[0])
+		action := parts[1]
+		switch action {
+		case "install":
+			var req ipc.IntegrationActionRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			res, err := d.integrations.Install(r.Context(), id, req)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			d.bus.Publish("integration", "integration configured: "+id, res.Status)
+			writeJSON(w, http.StatusOK, res)
+		case "remove":
+			var req ipc.IntegrationActionRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			res, err := d.integrations.Remove(r.Context(), id, req)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			d.bus.Publish("integration", "integration removed: "+id, res.Status)
+			writeJSON(w, http.StatusOK, res)
+		case "verify":
+			localKey, _ := d.vault.Get(localKeyVaultRef)
+			st, err := d.integrations.Verify(r.Context(), id, integrations.VerifyOptions{
+				LocalKey:      localKey,
+				InferencePort: d.InferencePort(),
+				ClientTraffic: d.gateway.ConfirmedClients(),
+			})
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			d.bus.Publish("integration", "integration verified: "+id, st)
+			writeJSON(w, http.StatusOK, st)
+		default:
+			writeErr(w, http.StatusNotFound, "unknown integration action")
+		}
+	})
+
+	mux.HandleFunc("/control/v1/update/check", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		res, err := d.updater.Check(r.Context())
+		if err != nil && res.CurrentVersion == "" {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("/control/v1/update/apply", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		if err := d.updater.Apply(r.Context()); err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, updater.ErrTrustUnconfigured) || errors.Is(err, updater.ErrManagedExternally) {
+				status = http.StatusPreconditionFailed
+			}
+			writeErr(w, status, err.Error())
+			return
+		}
+		d.bus.Publish("update", "update applied", nil)
+		writeJSON(w, http.StatusOK, ipc.UpdateActionResult{OK: true, Message: "update applied"})
+	})
+
+	mux.HandleFunc("/control/v1/update/rollback", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		var req ipc.UpdateRollbackRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if err := d.updater.Rollback(r.Context(), req.ConfirmDataLoss); err != nil {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		d.bus.Publish("update", "rollback completed", nil)
+		writeJSON(w, http.StatusOK, ipc.UpdateActionResult{OK: true, Message: "rollback completed"})
+	})
+
+	mux.HandleFunc("/control/v1/events", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			writeErr(w, http.StatusInternalServerError, "streaming unsupported")
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.WriteHeader(http.StatusOK)
+		flusher.Flush()
+
+		ch, unsub := d.bus.Subscribe()
+		defer unsub()
+		keepalive := time.NewTicker(20 * time.Second)
+		defer keepalive.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-d.shutdownCh:
+				return
+			case <-keepalive.C:
+				_, _ = w.Write([]byte(": keepalive\n\n"))
+				flusher.Flush()
+			case ev, ok := <-ch:
+				if !ok {
+					return
+				}
+				raw, err := json.Marshal(ev)
+				if err != nil {
+					continue
+				}
+				_, _ = w.Write([]byte("data: " + string(raw) + "\n\n"))
+				flusher.Flush()
+			}
+		}
+	})
+
+	return mux
+}
+
+func (d *Daemon) runDoctor(ctx context.Context) api.DoctorReport {
+	checks := []api.DoctorCheck{}
+	okAll := true
+	add := func(name, status, detail, res string) {
+		if status == "fail" {
+			okAll = false
+		}
+		checks = append(checks, api.DoctorCheck{Name: name, Status: status, Detail: detail, Resolution: res})
+	}
+
+	add("inference_listener", "pass", fmt.Sprintf("Listening on 127.0.0.1:%d (loopback only)", d.InferencePort()), "")
+	add("control_ipc", "pass", "Authenticated user-only IPC at "+d.paths.ControlSocket, "")
+	add("vault_backend", "pass", "Secret vault backend: "+d.vault.BackendName(), "")
+
+	if d.vault.Has(localKeyVaultRef) {
+		add("local_bearer_key", "pass", "Persistent local bearer key present in OS vault", "")
+	} else {
+		add("local_bearer_key", "fail", "Local bearer key missing from vault", "Run tamumux keys rotate-local or restart tamumuxd")
+	}
+
+	if _, err := time.LoadLocation("America/Chicago"); err == nil {
+		add("timezone_data", "pass", "America/Chicago DST rules available", "")
+	} else {
+		add("timezone_data", "fail", "America/Chicago timezone missing", "Rebuild with embedded time/tzdata")
+	}
+
+	creds, err := d.store.ListCredentials()
+	if err != nil {
+		add("database", "fail", "Database query error: "+err.Error(), "Check permissions on "+d.paths.DatabaseFile)
+	} else {
+		add("database", "pass", fmt.Sprintf("SQLite WAL healthy (%d credentials configured)", len(creds)), "")
+		activeWithSecret := 0
+		for _, c := range creds {
+			if c.Enabled && c.HasSecret && c.State == api.CredStateActive {
+				activeWithSecret++
+			}
+		}
+		if activeWithSecret == 0 {
+			add("upstream_credentials", "warn", "No active upstream credentials configured yet", "Add an account and API key via GUI, TUI, or `tamumux keys add`")
+		} else {
+			add("upstream_credentials", "pass", fmt.Sprintf("%d active credential(s) ready", activeWithSecret), "")
+		}
+	}
+
+	updRes, _ := d.updater.Check(ctx)
+	if updRes.TrustConfigured {
+		add("update_trust", "pass", "Signed release public key pinned", "")
+	} else {
+		add("update_trust", "warn", "Update signing public key not configured (development build)", "Official signed releases pin an Ed25519 public key at build time")
+	}
+
+	return api.DoctorReport{OK: okAll, CheckedAt: time.Now().UTC(), Checks: checks}
+}
+
+func writeJSON(w http.ResponseWriter, code int, v interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": api.RedactSecrets(msg)})
+}
+
+func writeStoreErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeErr(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, store.ErrIsolation), errors.Is(err, store.ErrInvalid):
+		writeErr(w, http.StatusBadRequest, err.Error())
+	default:
+		writeErr(w, http.StatusInternalServerError, err.Error())
+	}
+}

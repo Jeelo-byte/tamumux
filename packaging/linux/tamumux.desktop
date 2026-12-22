@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=TamuMux
+Comment=Local TAMU account gateway, usage ledger, and desktop manager
+Exec=tamumux-desktop
+Icon=tamumux
+Terminal=false
+Categories=Development;Utility;
+StartupNotify=true
+Keywords=TAMU;gateway;OpenAI;

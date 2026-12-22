@@ -1,0 +1,44 @@
+# Reference large files (already local, do not commit accidentally)
+TAMU CHAT API.pdf
+Tamu API.txt
+TAMUMUX_AGENT_V2.md
+TAMU_REFERENCE.md
+
+# Build outputs & packaging artifacts
+/bin/
+/dist/
+/build/bin/
+desktop/build/bin/
+desktop/frontend/dist/
+desktop/frontend/node_modules/
+plugins/opencode-tamumux/node_modules/
+plugins/opencode-tamumux/dist/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+*.deb
+*.AppImage
+*.dmg
+*.pkg
+*.zip
+*.tar.gz
+
+# Runtime & test state
+.tamumux-test/
+*.db
+*.db-shm
+*.db-wal
+*.sock
+*.lock
+.env
+.env.*
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

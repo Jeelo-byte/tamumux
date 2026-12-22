@@ -1,0 +1,414 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/jeelo-byte/tamumux/internal/accounting"
+	"github.com/jeelo-byte/tamumux/internal/api"
+	"github.com/jeelo-byte/tamumux/internal/autostart"
+	"github.com/jeelo-byte/tamumux/internal/config"
+	"github.com/jeelo-byte/tamumux/internal/gateway"
+	"github.com/jeelo-byte/tamumux/internal/integrations"
+	"github.com/jeelo-byte/tamumux/internal/ipc"
+	"github.com/jeelo-byte/tamumux/internal/router"
+	"github.com/jeelo-byte/tamumux/internal/store"
+	"github.com/jeelo-byte/tamumux/internal/updater"
+	"github.com/jeelo-byte/tamumux/internal/vault"
+	"github.com/jeelo-byte/tamumux/internal/version"
+)
+
+const localKeyVaultRef = "local_bearer_key"
+
+// Daemon owns the shared single-instance background service: SQLite ledger,
+// OS vault, dynamic router, loopback inference listener, and user-only control IPC.
+type Daemon struct {
+	paths        config.Paths
+	mu           sync.RWMutex
+	settings     config.Settings
+	store        *store.Store
+	vault        vault.Store
+	router       *router.Engine
+	gateway      *gateway.Server
+	integrations *integrations.Manager
+	updater      *updater.Updater
+	bus          *ipc.EventBus
+
+	lock         *ipc.InstanceLock
+	controlLn    net.Listener
+	controlSrv   *http.Server
+	inferenceLn  net.Listener
+	inferenceSrv *http.Server
+	startedAt    time.Time
+	shutdownOnce sync.Once
+	shutdownCh   chan struct{}
+}
+
+type DaemonOptions struct {
+	Profile           string
+	PortOverride      int
+	EphemeralPort     bool
+	VaultOverride     vault.Store
+	UpdatePublicKey   string
+	UpdateManifestURL string
+}
+
+func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
+	paths, err := config.ResolvePaths(opts.Profile)
+	if err != nil {
+		return nil, fmt.Errorf("resolve paths: %w", err)
+	}
+	if err := paths.EnsureDirs(); err != nil {
+		return nil, fmt.Errorf("ensure dirs: %w", err)
+	}
+	lock, err := ipc.AcquireInstanceLock(paths.LockFile)
+	if err != nil {
+		return nil, err
+	}
+	cleanupLock := true
+	defer func() {
+		if cleanupLock {
+			_ = lock.Release()
+		}
+	}()
+
+	settings, err := config.LoadSettings(paths)
+	if err != nil {
+		return nil, fmt.Errorf("load settings: %w", err)
+	}
+	if opts.PortOverride > 0 {
+		settings.InferencePort = opts.PortOverride
+	}
+	if err := config.SaveSettings(paths, settings); err != nil {
+		return nil, fmt.Errorf("save initial settings: %w", err)
+	}
+
+	v := opts.VaultOverride
+	if v == nil {
+		v, err = vault.Open(paths)
+		if err != nil {
+			return nil, fmt.Errorf("open vault: %w", err)
+		}
+	}
+
+	// Ensure a persistent, high-entropy local bearer key exists in the OS vault.
+	// Only generate a new key on confirmed absence (vault.ErrNotFound); never rotate on transient vault errors.
+	if _, err := v.Get(localKeyVaultRef); err != nil {
+		if !errors.Is(err, vault.ErrNotFound) {
+			return nil, fmt.Errorf("read local key from vault: %w", err)
+		}
+		key, genErr := vault.GenerateLocalBearerKey()
+		if genErr != nil {
+			return nil, fmt.Errorf("generate local key: %w", genErr)
+		}
+		if setErr := v.Set(localKeyVaultRef, key); setErr != nil {
+			return nil, fmt.Errorf("store local key in vault: %w", setErr)
+		}
+	}
+
+	st, err := store.Open(paths.DatabaseFile)
+	if err != nil {
+		return nil, fmt.Errorf("open store: %w", err)
+	}
+	cleanupStore := true
+	defer func() {
+		if cleanupStore {
+			_ = st.Close()
+		}
+	}()
+
+	// Recover any attempts left dangling from an unclean crash without double-charging.
+	_, _ = st.RecoverInterrupted()
+
+	bus := ipc.NewEventBus()
+	eng := router.New(st, time.Now)
+
+	listenPort := settings.InferencePort
+	if opts.EphemeralPort {
+		listenPort = 0
+	}
+	// Bind loopback-only inference listener with actionable collision diagnostics.
+	infLn, err := gateway.Listen(listenPort)
+	if err != nil {
+		return nil, err
+	}
+	cleanupInf := true
+	defer func() {
+		if cleanupInf {
+			_ = infLn.Close()
+		}
+	}()
+
+	gwSettings := settings
+	if tcp, ok := infLn.Addr().(*net.TCPAddr); ok && tcp.Port > 0 {
+		gwSettings.InferencePort = tcp.Port
+	}
+
+	gw := gateway.New(gateway.Options{
+		Settings:    gwSettings,
+		Store:       st,
+		Router:      eng,
+		Vault:       v,
+		LocalKeyRef: localKeyVaultRef,
+		Events:      bus,
+		Accounting: gateway.AccountingFuncs{
+			Chat:      accounting.EstimateChatPayloadTokens,
+			Responses: accounting.EstimateResponsesPayloadTokens,
+			Cost:      accounting.ComputeCost,
+			Window:    accounting.WindowBounds,
+		},
+	})
+
+	// Generate per-daemon control token and open strictly user-only IPC listener.
+	controlToken, err := ipc.GenerateAndWriteControlToken(paths)
+	if err != nil {
+		return nil, fmt.Errorf("generate control token: %w", err)
+	}
+	ctrlLn, err := ipc.ListenControl(paths.ControlSocket)
+	if err != nil {
+		return nil, fmt.Errorf("listen control IPC: %w", err)
+	}
+
+	helperName := "tamumux-updater"
+	if runtime.GOOS == "windows" {
+		helperName += ".exe"
+	}
+	helperPath := ""
+	installDir := ""
+	if exe, err := os.Executable(); err == nil {
+		installDir = filepath.Dir(exe)
+		cand := filepath.Join(installDir, helperName)
+		if _, statErr := os.Stat(cand); statErr == nil {
+			helperPath = cand
+		}
+	}
+
+	updateRepo := settings.UpdateRepo
+	if updateRepo == "" {
+		updateRepo = version.UpdateRepo
+	}
+	upd, err := updater.New(updater.Options{
+		Paths:        paths,
+		UpdateRepo:   updateRepo,
+		PublicKeyHex: opts.UpdatePublicKey,
+		ManifestURL:  opts.UpdateManifestURL,
+		InstallDir:   installDir,
+		HelperPath:   helperPath,
+		ParentPID:    os.Getpid(),
+		Drain:        eng.Drain,
+		Resume:       eng.Resume,
+	})
+	if err != nil {
+		_ = ctrlLn.Close()
+		return nil, fmt.Errorf("init updater: %w", err)
+	}
+
+	d := &Daemon{
+		paths:        paths,
+		settings:     settings,
+		store:        st,
+		vault:        v,
+		router:       eng,
+		gateway:      gw,
+		integrations: integrations.NewManager(paths),
+		updater:      upd,
+		bus:          bus,
+		lock:         lock,
+		controlLn:    ctrlLn,
+		inferenceLn:  infLn,
+		startedAt:    time.Now().UTC(),
+		shutdownCh:   make(chan struct{}),
+	}
+
+	d.inferenceSrv = &http.Server{
+		Handler:           gw.Handler(),
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+	d.controlSrv = &http.Server{
+		Handler:           ipc.RequireControlAuth(controlToken, d.controlMux()),
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+
+	cleanupLock = false
+	cleanupStore = false
+	cleanupInf = false
+
+	go func() {
+		if err := d.inferenceSrv.Serve(d.inferenceLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			_ = d.store.AppendAudit(api.AuditEvent{
+				Level:           "error",
+				Category:        "gateway",
+				ReasonCode:      "inference_serve_error",
+				MessageRedacted: api.RedactSecrets(err.Error()),
+			})
+		}
+	}()
+
+	go func() {
+		if err := d.controlSrv.Serve(d.controlLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			_ = d.store.AppendAudit(api.AuditEvent{
+				Level:           "error",
+				Category:        "control",
+				ReasonCode:      "control_serve_error",
+				MessageRedacted: api.RedactSecrets(err.Error()),
+			})
+		}
+	}()
+
+	// Periodic bounded audit retention pruning.
+	go d.retentionLoop()
+
+	_ = d.store.AppendAudit(api.AuditEvent{
+		Level:           "info",
+		Category:        "service",
+		ReasonCode:      "daemon_started",
+		MessageRedacted: fmt.Sprintf("tamumuxd started on 127.0.0.1:%d (profile=%s, vault=%s)", settings.InferencePort, paths.Profile, v.BackendName()),
+	})
+	d.bus.Publish("status", "tamumuxd started", nil)
+
+	go func() {
+		<-ctx.Done()
+		_ = d.Shutdown(context.Background(), true)
+	}()
+
+	return d, nil
+}
+
+func (d *Daemon) retentionLoop() {
+	ticker := time.NewTicker(1 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-d.shutdownCh:
+			return
+		case <-ticker.C:
+			d.mu.RLock()
+			days, maxRows := d.settings.LogRetentionDays, d.settings.LogMaxRows
+			d.mu.RUnlock()
+			_, _ = d.store.PruneAudit(days, maxRows)
+			_, _ = d.store.PruneSessionPins(time.Now().Add(-7 * 24 * time.Hour))
+		}
+	}
+}
+
+func (d *Daemon) Wait() {
+	<-d.shutdownCh
+}
+
+func (d *Daemon) Paths() config.Paths { return d.paths }
+
+func (d *Daemon) InferenceAddr() string {
+	return d.inferenceLn.Addr().String()
+}
+
+func (d *Daemon) InferencePort() int {
+	if tcp, ok := d.inferenceLn.Addr().(*net.TCPAddr); ok {
+		return tcp.Port
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.settings.InferencePort
+}
+
+func (d *Daemon) Shutdown(ctx context.Context, drain bool) error {
+	var firstErr error
+	d.shutdownOnce.Do(func() {
+		defer close(d.shutdownCh)
+		if drain {
+			drainCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			_ = d.router.Drain(drainCtx)
+			cancel()
+		}
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if d.inferenceSrv != nil {
+			_ = d.inferenceSrv.Shutdown(shutCtx)
+		}
+		if d.controlSrv != nil {
+			_ = d.controlSrv.Shutdown(shutCtx)
+		}
+		if d.gateway != nil {
+			d.gateway.Close()
+		}
+		if d.store != nil {
+			_ = d.store.AppendAudit(api.AuditEvent{
+				Level:           "info",
+				Category:        "service",
+				ReasonCode:      "daemon_stopped",
+				MessageRedacted: "tamumuxd stopped cleanly",
+			})
+			if err := d.store.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if runtime.GOOS != "windows" {
+			_ = os.Remove(d.paths.ControlSocket)
+		}
+		if d.lock != nil {
+			_ = d.lock.Release()
+		}
+	})
+	return firstErr
+}
+
+func (d *Daemon) buildStatus(ctx context.Context) api.ServiceStatus {
+	port := d.InferencePort()
+	buckets, _ := d.router.BucketStatuses(ctx)
+	accounts, _ := d.store.ListAccounts()
+	creds, _ := d.store.ListCredentials()
+	policy, _ := d.store.GetRoutingPolicy()
+	models, stale := d.gateway.CachedModels()
+	lastReason, lastModel, lastAlias := d.gateway.LastRoute()
+
+	return api.ServiceStatus{
+		Running:             true,
+		PID:                 os.Getpid(),
+		StartedAt:           d.startedAt,
+		UptimeSeconds:       int64(time.Since(d.startedAt).Seconds()),
+		Version:             version.Version,
+		Profile:             d.paths.Profile,
+		InferenceURL:        fmt.Sprintf("http://127.0.0.1:%d/v1", port),
+		InferencePort:       port,
+		ControlEndpoint:     d.paths.ControlSocket,
+		VaultBackend:        d.vault.BackendName(),
+		ActiveInFlight:      d.router.ActiveInFlight(),
+		LastRouteReason:     lastReason,
+		LastRouteModel:      lastModel,
+		LastRouteAlias:      lastAlias,
+		ModelsCachedCount:   len(models),
+		ModelsStale:         stale,
+		Buckets:             buckets,
+		AccountsCount:       len(accounts),
+		CredentialsCount:    len(creds),
+		ActiveOwnerID:       policy.ActiveOwnerID,
+		ActiveStrategy:      policy.DefaultStrategy,
+		FallbackConsent:     policy.FallbackConsent,
+		ConfirmedClientSeen: d.gateway.ConfirmedClients(),
+	}
+}
+
+func (d *Daemon) applyAutostart(enabled bool) error {
+	dryDir := os.Getenv("TAMUMUX_AUTOSTART_DRYRUN")
+	if dryDir == "" && d.paths.Profile != config.DefaultProfile {
+		// Never mutate real OS login items for non-default test profiles.
+		dryDir = filepath.Join(d.paths.RootDir, "autostart-preview")
+	}
+	return autostart.SetEnabled(autostart.Options{
+		Profile:   d.paths.Profile,
+		DryRunDir: dryDir,
+	}, enabled)
+}
+
+func newCredentialID() string {
+	return "cred_" + uuid.NewString()[:8]
+}

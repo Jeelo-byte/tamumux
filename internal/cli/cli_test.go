@@ -1,0 +1,177 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/jeelo-byte/tamumux/internal/api"
+	"github.com/jeelo-byte/tamumux/internal/config"
+	"github.com/jeelo-byte/tamumux/internal/ipc"
+)
+
+func invoke(t *testing.T, input string, args ...string) (int, string, string) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), args, strings.NewReader(input), &out, &errOut)
+	return code, out.String(), errOut.String()
+}
+
+func TestRejectSecretsInArgv(t *testing.T) {
+	const canary = "synthetic-argv-secret"
+	for _, args := range [][]string{
+		{"keys", "add", "account", "alias", "--key", canary},
+		{"keys", "replace", "id", "--key=" + canary},
+		{"--key", canary, "--help"},
+		{"keys", "add", "account", "alias", "--", "--key", canary},
+	} {
+		code, out, errOut := invoke(t, "", args...)
+		if code != api.ExitUsage || !strings.Contains(errOut, "--key-stdin") || strings.Contains(out+errOut, canary) {
+			t.Fatalf("code=%d out=%q err=%q", code, out, errOut)
+		}
+	}
+}
+
+func TestCLIValidationAndOfflineJSON(t *testing.T) {
+	t.Setenv("TAMUMUX_HOME", t.TempDir())
+	for _, args := range [][]string{
+		{"unknown"}, {"accounts", "priority", "account", "NaN"}, {"keys", "remove", "id"},
+		{"keys", "add", "account", "alias"}, {"limits", "snapshot", "bucket", "-1"},
+		{"routes", "set", "--strategy=bad"}, {"update", "rollback"}, {"--profile"},
+		{"usage", "export", "--range", "custom"}, {"connect", "unknown"},
+	} {
+		if code, out, errOut := invoke(t, "", args...); code != api.ExitUsage {
+			t.Errorf("%v: code=%d out=%q err=%q", args, code, out, errOut)
+		}
+	}
+	code, stdout, stderr := invoke(t, "", "--profile", "sandbox", "status", "--json")
+	var status api.ServiceStatus
+	if code != api.ExitDaemonDown || json.Unmarshal([]byte(stdout), &status) != nil ||
+		status.Running || status.Profile != "sandbox" || status.InferenceURL != "http://127.0.0.1:4000/v1" ||
+		!json.Valid([]byte(stderr)) {
+		t.Fatalf("offline status: code=%d out=%q err=%q", code, stdout, stderr)
+	}
+	if code, out, _ := invoke(t, ""); code != api.ExitOK || !strings.Contains(out, "tamumux start") {
+		t.Fatalf("bare noninteractive: %d %s", code, out)
+	}
+	for _, args := range [][]string{{"--version", "--json"}, {"status", "--help", "--json"}, {"version", "--json"}} {
+		if code, out, err := invoke(t, "", args...); code != 0 || !json.Valid([]byte(out)) || err != "" {
+			t.Fatalf("%v: %d %s %s", args, code, out, err)
+		}
+	}
+}
+
+func testControl(t *testing.T, handler http.Handler) {
+	t.Helper()
+	t.Setenv("TAMUMUX_HOME", t.TempDir())
+	t.Setenv("TAMUMUX_PROFILE", "cli-test")
+	paths, err := config.ResolvePaths("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := ipc.GenerateAndWriteControlToken(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := ipc.ListenControl(paths.ControlSocket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: ipc.RequireControlAuth(token, handler)}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close(); _ = listener.Close() })
+}
+
+func isJSONResult(t *testing.T, code int, out, errOut string) {
+	t.Helper()
+	if code != api.ExitOK || !json.Valid([]byte(out)) || errOut != "" {
+		t.Fatalf("expected successful JSON, got code=%d out=%q err=%q", code, out, errOut)
+	}
+}
+
+func TestSecureStdinAndRedactedCredentialOutputs(t *testing.T) {
+	const secret = "test-upstream-canary-321"
+	const local = "test-local-canary-123"
+	mux := http.NewServeMux()
+	mux.HandleFunc("PUT /control/v1/credentials", func(w http.ResponseWriter, r *http.Request) {
+		var req ipc.UpsertCredentialRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Secret != secret ||
+			req.AccountID != "account" || req.Alias != "alias" || !req.Enabled {
+			t.Error("credential was not delivered over authenticated IPC as expected")
+			http.Error(w, "bad credential request", http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(api.Credential{ID: "test-key", Alias: req.Alias, VaultRef: "vault-pointer", HasSecret: true})
+	})
+	mux.HandleFunc("GET /control/v1/credentials", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]api.Credential{{ID: "test-key", Alias: "alias", VaultRef: "vault-pointer", HasSecret: true}})
+	})
+	mux.HandleFunc("GET /control/v1/status", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"running":true,"profile":"cli-test","local_key":%q,"upstream_key":%q}`, local, secret)
+	})
+	mux.HandleFunc("POST /control/v1/local-key/reveal", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"local_key": local})
+	})
+	testControl(t, mux)
+	code, out, errOut := invoke(t, secret+"\r\n", "keys", "add", "account", "alias", "--key-stdin", "--json")
+	isJSONResult(t, code, out, errOut)
+	if strings.Contains(out+errOut, secret) || strings.Contains(out, "vault-pointer") {
+		t.Fatal("key material leaked")
+	}
+	for _, args := range [][]string{{"status", "--json"}, {"keys", "list", "--json"}} {
+		code, out, errOut := invoke(t, "", args...)
+		isJSONResult(t, code, out, errOut)
+		if strings.Contains(out+errOut, secret) || strings.Contains(out, local) || strings.Contains(out, "vault-pointer") {
+			t.Fatalf("%v exposed key material", args)
+		}
+	}
+	code, out, errOut = invoke(t, "", "keys", "local-copy", "--json")
+	if code != api.ExitOK || !strings.Contains(out, local) || !strings.Contains(errOut, "Warning:") || strings.Contains(errOut, local) {
+		t.Fatalf("local key reveal: %d %q %q", code, out, errOut)
+	}
+}
+
+func TestExitCodesAndUpdaterEndpoints(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /control/v1/routing/simulate", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"reason":"no_eligible_route"}`)
+	})
+	mux.HandleFunc("POST /control/v1/credentials/invalid/test", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"ok":false,"http_status":401}`)
+	})
+	mux.HandleFunc("POST /control/v1/update/apply", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req ipc.UpdateApplyRequest
+		if err := json.Unmarshal(body, &req); err != nil || req.Version != "v2.1.0" || !req.Force {
+			t.Errorf("wrong apply request: %q", body)
+		}
+		w.WriteHeader(http.StatusConflict)
+		fmt.Fprint(w, `{"error":"update trust unavailable"}`)
+	})
+	mux.HandleFunc("POST /control/v1/update/rollback", func(w http.ResponseWriter, r *http.Request) {
+		var req ipc.UpdateRollbackRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !req.ConfirmDataLoss || req.BackupDir != "from-fixture" {
+			t.Error("wrong rollback request")
+		}
+		fmt.Fprint(w, `{"ok":true,"restart_pending":true}`)
+	})
+	testControl(t, mux)
+	for _, tc := range []struct {
+		code int
+		args []string
+	}{
+		{api.ExitRouteFailed, []string{"routes", "simulate", "unknown", "--json"}},
+		{api.ExitAuthVault, []string{"keys", "test", "invalid", "--json"}},
+		{api.ExitUpdateError, []string{"update", "apply", "--version-tag=v2.1.0", "--force", "--json"}},
+		{api.ExitOK, []string{"update", "rollback", "--backup", "from-fixture", "--confirm-data-loss", "--json"}},
+	} {
+		if code, out, err := invoke(t, "", tc.args...); code != tc.code {
+			t.Errorf("%v: code=%d out=%q err=%q", tc.args, code, out, err)
+		}
+	}
+}

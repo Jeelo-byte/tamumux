@@ -1,0 +1,829 @@
+// In-memory mock/test driver implementing the full Bridge contract. Used by Vitest UI
+// tests and by `npm run dev` in a plain browser (clearly labelled "Demo data").
+// It behaves like tamumuxd: mutations emit ControlEvents, secrets go into a private
+// vault map and are never returned, snapshots drive projected balances.
+import type { Bridge, AppMethods } from "./bridge";
+import type {
+  Account,
+  AuditEvent,
+  BalanceSnapshot,
+  BucketStatus,
+  BudgetBucket,
+  ConnectionState,
+  ControlEvent,
+  Credential,
+  IntegrationStatus,
+  ModelInfo,
+  ModelPrice,
+  Notice,
+  Owner,
+  RequestRecord,
+  RouteCandidateScore,
+  CandidateExclusion,
+  RoutingPolicy,
+  ServiceStatus,
+  Settings,
+  UsageBreakdownRow,
+  UsageReport,
+  VersionInfo,
+} from "./types";
+
+const clone = <T>(v: T): T => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
+
+// ---------- time helpers (DST-aware next reset in an IANA zone) ----------
+function tzOffsetMs(t: number, tz: string): number {
+  const f = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+  const p = Object.fromEntries(f.formatToParts(new Date(t)).map((x) => [x.type, x.value]));
+  const asUTC = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute, +p.second);
+  return asUTC - Math.floor(t / 1000) * 1000;
+}
+
+export function nextResetAt(now: number, tz: string, hour: number, minute: number): { windowStart: number; resetAt: number } {
+  const f = new Intl.DateTimeFormat("en-US", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" });
+  const p = Object.fromEntries(f.formatToParts(new Date(now)).map((x) => [x.type, x.value]));
+  const wallToUTC = (y: number, mo: number, d: number) => {
+    const guess = Date.UTC(y, mo, d, hour, minute, 0);
+    let t = guess - tzOffsetMs(guess, tz);
+    t = guess - tzOffsetMs(t, tz);
+    return t;
+  };
+  const y = +p.year, mo = +p.month - 1, d = +p.day;
+  let today = wallToUTC(y, mo, d);
+  if (today > now) {
+    const prev = new Date(Date.UTC(y, mo, d - 1));
+    return { windowStart: wallToUTC(prev.getUTCFullYear(), prev.getUTCMonth(), prev.getUTCDate()), resetAt: today };
+  }
+  const next = new Date(Date.UTC(y, mo, d + 1));
+  const resetAt = wallToUTC(next.getUTCFullYear(), next.getUTCMonth(), next.getUTCDate());
+  return { windowStart: today, resetAt };
+}
+
+// ---------- fixture ----------
+interface BucketState {
+  bucket: BudgetBucket;
+  windowSpend: number;
+  spendSinceSnapshot: number;
+  reserved: number;
+  hasUnknown: boolean;
+  inFlight: number;
+  snapshots: BalanceSnapshot[];
+}
+
+export interface MockState {
+  running: boolean;
+  connected: boolean;
+  owners: Owner[];
+  buckets: BucketState[];
+  accounts: Account[];
+  credentials: Credential[];
+  models: ModelInfo[];
+  prices: ModelPrice[];
+  policy: RoutingPolicy;
+  requests: RequestRecord[];
+  audit: AuditEvent[];
+  integrations: IntegrationStatus[];
+  settings: Settings;
+  version: VersionInfo;
+  lastRoute: { reason: string; model: string; alias: string };
+  updateAvailable: boolean;
+  localKey: string;
+}
+
+const iso = (msAgo: number, now = Date.now()) => new Date(now - msAgo).toISOString();
+const MIN = 60_000;
+
+export function defaultFixture(now = Date.now()): MockState {
+  const ownerId = "owner-individual";
+  const bucket = (id: string, key: BudgetBucket["bucket_key"], name: string, limit: number, owner = ownerId): BudgetBucket => ({
+    id,
+    owner_id: owner,
+    provider_type: "tamu",
+    bucket_key: key,
+    name,
+    daily_limit_microusd: limit,
+    reset_timezone: "America/Chicago",
+    reset_hour: 0,
+    reset_minute: 0,
+    hard_cap_enabled: false,
+    warn_threshold_pct: 80,
+    soft_cap_microusd: null,
+    created_at: iso(30 * 86400_000, now),
+    updated_at: iso(86400_000, now),
+  });
+  const acct = (p: Partial<Account> & Pick<Account, "id" | "name" | "budget_bucket_id">): Account => ({
+    owner_id: ownerId,
+    provider_type: "tamu",
+    base_url: "https://chat-api.tamu.ai",
+    upstream_prefix: "/openai",
+    enabled: true,
+    priority: 1,
+    weight: 1,
+    max_concurrency: 4,
+    allowed_models: [],
+    supports_responses: true,
+    supports_tools: true,
+    supports_streaming: true,
+    fallback_eligible: false,
+    created_at: iso(10 * 86400_000, now),
+    updated_at: iso(86400_000, now),
+    ...p,
+  });
+  const cred = (p: Partial<Credential> & Pick<Credential, "id" | "account_id" | "alias">): Credential => ({
+    vault_ref: `tamumux/default/${p.id}`,
+    has_secret: true,
+    priority: 1,
+    enabled: true,
+    state: "active",
+    created_at: iso(10 * 86400_000, now),
+    updated_at: iso(86400_000, now),
+    ...p,
+  });
+  const model = (id: string, key: ModelInfo["bucket_key"], accountIds: string[], known = true, tools = true): ModelInfo => ({
+    id,
+    object: "model",
+    owned_by: "tamu",
+    bucket_key: key,
+    account_ids: accountIds,
+    supports_chat: true,
+    supports_responses: key === "commercial_cloud",
+    supports_streaming: true,
+    supports_tools: tools,
+    has_known_price: known,
+    stale: false,
+    discovered_at: iso(2 * MIN, now),
+  });
+  const snapAt = iso(120 * MIN, now);
+  return {
+    running: true,
+    connected: true,
+    owners: [
+      { id: ownerId, name: "Jeel Patel (individual)", kind: "individual", created_at: iso(30 * 86400_000, now) },
+      { id: "owner-lab", name: "CS Lab shared service", kind: "org_pool", institutional_approval_ref: "TAMU-IT-2026-0142", created_at: iso(5 * 86400_000, now) },
+    ],
+    buckets: [
+      {
+        bucket: bucket("bkt-commercial", "commercial_cloud", "Commercial Cloud", 20_000_000),
+        windowSpend: 2_350_000,
+        spendSinceSnapshot: 600_000,
+        reserved: 0,
+        hasUnknown: false,
+        inFlight: 0,
+        snapshots: [
+          { id: "snap-1", bucket_id: "bkt-commercial", reported_remaining_microusd: 14_000_000, captured_at: snapAt, provenance: "manual_snapshot", note: "From Your AI Usage", created_at: snapAt },
+        ],
+      },
+      {
+        bucket: bucket("bkt-hosted", "tamus_hosted", "TAMUS Hosted", 100_000_000),
+        windowSpend: 3_250_000,
+        spendSinceSnapshot: 0,
+        reserved: 0,
+        hasUnknown: true,
+        inFlight: 1,
+        snapshots: [],
+      },
+      {
+        bucket: { ...bucket("bkt-unknown", "unknown", "Unknown", 0), provider_type: "tamu" },
+        windowSpend: 0,
+        spendSinceSnapshot: 0,
+        reserved: 0,
+        hasUnknown: true,
+        inFlight: 0,
+        snapshots: [],
+      },
+      {
+        bucket: { ...bucket("bkt-lab", "custom", "Lab pool budget", 50_000_000, "owner-lab"), provider_type: "openai_compatible" },
+        windowSpend: 1_000_000,
+        spendSinceSnapshot: 0,
+        reserved: 0,
+        hasUnknown: false,
+        inFlight: 0,
+        snapshots: [],
+      },
+    ],
+    accounts: [
+      acct({ id: "acct-commercial", name: "TAMU Commercial", budget_bucket_id: "bkt-commercial", priority: 1, weight: 2 }),
+      acct({ id: "acct-hosted", name: "TAMU Hosted", budget_bucket_id: "bkt-hosted", priority: 2, weight: 1, fallback_eligible: true, supports_responses: false }),
+      acct({
+        id: "acct-lab",
+        name: "Lab Pool A",
+        owner_id: "owner-lab",
+        budget_bucket_id: "bkt-lab",
+        provider_type: "openai_compatible",
+        base_url: "https://llm.lab.example.edu",
+        upstream_prefix: "/v1",
+        enabled: false,
+        priority: 3,
+      }),
+    ],
+    credentials: [
+      cred({ id: "cred-primary", account_id: "acct-commercial", alias: "primary", priority: 1, last_used_at: iso(3 * MIN, now), last_tested_at: iso(60 * MIN, now) }),
+      cred({ id: "cred-backup", account_id: "acct-commercial", alias: "backup", priority: 2, state: "cooldown", cooldown_until: iso(-5 * MIN, now), last_error_code: "upstream_429_retry_after", last_used_at: iso(20 * MIN, now) }),
+      cred({ id: "cred-hosted", account_id: "acct-hosted", alias: "hosted-main", priority: 1, last_used_at: iso(45 * MIN, now) }),
+      cred({ id: "cred-lab", account_id: "acct-lab", alias: "lab-key", priority: 1, state: "invalid", last_error_code: "upstream_401" }),
+    ],
+    models: [
+      model("gpt-5.5", "commercial_cloud", ["acct-commercial"]),
+      model("claude-sonnet-5.5", "commercial_cloud", ["acct-commercial"]),
+      model("llama-4-maverick", "tamus_hosted", ["acct-hosted"], false),
+      model("qwen3-coder", "tamus_hosted", ["acct-hosted"], true, true),
+    ],
+    prices: [
+      { id: "price-1", model_id: "gpt-5.5", bucket_key: "commercial_cloud", effective_from: iso(10 * 86400_000, now), input_microusd_per_mtok: 1_250_000, output_microusd_per_mtok: 10_000_000, cached_input_microusd_per_mtok: 125_000, reasoning_microusd_per_mtok: null, source_label: "User-entered (unverified)" },
+      { id: "price-2", model_id: "claude-sonnet-5.5", bucket_key: "commercial_cloud", effective_from: iso(10 * 86400_000, now), input_microusd_per_mtok: 3_000_000, output_microusd_per_mtok: 15_000_000, source_label: "User-entered (unverified)" },
+      { id: "price-3", model_id: "qwen3-coder", bucket_key: "tamus_hosted", effective_from: iso(10 * 86400_000, now), input_microusd_per_mtok: 200_000, output_microusd_per_mtok: 800_000, source_label: "User-entered (unverified)" },
+    ],
+    policy: {
+      id: "default",
+      active_owner_id: ownerId,
+      default_strategy: "usage_aware",
+      unknown_balance_policy: "conservative",
+      fallback_consent: false,
+      fallback_account_id: "",
+      fallback_model: "",
+      max_attempts: 3,
+      queue_size: 32,
+      queue_timeout_ms: 15000,
+      per_model_caps: {
+        "gpt-5.5": { model_id: "gpt-5.5", daily_cap_microusd: 5_000_000, max_concurrency: 2, hard_cap_enabled: false },
+      },
+      updated_at: iso(86400_000, now),
+    },
+    requests: [
+      { id: "req-3", local_request_id: "lr-0003", client_name: "opencode", endpoint: "/v1/chat/completions", requested_model: "gpt-5.5", selected_model: "gpt-5.5", owner_id: ownerId, status: "completed", route_reason: "usage_aware: highest remaining fraction (67%)", fallback_used: false, latency_ms: 1840, created_at: iso(3 * MIN, now), completed_at: iso(3 * MIN - 1840, now) },
+      { id: "req-2", local_request_id: "lr-0002", client_name: "continue", endpoint: "/v1/chat/completions", requested_model: "qwen3-coder", selected_model: "qwen3-coder", owner_id: ownerId, status: "completed", route_reason: "only eligible bucket for model", fallback_used: false, latency_ms: 920, created_at: iso(45 * MIN, now), completed_at: iso(45 * MIN - 920, now) },
+      { id: "req-1", local_request_id: "lr-0001", client_name: "opencode", endpoint: "/v1/responses", requested_model: "gpt-5.5", owner_id: ownerId, status: "failed", route_reason: "key primary cooldown → backup", fallback_used: false, latency_ms: 310, created_at: iso(80 * MIN, now) },
+    ],
+    audit: [
+      { id: 3, timestamp: iso(3 * MIN, now), level: "info", category: "route", local_request_id: "lr-0003", credential_alias: "primary", model: "gpt-5.5", http_status: 200, latency_ms: 1840, reason_code: "selected_usage_aware", message_redacted: "Selected TAMU Commercial/primary (score 0.67) for gpt-5.5" },
+      { id: 2, timestamp: iso(20 * MIN, now), level: "warn", category: "credential", credential_alias: "backup", model: "gpt-5.5", http_status: 429, reason_code: "upstream_429_retry_after", message_redacted: "Key backup cooling down for 300s (Retry-After); Authorization: Bearer [REDACTED]" },
+      { id: 1, timestamp: iso(80 * MIN, now), level: "error", category: "route", local_request_id: "lr-0001", model: "gpt-5.5", http_status: 502, reason_code: "upstream_error_before_output", message_redacted: "Upstream returned 502 before first byte; no replay after output" },
+    ],
+    integrations: [
+      { id: "opencode", name: "OpenCode", detected: true, version: "2.6.7", supported: true, configured: true, config_path: "~/.config/opencode/opencode.jsonc", plugin_installed: true, plugin_path: "~/.config/opencode/plugins/tamumux", self_test_passed: true, client_traffic_seen: true, last_client_traffic_at: iso(3 * MIN, now), supports_streaming: true, supports_tools: true, notes: "Custom @ai-sdk/openai-compatible provider + read-only status plugin" },
+      { id: "continue", name: "Continue", detected: true, version: "1.2.0", supported: true, configured: false, config_path: "~/.continue/config.yaml", self_test_passed: false, client_traffic_seen: false, supports_streaming: true, supports_tools: true },
+      { id: "cline", name: "Cline", detected: false, supported: true, configured: false, self_test_passed: false, client_traffic_seen: false, supports_streaming: true, supports_tools: true, notes: "VS Code extension not found" },
+      { id: "generic", name: "Generic OpenAI-compatible", detected: true, supported: true, configured: false, self_test_passed: true, client_traffic_seen: false, supports_streaming: true, supports_tools: true, notes: "Copy the base URL and local key into any OpenAI-compatible client" },
+      { id: "cursor", name: "Cursor", detected: true, version: "1.8", supported: false, configured: false, self_test_passed: false, client_traffic_seen: false, supports_streaming: false, supports_tools: false, limitation: "Cursor sends custom-endpoint requests from its cloud servers, which cannot reach 127.0.0.1. TamuMux never opens public tunnels, so Cursor is not supported." },
+    ],
+    settings: {
+      inference_port: 4000,
+      allowed_origins: [],
+      theme: "system",
+      log_retention_days: 30,
+      log_max_rows: 50000,
+      start_at_login: false,
+      telemetry_enabled: false,
+      auto_check_updates: true,
+      update_repo: "",
+      update_channel: "stable",
+      default_reset_timezone: "America/Chicago",
+      models_cache_ttl_seconds: 300,
+      connect_timeout_seconds: 15,
+      ttfb_timeout_seconds: 60,
+      idle_timeout_seconds: 120,
+    },
+    version: { version: "2.0.0-dev", commit: "local", build_date: "unknown", channel: "dev", os: "windows", arch: "amd64", go_version: "go1.25", package_manager: "standalone", update_trust_enabled: false },
+    lastRoute: { reason: "usage_aware: highest remaining fraction (67%)", model: "gpt-5.5", alias: "primary" },
+    updateAvailable: true,
+    localKey: "tmx_local_MOCKLOCALKEY0000000000000000abcd",
+  };
+}
+
+export interface MockCall {
+  method: string;
+  args: unknown[];
+}
+
+export interface MockBridge extends Bridge {
+  readonly state: MockState;
+  readonly calls: MockCall[];
+  /** Emits a ControlEvent exactly like tamumuxd would over SSE. */
+  emit(ev: Partial<ControlEvent> & { type: string }): void;
+  emitConnection(st: Partial<ConnectionState>): void;
+  emitMenu(action: string): void;
+  emitNotice(n: Notice): void;
+  setRunning(running: boolean): void;
+  /** Adds observed local spend to a bucket (simulates settled attempts). */
+  addSpend(bucketId: string, micro: number): void;
+  hasVaultSecret(credId: string): boolean;
+  clipboard: string[];
+}
+
+export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number; now?: () => number } = {}): MockBridge {
+  const state = opts.fixture ?? defaultFixture();
+  const now = opts.now ?? (() => Date.now());
+  const latency = opts.latencyMs ?? 0;
+  const calls: MockCall[] = [];
+  const vault = new Map<string, string>();
+  for (const c of state.credentials) if (c.has_secret) vault.set(c.id, "fixture-secret-" + c.id);
+  const listeners = { event: new Set<(e: ControlEvent) => void>(), conn: new Set<(s: ConnectionState) => void>(), menu: new Set<(a: string) => void>(), notice: new Set<(n: Notice) => void>() };
+  let seq = 100;
+  let idSeq = 1000;
+  const clipboard: string[] = [];
+  const newId = (p: string) => `${p}-${++idSeq}`;
+
+  const publish = (type: string, summary: string, payload?: unknown) => {
+    const ev: ControlEvent = { sequence: ++seq, type, timestamp: new Date(now()).toISOString(), summary, payload };
+    queueMicrotask(() => listeners.event.forEach((l) => l(clone(ev))));
+  };
+  const audit = (level: string, category: string, msg: string, extra: Partial<AuditEvent> = {}) => {
+    const ev: AuditEvent = { id: state.audit.length ? Math.max(...state.audit.map((a) => a.id)) + 1 : 1, timestamp: new Date(now()).toISOString(), level, category, message_redacted: msg, ...extra };
+    state.audit.unshift(ev);
+    publish("audit", msg, ev);
+  };
+
+  const down = () => Promise.reject(new Error("daemon_unreachable: TamuMux service is not running or not reachable (mock)"));
+  const ok = async <T>(v: T): Promise<T> => {
+    if (latency) await new Promise((r) => setTimeout(r, latency));
+    return clone(v);
+  };
+  const needRunning = <T>(fn: () => T | Promise<T>): Promise<T> => {
+    if (!state.running) return down() as Promise<T>;
+    try {
+      return Promise.resolve(fn()).then((v) => ok(v));
+    } catch (e) {
+      return Promise.reject(e instanceof Error ? e : new Error(String(e)));
+    }
+  };
+
+  const bucketStatus = (bs: BucketState): BucketStatus => {
+    const b = bs.bucket;
+    const t = now();
+    const { windowStart, resetAt } = nextResetAt(t, b.reset_timezone || "America/Chicago", b.reset_hour, b.reset_minute);
+    const latest = bs.snapshots.length ? [...bs.snapshots].sort((x, y) => Date.parse(y.captured_at) - Date.parse(x.captured_at))[0] : null;
+    const snapValid = latest && Date.parse(latest.captured_at) >= windowStart ? latest : null;
+    let projected: number | null = null;
+    if (snapValid) projected = snapValid.reported_remaining_microusd - bs.spendSinceSnapshot - bs.reserved;
+    const frac = projected !== null && b.daily_limit_microusd > 0 ? Math.max(0, Math.min(1, projected / b.daily_limit_microusd)) : null;
+    const used = projected !== null ? b.daily_limit_microusd - projected : bs.windowSpend;
+    const warn = b.daily_limit_microusd > 0 && used / b.daily_limit_microusd >= b.warn_threshold_pct / 100;
+    return {
+      bucket: clone(b),
+      window_start: new Date(windowStart).toISOString(),
+      reset_at: new Date(resetAt).toISOString(),
+      seconds_until_reset: Math.round((resetAt - t) / 1000),
+      latest_snapshot: snapValid ? clone(snapValid) : null,
+      snapshot_age_seconds: snapValid ? Math.round((t - Date.parse(snapValid.captured_at)) / 1000) : null,
+      local_spend_window_microusd: bs.windowSpend,
+      local_spend_since_snapshot_microusd: bs.spendSinceSnapshot,
+      active_reserved_microusd: bs.reserved,
+      projected_remaining_microusd: projected,
+      remaining_fraction: frac,
+      has_unknown_costs: bs.hasUnknown,
+      coverage_label: bs.hasUnknown ? "partial: some costs unknown" : "complete for priced models",
+      evidence_label: snapValid ? (snapValid.provenance === "tamu_reported" ? "TAMU reported" : "Manual snapshot") : bs.windowSpend > 0 ? "Local spend only" : "No evidence",
+      warning_triggered: warn,
+      hard_stopped: b.hard_cap_enabled && projected !== null && projected <= 0,
+      active_in_flight: bs.inFlight,
+    };
+  };
+
+  const status = (): ServiceStatus => ({
+    running: state.running,
+    pid: state.running ? 4242 : 0,
+    started_at: new Date(now() - 3 * 3600_000).toISOString(),
+    uptime_seconds: state.running ? 3 * 3600 : 0,
+    version: state.version.version,
+    profile: "default",
+    inference_url: `http://127.0.0.1:${state.settings.inference_port}/v1`,
+    inference_port: state.settings.inference_port,
+    control_endpoint: "\\\\.\\pipe\\tamumux-control-mock",
+    vault_backend: "windows-credential-manager",
+    active_in_flight: state.buckets.reduce((n, b) => n + b.inFlight, 0),
+    last_route_reason: state.lastRoute.reason,
+    last_route_model: state.lastRoute.model,
+    last_route_alias: state.lastRoute.alias,
+    models_cached_count: state.models.length,
+    models_stale: false,
+    buckets: state.buckets.map(bucketStatus),
+    accounts_count: state.accounts.length,
+    credentials_count: state.credentials.length,
+    active_owner_id: state.policy.active_owner_id,
+    active_strategy: state.policy.default_strategy,
+    fallback_consent: state.policy.fallback_consent,
+    confirmed_client_seen: Object.fromEntries(state.integrations.filter((i) => i.client_traffic_seen && i.last_client_traffic_at).map((i) => [i.id, i.last_client_traffic_at as string])),
+  });
+
+  const findBucket = (id: string) => {
+    const b = state.buckets.find((x) => x.bucket.id === id);
+    if (!b) throw new Error(`bucket ${id} not found`);
+    return b;
+  };
+
+  const usageRows = (key: (r: RequestRecord) => string): UsageBreakdownRow[] => {
+    const m = new Map<string, UsageBreakdownRow>();
+    for (const r of state.requests) {
+      const k = key(r) || "unknown";
+      const row = m.get(k) ?? { key: k, label: k, requests: 0, attempts: 0, failures: 0, input_tokens: 0, output_tokens: 0, cached_tokens: 0, reasoning_tokens: 0, known_cost_microusd: 0, unknown_cost_count: 0, estimated_count: 0, measured_count: 0, avg_latency_ms: 0 };
+      row.avg_latency_ms = Math.round((row.avg_latency_ms * row.requests + r.latency_ms) / (row.requests + 1));
+      row.requests++;
+      row.attempts++;
+      if (r.status !== "completed") row.failures++;
+      row.input_tokens += 1200;
+      row.output_tokens += 350;
+      row.cached_tokens += 400;
+      row.reasoning_tokens += 50;
+      const priced = state.prices.some((p) => p.model_id === (r.selected_model || r.requested_model));
+      if (priced) row.known_cost_microusd += 5_000;
+      else row.unknown_cost_count++;
+      row.measured_count++;
+      m.set(k, row);
+    }
+    return [...m.values()];
+  };
+
+  const methods: AppMethods = {
+    GetConnectionState: () => ok({ connected: state.connected && state.running, profile: "default", last_event_at: new Date(now()).toISOString() }),
+    GetDesktopInfo: () => ok({ profile: "default", root_dir: "C:\\Users\\demo\\AppData\\Local\\TamuMux", control_endpoint: "\\\\.\\pipe\\tamumux-control-mock", gui: state.version, daemon_binary: "tamumuxd.exe" }),
+    GetVersion: () => ok(state.version),
+    ShowWindow: () => ok(undefined),
+    HideWindow: () => ok(undefined),
+    QuitWindow: () => ok(undefined),
+    StopServiceAndQuit: async () => {
+      state.running = false;
+    },
+    SetWindowTheme: () => ok(undefined),
+    OpenExternalURL: () => ok(undefined),
+
+    GetStatus: () => ok(status()),
+    StartService: async () => {
+      state.running = true;
+      state.connected = true;
+      listeners.conn.forEach((l) => l({ connected: true, profile: "default" }));
+      publish("status", "service started");
+      return ok(status());
+    },
+    StopService: (drain) =>
+      needRunning(() => {
+        state.running = false;
+        state.connected = false;
+        queueMicrotask(() => listeners.conn.forEach((l) => l({ connected: false, profile: "default", error: `daemon_unreachable: stopped (drain=${drain})` })));
+      }),
+    GetSettings: () => needRunning(() => state.settings),
+    UpdateSettings: (s) =>
+      needRunning(() => {
+        if (s.inference_port < 1024 || s.inference_port > 65535) throw new Error("control API (400): inference_port must be between 1024 and 65535");
+        state.settings = { ...clone(s), telemetry_enabled: false };
+        publish("status", "settings updated", state.settings);
+        return state.settings;
+      }),
+    GetLocalKey: (confirm) =>
+      needRunning(() => {
+        if (!confirm) throw new Error("copying the local key requires explicit confirmation");
+        clipboard.push(state.localKey);
+        return { copied: true, masked: "tmx_local_••••••••" + state.localKey.slice(-4) };
+      }),
+    RotateLocalKey: (confirm) =>
+      needRunning(() => {
+        if (!confirm) throw new Error("rotating the local key requires explicit confirmation");
+        state.localKey = "tmx_local_ROTATED" + Math.random().toString(36).slice(2, 10) + "wxyz";
+        clipboard.push(state.localKey);
+        audit("warn", "security", "Local bearer key rotated; update IDE configs");
+        return { copied: true, masked: "tmx_local_••••••••" + state.localKey.slice(-4) };
+      }),
+    CopyEndpointURL: async () => {
+      const url = `http://127.0.0.1:${state.settings.inference_port}/v1`;
+      clipboard.push(url);
+      return url;
+    },
+    RunDoctor: () =>
+      needRunning(() => ({
+        ok: true,
+        checked_at: new Date(now()).toISOString(),
+        checks: [
+          { name: "Control IPC", status: "pass", detail: "Named pipe reachable with user-only DACL" },
+          { name: "Inference listener", status: "pass", detail: `127.0.0.1:${state.settings.inference_port} bound` },
+          { name: "OS vault", status: "pass", detail: "Windows Credential Manager available" },
+          { name: "Update trust", status: "warn", detail: "No pinned update public key in this dev build", resolution: "Install an official signed release to enable updates" },
+          { name: "Clock / timezone", status: "pass", detail: "America/Chicago tzdata embedded" },
+        ],
+      })),
+
+    ListOwners: () => needRunning(() => state.owners),
+    CreateOwner: (o) =>
+      needRunning(() => {
+        if (o.kind === "org_pool" && !o.institutional_approval_ref) throw new Error("control API (400): org_pool owners require an institutional approval reference");
+        const owner = { ...clone(o), id: o.id || newId("owner"), created_at: new Date(now()).toISOString() };
+        state.owners.push(owner);
+        publish("account", `owner ${owner.name} created`, owner);
+        return owner;
+      }),
+    ListBuckets: () => needRunning(() => state.buckets.map(bucketStatus)),
+    UpsertBucket: (b) =>
+      needRunning(() => {
+        const bs = findBucket(b.id);
+        bs.bucket = { ...bs.bucket, ...clone(b), updated_at: new Date(now()).toISOString() };
+        publish("bucket", `bucket ${bs.bucket.name} updated`, bs.bucket);
+        return bs.bucket;
+      }),
+    ListAccounts: () => needRunning(() => state.accounts),
+    UpsertAccount: (a) =>
+      needRunning(() => {
+        const owner = state.owners.find((o) => o.id === a.owner_id);
+        const bkt = state.buckets.find((b) => b.bucket.id === a.budget_bucket_id);
+        if (!owner) throw new Error("control API (400): unknown owner");
+        if (bkt && bkt.bucket.owner_id !== a.owner_id) throw new Error("control API (400): TAMU isolation: bucket belongs to a different owner");
+        const idx = state.accounts.findIndex((x) => x.id === a.id);
+        const ts = new Date(now()).toISOString();
+        let out: Account;
+        if (idx >= 0) {
+          out = { ...state.accounts[idx], ...clone(a), updated_at: ts };
+          state.accounts[idx] = out;
+        } else {
+          out = { ...clone(a), id: a.id || newId("acct"), created_at: ts, updated_at: ts };
+          state.accounts.push(out);
+        }
+        publish("account", `account ${out.name} saved`, out);
+        return out;
+      }),
+    DeleteAccount: (id) =>
+      needRunning(() => {
+        const a = state.accounts.find((x) => x.id === id);
+        if (!a) throw new Error("control API (404): account not found");
+        state.accounts = state.accounts.filter((x) => x.id !== id);
+        for (const c of state.credentials.filter((c) => c.account_id === id)) vault.delete(c.id);
+        state.credentials = state.credentials.filter((c) => c.account_id !== id);
+        publish("account", `account ${a.name} removed locally`, { id });
+      }),
+    ListCredentials: () => needRunning(() => state.credentials.map((c) => ({ ...c }))),
+    UpsertCredential: (req) =>
+      needRunning(() => {
+        if (!state.accounts.some((a) => a.id === req.account_id)) throw new Error("control API (400): unknown account");
+        const ts = new Date(now()).toISOString();
+        const idx = state.credentials.findIndex((c) => c.id === req.id);
+        let out: Credential;
+        if (idx >= 0) {
+          out = { ...state.credentials[idx], alias: req.alias, priority: req.priority, enabled: req.enabled, updated_at: ts };
+          if (req.secret) {
+            vault.set(out.id, req.secret);
+            out.has_secret = true;
+            out.state = req.enabled ? "active" : "disabled";
+            out.last_error_code = "";
+            out.cooldown_until = null;
+          } else if (!req.enabled) out.state = "disabled";
+          else if (out.state === "disabled") out.state = "active";
+          state.credentials[idx] = out;
+        } else {
+          if (!req.secret) throw new Error("control API (400): a secret is required for a new key");
+          out = { id: newId("cred"), account_id: req.account_id, alias: req.alias, vault_ref: "tamumux/default/new", has_secret: true, priority: req.priority, enabled: req.enabled, state: req.enabled ? "active" : "disabled", created_at: ts, updated_at: ts };
+          vault.set(out.id, req.secret);
+          state.credentials.push(out);
+        }
+        publish("credential", `key ${out.alias} saved`, out);
+        return out;
+      }),
+    DeleteCredential: (id) =>
+      needRunning(() => {
+        const c = state.credentials.find((x) => x.id === id);
+        if (!c) throw new Error("control API (404): credential not found");
+        vault.delete(id);
+        state.credentials = state.credentials.filter((x) => x.id !== id);
+        publish("credential", `key ${c.alias} removed locally`, { id });
+      }),
+    TestCredential: (id) =>
+      needRunning(() => {
+        const c = state.credentials.find((x) => x.id === id);
+        if (!c) throw new Error("control API (404): credential not found");
+        c.last_tested_at = new Date(now()).toISOString();
+        const okRes = c.state !== "invalid";
+        publish("credential", `key ${c.alias} tested`, c);
+        return okRes
+          ? { ok: true, http_status: 200, latency_ms: 212, models_count: state.models.length, sample_ids: state.models.slice(0, 3).map((m) => m.id) }
+          : { ok: false, http_status: 401, latency_ms: 140, models_count: 0, error: "upstream rejected key (401); replace the key or revoke it upstream" };
+      }),
+
+    GetRoutingPolicy: () => needRunning(() => state.policy),
+    UpdateRoutingPolicy: (p) =>
+      needRunning(() => {
+        if (p.fallback_consent && !p.fallback_model) throw new Error("control API (400): fallback consent requires an explicit fallback model");
+        state.policy = { ...clone(p), updated_at: new Date(now()).toISOString() };
+        publish("policy", "routing policy updated", state.policy);
+        return state.policy;
+      }),
+    SimulateRoute: (req) =>
+      needRunning(() => {
+        const model = state.models.find((m) => m.id === req.model);
+        const exclusions: CandidateExclusion[] = [];
+        const candidates: RouteCandidateScore[] = [];
+        for (const a of state.accounts) {
+          const ex = (reason_code: string, detail: string, extra: Partial<CandidateExclusion> = {}) => exclusions.push({ account_id: a.id, account_name: a.name, bucket_id: a.budget_bucket_id, reason_code, detail, ...extra });
+          if (a.owner_id !== (req.owner_id || state.policy.active_owner_id)) { ex("owner_scope", "Account belongs to a different owner; TAMU allowances are never pooled across owners"); continue; }
+          if (!a.enabled) { ex("account_disabled", "Account is paused"); continue; }
+          if (!model || !(model.account_ids ?? []).includes(a.id)) { ex("model_not_available", `Model ${req.model} is not offered by this account`); continue; }
+          if (a.allowed_models && a.allowed_models.length && !a.allowed_models.includes(req.model)) { ex("model_not_allowed", "Model is not in this account's allowlist"); continue; }
+          if (req.endpoint === "/v1/responses" && !a.supports_responses) { ex("capability_responses", "Account does not support /v1/responses"); continue; }
+          if (req.needs_tools && !a.supports_tools) { ex("capability_tools", "Account does not support tool calls"); continue; }
+          if (req.stream && !a.supports_streaming) { ex("capability_stream", "Account does not support streaming"); continue; }
+          const bs = state.buckets.find((b) => b.bucket.id === a.budget_bucket_id);
+          const st = bs ? bucketStatus(bs) : null;
+          if (st?.hard_stopped) { ex("budget_hard_stop", "Bucket hard cap reached"); continue; }
+          if (st && st.remaining_fraction == null && state.policy.unknown_balance_policy === "block") { ex("unknown_balance_blocked", "Balance unknown and policy is block"); continue; }
+          const creds = state.credentials.filter((c) => c.account_id === a.id).sort((x, y) => x.priority - y.priority);
+          let chosen: Credential | undefined;
+          for (const c of creds) {
+            if (!c.enabled || c.state === "disabled") ex("credential_disabled", `Key ${c.alias} is disabled`, { credential_id: c.id, credential_alias: c.alias });
+            else if (c.state === "invalid") ex("credential_invalid", `Key ${c.alias} was rejected upstream (${c.last_error_code || "invalid"})`, { credential_id: c.id, credential_alias: c.alias });
+            else if (c.state === "cooldown") ex("credential_cooldown", `Key ${c.alias} cooling down until ${c.cooldown_until ?? "later"}`, { credential_id: c.id, credential_alias: c.alias });
+            else if (!chosen) chosen = c;
+          }
+          if (!chosen) { ex("no_healthy_credential", "No healthy key for this account"); continue; }
+          const frac = st?.remaining_fraction ?? (state.policy.unknown_balance_policy === "conservative" ? 0.25 : 0.5);
+          const inflight = bs?.inFlight ?? 0;
+          const score = state.policy.default_strategy === "priority" ? 1 / a.priority : state.policy.default_strategy === "weighted_round_robin" ? a.weight : (frac * a.weight) / (1 + inflight);
+          candidates.push({ bucket_id: a.budget_bucket_id, account_id: a.id, account_name: a.name, credential_id: chosen.id, credential_alias: chosen.alias, resolved_model: req.model, score: Math.round(score * 1000) / 1000, remaining_fraction: st?.remaining_fraction ?? null, active_in_flight: inflight, weight: a.weight, priority: a.priority });
+        }
+        candidates.sort((x, y) => y.score - x.score);
+        const selected = candidates[0] ?? null;
+        const unknownWarn = selected && selected.remaining_fraction == null ? "Selected bucket has unknown balance; conservative policy applied" : undefined;
+        return {
+          selected,
+          candidates,
+          exclusions,
+          fallback_used: false,
+          reason: selected ? `${state.policy.default_strategy}: ${selected.account_name}/${selected.credential_alias} scored ${selected.score}` : "no eligible route",
+          warning_message: unknownWarn,
+          error_message: selected ? undefined : `No eligible upstream for ${req.model}: ${exclusions.length} candidate(s) excluded`,
+        };
+      }),
+    ListModels: (refresh) =>
+      needRunning(() => {
+        if (refresh) {
+          state.models.forEach((m) => (m.discovered_at = new Date(now()).toISOString()));
+          publish("models", "model catalog refreshed");
+        }
+        return state.models;
+      }),
+    ListModelPrices: () => needRunning(() => state.prices),
+    UpsertModelPrice: (p) =>
+      needRunning(() => {
+        const idx = state.prices.findIndex((x) => x.id === p.id && p.id);
+        const out = { ...clone(p), id: p.id || newId("price"), updated_at: new Date(now()).toISOString() };
+        if (idx >= 0) state.prices[idx] = out;
+        else state.prices.push(out);
+        const m = state.models.find((x) => x.id === p.model_id);
+        if (m) m.has_known_price = true;
+        publish("models", `price for ${p.model_id} saved`, out);
+        return out;
+      }),
+
+    UsageReport: (q) =>
+      needRunning((): UsageReport => {
+        const t = now();
+        const from = q.range === "custom" && q.from ? q.from : new Date(t - (q.range === "today" ? 12 : q.range === "month" ? 21 * 24 : 30 * 24) * 3600_000).toISOString();
+        const byModel = usageRows((r) => r.selected_model || r.requested_model);
+        const tot = byModel.reduce(
+          (a, r) => ({ req: a.req + r.requests, att: a.att + r.attempts, fail: a.fail + r.failures, inp: a.inp + r.input_tokens, out: a.out + r.output_tokens, cache: a.cache + r.cached_tokens, reas: a.reas + r.reasoning_tokens, cost: a.cost + r.known_cost_microusd, unk: a.unk + r.unknown_cost_count }),
+          { req: 0, att: 0, fail: 0, inp: 0, out: 0, cache: 0, reas: 0, cost: 0, unk: 0 },
+        );
+        return {
+          range: q.range,
+          from,
+          to: q.to ?? new Date(t).toISOString(),
+          total_requests: tot.req,
+          total_attempts: tot.att,
+          total_failures: tot.fail,
+          input_tokens: tot.inp,
+          output_tokens: tot.out,
+          cached_tokens: tot.cache,
+          reasoning_tokens: tot.reas,
+          known_cost_microusd: tot.cost,
+          unknown_cost_count: tot.unk,
+          measured_coverage_pct: 66.7,
+          coverage_label: tot.unk ? "Partial — some models have no known price" : "Complete",
+          buckets: state.buckets.map(bucketStatus),
+          by_model: byModel,
+          by_alias: usageRows((r) => (r.selected_model === "qwen3-coder" ? "hosted-main" : "primary")),
+          by_account: usageRows((r) => (r.selected_model === "qwen3-coder" ? "TAMU Hosted" : "TAMU Commercial")),
+          by_bucket: usageRows((r) => (r.selected_model === "qwen3-coder" ? "TAMUS Hosted" : "Commercial Cloud")),
+          by_client: usageRows((r) => r.client_name || "unknown"),
+        };
+      }),
+    RecordSnapshot: (s) =>
+      needRunning(() => {
+        const bs = findBucket(s.bucket_id);
+        if (!(s.reported_remaining_microusd >= 0)) throw new Error("control API (400): reported balance must be ≥ 0");
+        const snap: BalanceSnapshot = { ...clone(s), id: newId("snap"), provenance: s.provenance || "manual_snapshot", captured_at: s.captured_at || new Date(now()).toISOString(), created_at: new Date(now()).toISOString() };
+        bs.snapshots.push(snap);
+        // Costs before the new snapshot are already reflected in it: reset baseline (no double debit).
+        bs.spendSinceSnapshot = 0;
+        publish("snapshot", `balance snapshot recorded for ${bs.bucket.name}`, snap);
+        return snap;
+      }),
+    ListSnapshots: (bucketID) => needRunning(() => state.buckets.filter((b) => !bucketID || b.bucket.id === bucketID).flatMap((b) => b.snapshots).sort((x, y) => Date.parse(y.captured_at) - Date.parse(x.captured_at))),
+    ExportUsage: (_q, format) =>
+      needRunning(() => {
+        if (format !== "csv" && format !== "json") throw new Error(`unsupported export format "${format}"`);
+        return { saved: true, path: `C:\\Users\\demo\\Downloads\\tamumux-usage.${format}`, bytes: 2048, format };
+      }),
+
+    ListIntegrations: () => needRunning(() => state.integrations),
+    VerifyIntegration: (id) =>
+      needRunning(() => {
+        const i = state.integrations.find((x) => x.id === id);
+        if (!i) throw new Error("control API (404): unknown integration");
+        if (!i.supported) throw new Error(`control API (409): ${i.name} cannot reach 127.0.0.1 — ${i.limitation ?? "unsupported"}`);
+        i.self_test_passed = true;
+        publish("integration", `${i.name} verified with a local gateway request`, i);
+        return i;
+      }),
+    InstallIntegration: (id, req) =>
+      needRunning(() => {
+        const i = state.integrations.find((x) => x.id === id);
+        if (!i) throw new Error("control API (404): unknown integration");
+        if (!i.supported) throw new Error(`control API (409): ${i.limitation ?? "unsupported client"}`);
+        const diff = `--- ${i.config_path ?? "config"}\n+++ ${i.config_path ?? "config"}\n+  "tamumux": { "baseURL": "http://127.0.0.1:${state.settings.inference_port}/v1", "apiKey": "{env:TAMUMUX_LOCAL_API_KEY}" }`;
+        if (req.dry_run) return { status: i, changed: !i.configured, diff, message: "Preview only — nothing written" };
+        const changed = !i.configured;
+        i.configured = true;
+        publish("integration", `${i.name} configured`, i);
+        return { status: i, changed, diff, backup_path: i.config_path ? i.config_path + ".tamumux.bak" : undefined, message: changed ? "Configured; unrelated settings preserved" : "Already configured (repaired idempotently)" };
+      }),
+    RemoveIntegration: (id) =>
+      needRunning(() => {
+        const i = state.integrations.find((x) => x.id === id);
+        if (!i) throw new Error("control API (404): unknown integration");
+        i.configured = false;
+        i.plugin_installed = false;
+        i.self_test_passed = false;
+        publish("integration", `${i.name} disconnected`, i);
+        return { status: i, changed: true, message: "Removed only TamuMux-owned entries" };
+      }),
+
+    ListAuditEvents: (limit, search) =>
+      needRunning(() => {
+        const s = search.trim().toLowerCase();
+        return state.audit.filter((a) => !s || JSON.stringify(a).toLowerCase().includes(s)).slice(0, limit > 0 ? limit : 200);
+      }),
+    ListRequests: (limit) => needRunning(() => state.requests.slice(0, limit > 0 ? limit : 50)),
+    CheckUpdate: () =>
+      needRunning(() => ({
+        current_version: state.version.version,
+        latest_version: state.updateAvailable ? "2.0.1" : state.version.version,
+        update_available: state.updateAvailable,
+        trust_configured: false,
+        repo_configured: false,
+        package_manager: "standalone",
+        managed_externally: false,
+        release_notes: "## 2.0.1\n- Fix DST countdown edge case\n- Faster model discovery",
+        checked_at: new Date(now()).toISOString(),
+        diagnostic: "Update trust not configured in this development build: installing updates is disabled.",
+        can_rollback: true,
+        rollback_version: "1.9.4",
+      })),
+    ApplyUpdate: () => needRunning(() => { throw new Error("control API (412): update trust is not configured — install an official signed release to enable updates"); }),
+    RollbackUpdate: (req) =>
+      needRunning(() => {
+        if (!req.confirm_data_loss) throw new Error("rollback requires explicit data-loss confirmation");
+        publish("update", "rolled back to 1.9.4");
+        return { ok: true, version: "1.9.4", backup_dir: "C:\\Users\\demo\\AppData\\Local\\TamuMux\\backups\\2026-12-22", restart_pending: true, message: "Rolled back; restart pending" };
+      }),
+  };
+
+  const bridge: MockBridge = {
+    ...methods,
+    kind: "mock",
+    state,
+    calls,
+    clipboard,
+    onEvent: (cb) => (listeners.event.add(cb), () => listeners.event.delete(cb)),
+    onConnection: (cb) => (listeners.conn.add(cb), () => listeners.conn.delete(cb)),
+    onMenu: (cb) => (listeners.menu.add(cb), () => listeners.menu.delete(cb)),
+    onNotice: (cb) => (listeners.notice.add(cb), () => listeners.notice.delete(cb)),
+    emit: (ev) => {
+      const full: ControlEvent = { sequence: ++seq, timestamp: new Date(now()).toISOString(), ...ev };
+      listeners.event.forEach((l) => l(clone(full)));
+    },
+    emitConnection: (st) => listeners.conn.forEach((l) => l({ connected: false, profile: "default", ...st })),
+    emitMenu: (a) => listeners.menu.forEach((l) => l(a)),
+    emitNotice: (n) => listeners.notice.forEach((l) => l(n)),
+    setRunning: (r) => {
+      state.running = r;
+      state.connected = r;
+    },
+    addSpend: (bucketId, micro) => {
+      const bs = findBucket(bucketId);
+      bs.windowSpend += micro;
+      bs.spendSinceSnapshot += micro;
+    },
+    hasVaultSecret: (id) => vault.has(id),
+  };
+
+  // Record every method call for parity assertions.
+  for (const name of Object.keys(methods) as (keyof AppMethods)[]) {
+    const orig = bridge[name] as (...a: unknown[]) => Promise<unknown>;
+    (bridge as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
+      calls.push({ method: name, args: clone(args) });
+      return orig(...args);
+    };
+  }
+  return bridge;
+}
