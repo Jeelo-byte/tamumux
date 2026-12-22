@@ -73,20 +73,23 @@ build_pkg() {
 }
 
 build_cli_helpers() {
-  local pm="$1"
-  build_pkg "$HELPERS/tamumuxd" "./cmd/tamumuxd" "$pm"
-  build_pkg "$HELPERS/tamumux" "./cmd/tamumux" "$pm"
-  build_pkg "$HELPERS/tamumux-updater" "./cmd/tamumux-updater" "$pm"
+  local dest="$1"
+  local pm="$2"
+  mkdir -p "$dest"
+  build_pkg "$dest/tamumuxd" "./cmd/tamumuxd" "$pm"
+  build_pkg "$dest/tamumux" "./cmd/tamumux" "$pm"
+  build_pkg "$dest/tamumux-updater" "./cmd/tamumux-updater" "$pm"
 }
 
 # CLI/daemon/helpers go in Contents/Helpers so they cannot collide with the GUI.
-build_cli_helpers "$PACKAGE_MANAGER"
+build_cli_helpers "$HELPERS" "$PACKAGE_MANAGER"
 if [[ -d "$ROOT/desktop" ]]; then
   echo "building desktop frontend + Wails macOS app..."
   if [[ -d "$ROOT/desktop/frontend" ]] && [[ ! -d "$ROOT/desktop/frontend/dist" ]]; then
     (cd "$ROOT/desktop/frontend" && npm ci && npm run build)
   fi
-  CGO_ENABLED=1 go build -trimpath -tags desktop,production -ldflags "$(ldflags_for "$PACKAGE_MANAGER")" -o "$APP/Contents/MacOS/TamuMux" "./desktop"
+  CGO_ENABLED=1 CGO_LDFLAGS="${CGO_LDFLAGS:-} -framework UniformTypeIdentifiers" \
+    go build -trimpath -tags desktop,production -ldflags "$(ldflags_for "$PACKAGE_MANAGER")" -o "$APP/Contents/MacOS/TamuMux" "./desktop"
 else
   if [[ -x "$HELPERS/tamumux" ]]; then
     cp "$HELPERS/tamumux" "$APP/Contents/MacOS/TamuMux"
@@ -110,13 +113,14 @@ if [[ -n "${MACOS_DEVELOPER_ID:-}" ]]; then
   SIGN_LABEL="developer-id"
 else
   echo "Developer ID credentials absent; applying ad-hoc signature and labeling this a development build."
-  codesign --force --deep --sign - "$APP" || true
+  codesign --force --deep --sign - "$APP"
   cat > "$DIST/DEVELOPMENT_BUILD.txt" <<EOF
 This TamuMux macOS build is ad-hoc signed for development.
 It is not notarized. Gatekeeper may require right-click Open.
 Production releases must be signed with a Developer ID and notarized.
 EOF
 fi
+codesign --verify --deep --strict "$APP"
 
 DMG="$OUT/TamuMux-${VERSION}-macos-arm64.dmg"
 rm -f "$DMG"
@@ -131,17 +135,12 @@ pkgbuild --root "$PKG_ROOT" --identifier com.tamumux.desktop --version "$VERSION
 PRODUCT="$OUT/TamuMux-${VERSION}-macos-arm64.pkg"
 productbuild --package "$COMPONENT" "$PRODUCT"
 
-# Rebuild CLI helpers as standalone so the tarball never inherits dmg/pkg
-# PackageManager stamps, then copy only those helper binaries (never the GUI).
-build_cli_helpers "standalone"
+# Build standalone CLI helpers directly into $CLI_DIR so the signed $APP bundle
+# is never modified after codesign and the CLI tarball never contains the GUI.
 CLI_DIR="$DIST/cli"
 rm -rf "$CLI_DIR"
 mkdir -p "$CLI_DIR"
-for bin in tamumux tamumuxd tamumux-updater; do
-  if [[ -x "$HELPERS/$bin" ]]; then
-    cp "$HELPERS/$bin" "$CLI_DIR/$bin"
-  fi
-done
+build_cli_helpers "$CLI_DIR" "standalone"
 if [[ -d "$ROOT/plugins/opencode-tamumux" ]]; then
   mkdir -p "$CLI_DIR/plugins"
   cp -R "$ROOT/plugins/opencode-tamumux" "$CLI_DIR/plugins/"
