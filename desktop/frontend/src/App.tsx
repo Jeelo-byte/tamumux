@@ -272,9 +272,7 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
       </a>
       <aside className="sidebar">
         <div className="brand">
-          <div className="brand-mark" aria-hidden="true">
-            T
-          </div>
+          <img className="brand-mark" src="./icon.png" alt="" aria-hidden="true" width={32} height={32} />
           <div>
             <h1>TamuMux</h1>
             <p>{desktop?.profile ? `profile ${desktop.profile}` : "local gateway"}</p>

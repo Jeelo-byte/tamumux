@@ -8,6 +8,8 @@
   <string>TamuMux</string>
   <key>CFBundleExecutable</key>
   <string>TamuMux</string>
+  <key>CFBundleIconFile</key>
+  <string>TamuMux</string>
   <key>CFBundleIdentifier</key>
   <string>com.tamumux.desktop</string>
   <key>CFBundleInfoDictionaryVersion</key>

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/icon.svg" width="84" height="84" alt="TamuMux logo">
+<img src="assets/icon.png" width="96" height="96" alt="TamuMux logo">
 
 # TamuMux
 

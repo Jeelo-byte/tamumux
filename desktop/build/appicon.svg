@@ -1,6 +1,26 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#db2777"/>
-  <rect x="112" y="132" width="288" height="64" rx="8" fill="#ffffff"/>
-  <rect x="224" y="132" width="64" height="248" rx="8" fill="#ffffff"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="tamu-bg" cx="50%" cy="18%" r="86%">
+      <stop offset="0%" stop-color="#6b0f22"/>
+      <stop offset="52%" stop-color="#500000"/>
+      <stop offset="100%" stop-color="#260006"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.06"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="508" height="508" rx="114" fill="url(#tamu-bg)"/>
+  <rect x="3" y="3" width="506" height="506" rx="113" fill="none" stroke="url(#rim)" stroke-width="2"/>
+  <!-- Upper & lower converging multiplexer lanes (frosted blush-white) -->
+  <path d="M 96 172 H 168 C 218 172 222 256 286 256" fill="none" stroke="#f3c6ce" stroke-opacity="0.58" stroke-width="18" stroke-linecap="round"/>
+  <path d="M 96 340 H 168 C 218 340 222 256 286 256" fill="none" stroke="#f3c6ce" stroke-opacity="0.58" stroke-width="18" stroke-linecap="round"/>
+  <!-- Unified primary gateway stream -->
+  <line x1="96" y1="256" x2="360" y2="256" stroke="#ffffff" stroke-width="18" stroke-linecap="round"/>
+  <!-- Three input terminal nodes -->
+  <circle cx="96" cy="172" r="17" fill="#ffffff"/>
+  <circle cx="96" cy="256" r="17" fill="#ffffff"/>
+  <circle cx="96" cy="340" r="17" fill="#ffffff"/>
+  <!-- Minimal 4-point AI spark at unified output -->
+  <path d="M 408 222 Q 412 252 440 256 Q 412 260 408 290 Q 404 260 376 256 Q 404 252 408 222 Z" fill="#ffffff"/>
 </svg>

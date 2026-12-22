@@ -102,6 +102,9 @@ if [[ -d "$ROOT/plugins/opencode-tamumux" ]]; then
 fi
 
 sed "s/TAMUMUX_VERSION/${VERSION}/g" "$ROOT/packaging/macos/Info.plist" > "$APP/Contents/Info.plist"
+if [[ -f "$ROOT/assets/icon.icns" ]]; then
+  cp "$ROOT/assets/icon.icns" "$APP/Contents/Resources/TamuMux.icns"
+fi
 if [[ -f "$ROOT/assets/icon.svg" ]]; then
   cp "$ROOT/assets/icon.svg" "$APP/Contents/Resources/icon.svg"
 fi

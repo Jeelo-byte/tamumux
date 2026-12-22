@@ -85,6 +85,8 @@ rm -rf "$DEBROOT"
 mkdir -p "$DEBROOT/DEBIAN" \
   "$DEBROOT/usr/bin" \
   "$DEBROOT/usr/share/applications" \
+  "$DEBROOT/usr/share/icons/hicolor/256x256/apps" \
+  "$DEBROOT/usr/share/icons/hicolor/512x512/apps" \
   "$DEBROOT/usr/share/icons/hicolor/scalable/apps" \
   "$DEBROOT/usr/share/tamumux/plugins" \
   "$DEBROOT/usr/lib/systemd/user" \
@@ -103,6 +105,12 @@ fi
 cp "$ROOT/packaging/linux/tamumux.desktop" "$DEBROOT/usr/share/applications/tamumux.desktop"
 if [[ -f "$ROOT/assets/icon.svg" ]]; then
   cp "$ROOT/assets/icon.svg" "$DEBROOT/usr/share/icons/hicolor/scalable/apps/tamumux.svg"
+fi
+if [[ -f "$ROOT/assets/icon-512.png" ]]; then
+  cp "$ROOT/assets/icon-512.png" "$DEBROOT/usr/share/icons/hicolor/512x512/apps/tamumux.png"
+fi
+if [[ -f "$ROOT/assets/icon-256.png" ]]; then
+  cp "$ROOT/assets/icon-256.png" "$DEBROOT/usr/share/icons/hicolor/256x256/apps/tamumux.png"
 fi
 cp "$ROOT/packaging/linux/tamumuxd.service" "$DEBROOT/usr/lib/systemd/user/tamumuxd.service"
 install -m 0755 "$ROOT/packaging/linux/deb-postinst" "$DEBROOT/DEBIAN/postinst"
@@ -132,7 +140,7 @@ fi
 # AppImage directory / bundle
 APPDIR="$DIST/TamuMux.AppDir"
 rm -rf "$APPDIR"
-mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/scalable/apps" "$APPDIR/usr/share/tamumux/plugins"
+mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/256x256/apps" "$APPDIR/usr/share/icons/hicolor/512x512/apps" "$APPDIR/usr/share/icons/hicolor/scalable/apps" "$APPDIR/usr/share/tamumux/plugins"
 build_pkg "$APPDIR/usr/bin/tamumuxd" "./cmd/tamumuxd" "appimage"
 build_pkg "$APPDIR/usr/bin/tamumux" "./cmd/tamumux" "appimage"
 build_pkg "$APPDIR/usr/bin/tamumux-updater" "./cmd/tamumux-updater" "appimage"
@@ -146,6 +154,14 @@ cp "$ROOT/packaging/linux/tamumux.desktop" "$APPDIR/usr/share/applications/tamum
 if [[ -f "$ROOT/assets/icon.svg" ]]; then
   cp "$ROOT/assets/icon.svg" "$APPDIR/tamumux.svg"
   cp "$ROOT/assets/icon.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/tamumux.svg"
+fi
+if [[ -f "$ROOT/assets/icon-512.png" ]]; then
+  cp "$ROOT/assets/icon-512.png" "$APPDIR/usr/share/icons/hicolor/512x512/apps/tamumux.png"
+fi
+if [[ -f "$ROOT/assets/icon-256.png" ]]; then
+  cp "$ROOT/assets/icon-256.png" "$APPDIR/tamumux.png"
+  cp "$ROOT/assets/icon-256.png" "$APPDIR/.DirIcon"
+  cp "$ROOT/assets/icon-256.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/tamumux.png"
 fi
 if [[ -d "$ROOT/plugins/opencode-tamumux" ]]; then
   cp -R "$ROOT/plugins/opencode-tamumux" "$APPDIR/usr/share/tamumux/plugins/"
