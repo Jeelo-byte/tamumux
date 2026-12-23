@@ -161,6 +161,9 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request, id, client str
 	if attempts <= 0 {
 		attempts = 3
 	}
+	if policy.ExperimentalMultiAccountPool && attempts < 3 {
+		attempts = 3
+	}
 	last := noRoute
 	for n := 1; n <= min(attempts, 16); n++ {
 		if r.Context().Err() != nil {
@@ -194,7 +197,7 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request, id, client str
 		until := s.throttle[res.Bucket.ID]
 		s.mu.RUnlock()
 		switch {
-		case res.Account.OwnerID != policy.ActiveOwnerID || !validID.MatchString(res.ResolvedModel) || q.ExcludeCredentialIDs[res.Credential.ID] || q.ExcludeBucketIDs[res.Bucket.ID]:
+		case (!policy.ExperimentalMultiAccountPool && res.Account.OwnerID != policy.ActiveOwnerID) || !validID.MatchString(res.ResolvedModel) || q.ExcludeCredentialIDs[res.Credential.ID] || q.ExcludeBucketIDs[res.Bucket.ID]:
 			last = noRoute
 		case form.Previous != "" && (res.Account.ID != pinAccount || res.Credential.ID != pinCred || res.ResolvedModel != pinModel):
 			last = failure{409, "session_mismatch", "This continuation requires its original key, account and model.", ""}
@@ -229,6 +232,9 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request, id, client str
 		if last.code == "" {
 			return
 		}
+		if policy.ExperimentalMultiAccountPool && last.code == "rate_limited" {
+			retry = true
+		}
 		if !settled || !retry || form.Previous != "" {
 			break
 		}
@@ -236,7 +242,17 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request, id, client str
 		case "invalid_upstream_key":
 			q.ExcludeCredentialIDs[res.Credential.ID] = true
 		case "daily_quota_exhausted":
+			if policy.ExperimentalMultiAccountPool {
+				q.ExcludeBucketIDs[res.Bucket.ID] = true
+				continue
+			}
 			if !q.AllowFallback || res.Bucket.BucketKey != api.BucketCommercialCloud || res.FallbackUsed {
+				last.write(w, anthropic)
+				return
+			}
+			q.ExcludeBucketIDs[res.Bucket.ID] = true
+		case "rate_limited":
+			if !policy.ExperimentalMultiAccountPool {
 				last.write(w, anthropic)
 				return
 			}

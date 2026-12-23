@@ -44,10 +44,14 @@ This roadmap tracks upcoming product milestones, distribution improvements, and 
 
 ---
 
-## Milestone 3 — Frictionless Package Managers & Signed Distribution *(v2.3.x / v2.4.0)*
+## Milestone 3 — Updates, Experimental Pooling & Frictionless Distribution *(v2.3.x / v2.4.0)*
 
+- [x] **Auto-check for updates on launch (GUI & TUI)**: Perform a non-blocking check against the signed `release-manifest.json` when the Desktop GUI or interactive TUI starts (respecting `auto_check_updates` and update channel, and skipping `dev` builds).
+- [x] **Update directly from GUI & TUI prompts**: When a newer version is detected on launch, surface an unobtrusive banner/status indicator in both the Desktop GUI and TUI allowing users to trigger `ApplyUpdate` (backup, verify signature, replace `tamumuxd` / `tamumux` / `tamumux-desktop` / `tamumux-updater`, and restart) directly without navigating to Activity or running the CLI.
+- [x] **Experimental multi-account / multi-key pooling flag**: Opt-in `experimental_multi_account_pool` routing flag (with an explicit TAMU acceptable-use policy warning when enabled) allowing simultaneous routing, load balancing, and automatic failover across multiple TAMU accounts/keys and owners across GUI, TUI, and CLI.
+- [x] **Automated Homebrew Cask sync**: Auto-update `Casks/tamumux.rb` on `master` during every tagged GitHub Release so `brew install --cask jeelo-byte/tamumux/tamumux` (and `brew upgrade`) stays current automatically.
 - [ ] **Official WinGet catalog submission**: Submit `Jeelo-byte.TamuMux` manifests to `microsoft/winget-pkgs` and automate PR updates on release so Windows users can run a plain `winget install Jeelo-byte.TamuMux` with zero local-manifest flags.
-- [ ] **Dedicated Homebrew tap (`Jeelo-byte/homebrew-tap`) & automated cask sync**: Auto-update `Casks/tamumux.rb` on every release tag so `brew install --cask jeelo-byte/tap/tamumux` (or `brew upgrade`) stays current automatically.
+- [ ] **Dedicated Homebrew tap (`Jeelo-byte/homebrew-tap`)**: Optionally mirror `Casks/tamumux.rb` to a standalone tap repo for shorter `brew install --cask jeelo-byte/tap/tamumux` syntax.
 - [x] **Linux `.deb` dependency polish** (`BUG-015`): Declare `libgtk-3-0` & `libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37` runtime dependencies when `tamumux-desktop` is bundled.
 - [ ] **Linux APT repository**: Evaluate hosting a lightweight GitHub Pages APT repository / install script for one-line `apt` updates on Ubuntu/Debian.
 - [x] **Windows portable console ergonomics** (`BUG-013`): Keep GUI-subsystem `tamumuxd.exe` for Inno Setup / login autostart while preserving console output in the portable ZIP.

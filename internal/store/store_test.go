@@ -726,3 +726,59 @@ func TestFutureSnapshotsCannotHideSpend(t *testing.T) {
 		t.Fatalf("a snapshot taken exactly now counts: %+v %v", snap, err)
 	}
 }
+
+func TestExperimentalPoolingRelaxesIndividualTAMUBuckets(t *testing.T) {
+	s, _ := openTest(t)
+
+	// Disabled by default: individual cannot add a second commercial or custom TAMU bucket.
+	if _, err := s.UpsertBucket(api.BudgetBucket{OwnerID: DefaultOwnerID, ProviderType: api.ProviderTAMU, BucketKey: api.BucketCommercialCloud, Name: "Second TAMU"}); !errors.Is(err, ErrIsolation) {
+		t.Fatalf("expected ErrIsolation with pooling disabled, got %v", err)
+	}
+
+	// Enable experimental multi-account pooling.
+	p, err := s.GetRoutingPolicy()
+	must(t, err)
+	p.ExperimentalMultiAccountPool = true
+	_, err = s.UpsertRoutingPolicy(p)
+	must(t, err)
+
+	extra, err := s.UpsertBucket(api.BudgetBucket{OwnerID: DefaultOwnerID, ProviderType: api.ProviderTAMU, BucketKey: api.BucketCommercialCloud, Name: "Second TAMU"})
+	must(t, err)
+	if extra.ID == "" || extra.OwnerID != DefaultOwnerID {
+		t.Fatalf("unexpected extra bucket: %+v", extra)
+	}
+	_, err = s.UpsertBucket(api.BudgetBucket{OwnerID: DefaultOwnerID, ProviderType: api.ProviderTAMU, BucketKey: api.BucketCustom, Name: "Custom TAMU"})
+	must(t, err)
+
+	// Converting an org_pool with duplicate TAMU buckets to individual is allowed when pooling is enabled.
+	pool, err := s.UpsertOwner(api.Owner{ID: "pool2", Name: "Pool 2", Kind: api.OwnerOrgPool})
+	must(t, err)
+	for i := 0; i < 2; i++ {
+		_, err = s.UpsertBucket(api.BudgetBucket{OwnerID: pool.ID, ProviderType: api.ProviderTAMU, BucketKey: api.BucketCommercialCloud})
+		must(t, err)
+	}
+	pool.Kind = api.OwnerIndividual
+	_, err = s.UpsertOwner(pool)
+	must(t, err)
+
+	// Cross-owner bucket transfer and provider mismatch MUST remain blocked even when pooling is enabled.
+	extra.OwnerID = pool.ID
+	if _, err := s.UpsertBucket(extra); !errors.Is(err, ErrIsolation) {
+		t.Fatalf("cross-owner bucket transfer allowed under pooling: %v", err)
+	}
+	addAccount(t, s, "tamu-acct")
+	b, err := s.GetBucket(DefaultCommercialBucketID)
+	must(t, err)
+	b.ProviderType = api.ProviderOpenAICompatible
+	if _, err := s.UpsertBucket(b); !errors.Is(err, ErrIsolation) {
+		t.Fatalf("provider mismatch on bucket in use allowed under pooling: %v", err)
+	}
+
+	// Disabling pooling restores the individual TAMU bucket uniqueness guard.
+	p.ExperimentalMultiAccountPool = false
+	_, err = s.UpsertRoutingPolicy(p)
+	must(t, err)
+	if _, err := s.UpsertBucket(api.BudgetBucket{OwnerID: DefaultOwnerID, ProviderType: api.ProviderTAMU, BucketKey: api.BucketCommercialCloud, Name: "Third TAMU"}); !errors.Is(err, ErrIsolation) {
+		t.Fatalf("expected ErrIsolation after disabling pooling, got %v", err)
+	}
+}

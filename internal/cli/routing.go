@@ -95,7 +95,20 @@ func (a *app) routes(args []string) error {
 		if err := a.control(err, api.ExitError); err != nil {
 			return err
 		}
-		return a.emit(r, "")
+		poolState := "disabled"
+		if r.ExperimentalMultiAccountPool {
+			poolState = "ENABLED (experimental; may violate TAMU policies)"
+		}
+		fallback := "disabled"
+		if r.FallbackConsent {
+			fallback = fmt.Sprintf("enabled (%s / %s)", r.FallbackAccountID, r.FallbackModel)
+		}
+		human := strings.Join([]string{
+			fmt.Sprintf("Strategy: %s  |  Unknown balance: %s  |  Owner: %s", r.DefaultStrategy, r.UnknownBalancePolicy, r.ActiveOwnerID),
+			fmt.Sprintf("Fallback: %s  |  Max attempts: %d  |  Queue: %d (%d ms)", fallback, r.MaxAttempts, r.QueueSize, r.QueueTimeoutMs),
+			fmt.Sprintf("Experimental multi-account pool: %s", poolState),
+		}, "\n")
+		return a.emit(r, human)
 	case "simulate":
 		req := api.SimulateRouteRequest{}
 		f.StringVar(&req.OwnerID, "owner", "", "owner ID")
@@ -140,6 +153,7 @@ func (a *app) setRoutes(f *flag.FlagSet, args []string) error {
 	f.IntVar(&next.MaxAttempts, "max-attempts", 1, "maximum upstream attempts")
 	f.IntVar(&next.QueueSize, "queue-size", 0, "queue capacity")
 	f.IntVar(&next.QueueTimeoutMs, "queue-timeout-ms", 0, "queue wait in milliseconds")
+	f.BoolVar(&next.ExperimentalMultiAccountPool, "experimental-pool", false, "experimental multi-account/key pooling; experimental and may violate TAMU policies")
 	if _, err := parse(f, args, 0, ""); err != nil {
 		return err
 	}
@@ -183,6 +197,8 @@ func (a *app) setRoutes(f *flag.FlagSet, args []string) error {
 			current.QueueSize = next.QueueSize
 		case "queue-timeout-ms":
 			current.QueueTimeoutMs = next.QueueTimeoutMs
+		case "experimental-pool":
+			current.ExperimentalMultiAccountPool = next.ExperimentalMultiAccountPool
 		}
 	})
 	if current.FallbackConsent && (current.FallbackAccountID == "" || current.FallbackModel == "") {
@@ -192,7 +208,15 @@ func (a *app) setRoutes(f *flag.FlagSet, args []string) error {
 	if err := a.control(err, api.ExitError); err != nil {
 		return err
 	}
-	return a.emit(result, "Routing policy updated.")
+	msg := "Routing policy updated."
+	if flagSetHas(f, "experimental-pool") {
+		if result.ExperimentalMultiAccountPool {
+			msg = "Routing policy updated. WARNING: Experimental multi-account/key pooling is ENABLED. This feature is experimental and may violate TAMU policies."
+		} else {
+			msg = "Routing policy updated. Experimental multi-account/key pooling is disabled."
+		}
+	}
+	return a.emit(result, msg)
 }
 
 func (a *app) limits(args []string) error {

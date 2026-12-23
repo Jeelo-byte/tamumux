@@ -57,6 +57,17 @@ func getOwner(q querier, id string) (api.Owner, error) {
 	return queryOne(q, "owner "+id, scanOwner, `SELECT `+ownerCols+` FROM owners WHERE id=?`, id)
 }
 
+func experimentalPoolingEnabled(q querier) bool {
+	p, err := queryOne(q, "routing policy", func(r scanner) (p api.RoutingPolicy, err error) {
+		var body string
+		if err = r.Scan(&body); err != nil {
+			return p, err
+		}
+		return p, json.Unmarshal([]byte(body), &p)
+	}, `SELECT body FROM routing_policy WHERE id=?`, DefaultPolicyID)
+	return err == nil && p.ExperimentalMultiAccountPool
+}
+
 // UpsertOwner creates or updates an owner. Budgets are not created implicitly;
 // pass DefaultTAMUBuckets(owner.ID) to UpsertBucket for a new TAMU individual.
 func (s *Store) UpsertOwner(o api.Owner) (api.Owner, error) {
@@ -81,7 +92,7 @@ func (s *Store) UpsertOwner(o api.Owner) (api.Owner, error) {
 		o.CreatedAt = time.Now()
 	}
 	err := s.write(func(tx *sql.Tx) error {
-		if o.Kind == api.OwnerIndividual {
+		if o.Kind == api.OwnerIndividual && !experimentalPoolingEnabled(tx) {
 			var bad int
 			if err := tx.QueryRow(`SELECT COUNT(*) FROM (SELECT 1 FROM buckets WHERE owner_id=? AND provider_type=?
 				GROUP BY bucket_key HAVING COUNT(*)>1 OR bucket_key NOT IN (?,?,?))`,
@@ -208,7 +219,7 @@ func (s *Store) UpsertBucket(b api.BudgetBucket) (api.BudgetBucket, error) {
 		if mismatched > 0 {
 			return fmt.Errorf("%w: accounts of another provider use bucket %s", ErrIsolation, b.ID)
 		}
-		if owner.Kind == api.OwnerIndividual && b.ProviderType == api.ProviderTAMU {
+		if owner.Kind == api.OwnerIndividual && b.ProviderType == api.ProviderTAMU && !experimentalPoolingEnabled(tx) {
 			if !canonicalTAMUBucket(b.BucketKey) {
 				return fmt.Errorf("%w: an individual cannot have a TAMU %q bucket; use commercial_cloud, tamus_hosted or unknown", ErrIsolation, b.BucketKey)
 			}

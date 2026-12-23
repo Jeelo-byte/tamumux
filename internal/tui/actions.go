@@ -25,6 +25,10 @@ func (m *Model) action(key string) tea.Cmd {
 		}
 		return nil
 	}
+	if key == "U" && m.update != nil && m.update.UpdateAvailable {
+		m.promptApplyUpdate()
+		return nil
+	}
 	rows := m.filteredRows()
 	var selected row
 	if m.selection < len(rows) {
@@ -377,6 +381,8 @@ func (m *Model) keyAction(key string, selected row) tea.Cmd {
 		return nil
 	case "T":
 		return m.testKeysBatch("")
+	case "P":
+		return m.toggleExperimentalPooling()
 	case "l":
 		m.confirm("Show the local bearer key?", "The key will be visible in this terminal. Keep it private.", func() tea.Msg {
 			localKey, err := client.LocalKey(m.ctx)
@@ -677,6 +683,8 @@ func (m *Model) modelAction(key string, selected row) tea.Cmd {
 				},
 			}
 		}
+	case "P":
+		return m.toggleExperimentalPooling()
 	case "s":
 		policy := m.data.routing
 		m.form = &form{title: "Set routing strategy",
@@ -822,6 +830,56 @@ func integrationDetails(s api.IntegrationStatus) string {
 	return strings.Join(lines, "\n")
 }
 
+func (m *Model) toggleExperimentalPooling() tea.Cmd {
+	client := m.client
+	if m.data.routing.ExperimentalMultiAccountPool {
+		return m.do(m.operation("Experimental multi-account pooling disabled.", func(ctx context.Context) error {
+			current, err := client.GetRoutingPolicy(ctx)
+			if err != nil {
+				return err
+			}
+			current.ExperimentalMultiAccountPool = false
+			_, err = client.UpdateRoutingPolicy(ctx, current)
+			return err
+		}))
+	}
+	m.confirm(
+		"Enable Experimental Multi-Account Pooling?",
+		"Experimental feature: allows pooling and swapping across multiple TAMU accounts/API keys simultaneously. Sharing or pooling keys across multiple Texas A&M accounts may violate TAMU AI acceptable-use policies. You are responsible for policy compliance.",
+		m.operation("Experimental multi-account pooling enabled.", func(ctx context.Context) error {
+			current, err := client.GetRoutingPolicy(ctx)
+			if err != nil {
+				return err
+			}
+			current.ExperimentalMultiAccountPool = true
+			_, err = client.UpdateRoutingPolicy(ctx, current)
+			return err
+		}),
+	)
+	return nil
+}
+
+func (m *Model) promptApplyUpdate() {
+	client, ctx := m.client, m.ctx
+	version := m.update.LatestVersion
+	title := "Apply update " + version + "?"
+	if strings.TrimSpace(version) == "" {
+		title = "Apply available update?"
+	}
+	m.confirm(
+		title,
+		"TamuMux will back up state, verify the signed package, replace tamumuxd/tamumux binaries, and restart the service.",
+		func() tea.Msg {
+			r, err := client.ApplyUpdate(ctx, ipc.UpdateApplyRequest{Version: version})
+			msg := r.Message
+			if err == nil && msg == "" {
+				msg = "Update applied."
+			}
+			return actionResult{message: msg, err: err}
+		},
+	)
+}
+
 func (m *Model) updateAction(key string) tea.Cmd {
 	client, ctx := m.client, m.ctx
 	switch key {
@@ -835,11 +893,7 @@ func (m *Model) updateAction(key string) tea.Cmd {
 			m.feedback = "Check for updates first."
 			return nil
 		}
-		version := m.update.LatestVersion
-		m.confirm("Apply update "+version+"?", "The service may restart after the update is staged.", func() tea.Msg {
-			r, err := client.ApplyUpdate(ctx, ipc.UpdateApplyRequest{Version: version})
-			return actionResult{message: r.Message, err: err}
-		})
+		m.promptApplyUpdate()
 	case "b":
 		m.confirm("Roll back TamuMux?", "Restoring a previous backup can discard changes made since that backup.", func() tea.Msg {
 			r, err := client.RollbackUpdate(ctx, ipc.UpdateRollbackRequest{ConfirmDataLoss: true})

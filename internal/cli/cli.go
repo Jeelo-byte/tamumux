@@ -167,6 +167,8 @@ func (a *app) dispatch(args []string) error {
 	}
 	name, args := args[0], args[1:]
 	switch name {
+	case "owners":
+		return a.owners(args)
 	case "accounts":
 		return a.accounts(args)
 	case "keys":
@@ -342,14 +344,15 @@ var helpText = map[string]string{
 Open the terminal dashboard by running tamumux in an interactive terminal.
 
   init, start, stop, status, doctor, version
-  accounts, keys, models, routes, limits, usage
+  owners, accounts, keys, models, routes, limits, usage
   connections, connect, disconnect, opencode, events, logs, update
 
 Use tamumux COMMAND --help for command help.`,
+	"owners":      "owners list | add NAME [--kind individual|org_pool] [--approval-ref REF] [--notes NOTES]",
 	"accounts":    "accounts list | add NAME --bucket ID [--owner ID] | rename ID NAME | enable ID | pause ID | priority ID NUMBER | remove ID --yes",
 	"keys":        "keys list | add ACCOUNT ALIAS [--key-stdin] | test ID | replace ID [--key-stdin] | prioritize ID NUMBER | disable ID | enable ID | remove ID --yes | local-copy | rotate-local --yes",
 	"models":      "models list | refresh | price-set MODEL --input MICROUSD --output MICROUSD [--bucket KEY] [--source LABEL]",
-	"routes":      "routes show | set [--strategy STRATEGY] [--unknown POLICY] [--fallback-consent] | simulate MODEL [--endpoint PATH] [--stream] [--tools]",
+	"routes":      "routes show | set [--strategy STRATEGY] [--unknown POLICY] [--fallback-consent] [--experimental-pool] | simulate MODEL [--endpoint PATH] [--stream] [--tools]",
 	"limits":      "limits show | set BUCKET [--daily-microusd AMOUNT] [--hard] | snapshot BUCKET MICROUSD [--at RFC3339] [--note NOTE]",
 	"usage":       "usage show [--range today|month|30d|custom] [--from RFC3339 --to RFC3339] | reconcile BUCKET MICROUSD [--at RFC3339] | export [--format csv|json]",
 	"connections": "connections [list] shows local integrations for " + strings.Join(integrations.ClientIDs(), ", "),

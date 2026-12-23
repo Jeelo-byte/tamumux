@@ -10,6 +10,8 @@ export function ActivityView({
   audit,
   settings,
   version,
+  update,
+  onUpdateChange,
   query,
   onToast,
   onRefresh,
@@ -18,6 +20,8 @@ export function ActivityView({
   audit: AuditEvent[];
   settings: Settings | null;
   version: VersionInfo | null;
+  update: UpdateCheckResult | null;
+  onUpdateChange: (next: UpdateCheckResult | null) => void;
   query: string;
   onToast: (level: string, message: string) => void;
   onRefresh: () => Promise<void>;
@@ -26,7 +30,6 @@ export function ActivityView({
   const [edits, setEdits] = useState<Partial<Settings>>({});
   const draft = settings && { ...settings, ...edits };
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
-  const [update, setUpdate] = useState<UpdateCheckResult | null>(null);
   const [confirmRollback, setConfirmRollback] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -191,7 +194,7 @@ export function ActivityView({
               setBusy(true);
               bridge
                 .CheckUpdate()
-                .then(setUpdate)
+                .then(onUpdateChange)
                 .catch((e) => onToast("error", toError(e).message))
                 .finally(() => setBusy(false));
             }}

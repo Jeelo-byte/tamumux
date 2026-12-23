@@ -2,10 +2,12 @@ import { useMemo, useState } from "react";
 import type { Bridge } from "../lib/bridge";
 import { toError } from "../lib/bridge";
 import { bucketLabel, formatDateTime, matchesQuery, relativeTime } from "../lib/format";
-import type { Account, BucketStatus, Credential, Owner, ServiceStatus } from "../lib/types";
+import type { Account, BucketStatus, Credential, Owner, RoutingPolicy, ServiceStatus } from "../lib/types";
+import type { Destination, ViewId } from "../App";
 import { Badge, ConfirmDialog, Empty, healthTone, Icon } from "../ui";
 
 const PRESET_BOTH = "__new_tamu_both__";
+const PRESET_NEW_POOLED_OWNER = "__new_tamu_pooled_owner__";
 const PRESET_COMMERCIAL = "__new_tamu_commercial__";
 const PRESET_HOSTED = "__new_tamu_hosted__";
 
@@ -31,8 +33,10 @@ const emptyAccount = (ownerId: string, bucketId: string): Account => ({
 export function AccountsView({
   bridge,
   status,
+  policy,
   quickAdd,
   onCopyKey,
+  onNavigate: _onNavigate,
   owners,
   buckets,
   accounts,
@@ -44,7 +48,9 @@ export function AccountsView({
   bridge: Bridge;
   quickAdd?: boolean;
   onCopyKey: () => void;
+  onNavigate?: (id: ViewId, target?: Destination) => void;
   status: ServiceStatus | null;
+  policy: RoutingPolicy | null;
   owners: Owner[];
   buckets: BucketStatus[];
   accounts: Account[];
@@ -79,10 +85,14 @@ export function AccountsView({
   const [quickAlias, setQuickAlias] = useState(credentials.length ? `key-${credentials.length + 1}` : "tamu-primary");
   const [quickSecret, setQuickSecret] = useState("");
   const [quickName, setQuickName] = useState("");
+  const [quickOwnerName, setQuickOwnerName] = useState("");
   const [quickTestAfter, setQuickTestAfter] = useState(true);
   const [confirmLocalRotate, setConfirmLocalRotate] = useState(false);
+  const [confirmPoolEnable, setConfirmPoolEnable] = useState(false);
   const [remove, setRemove] = useState<{ kind: "account" | "credential"; id: string; name: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const poolingEnabled = Boolean(policy?.experimental_multi_account_pool);
+  const nextPoolIndex = owners.filter((o) => o.kind === "individual").length + 1;
 
   const grouped = useMemo(() => {
     return owners
@@ -142,8 +152,20 @@ export function AccountsView({
     setQuickAlias(credentials.length === 0 ? "tamu-primary" : `key-${credentials.length + 1}`);
     setQuickSecret("");
     setQuickName("");
+    setQuickOwnerName("");
     setQuickTestAfter(true);
     setQuickOpen(true);
+  };
+
+  const setMultiAccountPool = (enabled: boolean) => {
+    if (!policy) return;
+    void run(async () => {
+      await bridge.UpdateRoutingPolicy({ ...policy, experimental_multi_account_pool: enabled });
+      onToast(
+        enabled ? "warning" : "success",
+        enabled ? "Experimental Multi-Account Pooling enabled" : "Experimental Multi-Account Pooling disabled",
+      );
+    });
   };
 
   const saveQuickKey = () => {
@@ -154,15 +176,42 @@ export function AccountsView({
     }
     const trimmedAlias = quickAlias.trim() || "tamu-primary";
     const owner = owners.find((o) => o.id === status?.active_owner_id) ?? owners[0];
-    if (!owner) {
+    if (!owner && quickTarget !== PRESET_NEW_POOLED_OWNER) {
       onToast("error", "Create an owner before adding an API key.");
       return;
     }
     void run(async () => {
-      const ownerBuckets = buckets.filter((b) => b.bucket.owner_id === owner.id).map((b) => b.bucket);
       const targetAccountIds: string[] = [];
 
-      if (quickTarget === PRESET_BOTH) {
+      if (quickTarget === PRESET_NEW_POOLED_OWNER) {
+        const ownerName = quickOwnerName.trim() || `Account ${nextPoolIndex}`;
+        const createdOwner = await bridge.CreateOwner({
+          id: "",
+          name: ownerName,
+          kind: "individual",
+        });
+        const refreshedBuckets = await bridge.ListBuckets();
+        const newOwnerBuckets = (refreshedBuckets ?? [])
+          .filter((b) => b.bucket.owner_id === createdOwner.id)
+          .map((b) => b.bucket);
+        const commercialBkt = newOwnerBuckets.find((b) => b.bucket_key === "commercial_cloud");
+        const hostedBkt = newOwnerBuckets.find((b) => b.bucket_key === "tamus_hosted");
+        if (!commercialBkt || !hostedBkt) {
+          throw new Error("New pooled owner needs both Commercial Cloud and TAMUS Hosted budget buckets.");
+        }
+        const createdCommercial = await bridge.UpsertAccount({
+          ...emptyAccount(createdOwner.id, commercialBkt.id),
+          name: `TAMU Commercial (${ownerName})`,
+        });
+        const createdHosted = await bridge.UpsertAccount({
+          ...emptyAccount(createdOwner.id, hostedBkt.id),
+          name: `TAMU Hosted (${ownerName})`,
+          supports_responses: false,
+          fallback_eligible: true,
+        });
+        targetAccountIds.push(createdCommercial.id, createdHosted.id);
+      } else if (quickTarget === PRESET_BOTH) {
+        const ownerBuckets = buckets.filter((b) => b.bucket.owner_id === owner!.id).map((b) => b.bucket);
         const commercialBkt = ownerBuckets.find((b) => b.bucket_key === "commercial_cloud");
         const hostedBkt = ownerBuckets.find((b) => b.bucket_key === "tamus_hosted");
         if (!commercialBkt || !hostedBkt) {
@@ -174,24 +223,25 @@ export function AccountsView({
         ];
         for (const spec of specs) {
           const existing = accounts.find(
-            (a) => a.owner_id === owner.id && a.budget_bucket_id === spec.bucket.id && a.provider_type === "tamu",
+            (a) => a.owner_id === owner!.id && a.budget_bucket_id === spec.bucket.id && a.provider_type === "tamu",
           );
           if (existing) {
             targetAccountIds.push(existing.id);
           } else {
             const created = await bridge.UpsertAccount({
-              ...emptyAccount(owner.id, spec.bucket.id),
+              ...emptyAccount(owner!.id, spec.bucket.id),
               name: spec.name,
             });
             targetAccountIds.push(created.id);
           }
         }
       } else if (quickTarget === PRESET_COMMERCIAL || quickTarget === PRESET_HOSTED) {
+        const ownerBuckets = buckets.filter((b) => b.bucket.owner_id === owner!.id).map((b) => b.bucket);
         const commercial = quickTarget === PRESET_COMMERCIAL;
         const bucket = ownerBuckets.find((b) => b.bucket_key === (commercial ? "commercial_cloud" : "tamus_hosted"));
         if (!bucket) throw new Error("This owner has no matching TAMU budget bucket.");
         const created = await bridge.UpsertAccount({
-          ...emptyAccount(owner.id, bucket.id),
+          ...emptyAccount(owner!.id, bucket.id),
           name: quickName.trim() || (commercial ? "TAMU Commercial" : "TAMU Hosted"),
         });
         targetAccountIds.push(created.id);
@@ -212,6 +262,7 @@ export function AccountsView({
       }
 
       setQuickSecret("");
+      setQuickOwnerName("");
       setQuickOpen(false);
 
       const both = savedCreds.length > 1;
@@ -297,15 +348,41 @@ export function AccountsView({
 
   return (
     <div className="stack">
+      {poolingEnabled ? (
+        <div className="banner warn" role="status" data-testid="experimental-pool-banner">
+          <div className="stack" style={{ gap: 6 }}>
+            <div>
+              <strong>Experimental Multi-Account Pooling is enabled.</strong> TamuMux will simultaneously load-balance and swap across all enabled
+              accounts, buckets, and keys in the pool (including across multiple owners) if one hits a rate limit or daily quota.
+            </div>
+            <div>
+              Pooling API keys across multiple Texas A&amp;M accounts is an experimental feature and may violate Texas A&amp;M University AI
+              acceptable-use policies. You are solely responsible for complying with institutional policies.
+            </div>
+          </div>
+          <button type="button" disabled={busy} onClick={() => setMultiAccountPool(false)}>
+            Disable pooling
+          </button>
+        </div>
+      ) : null}
       <div className="banner info" role="note">
-        <div>
-          TAMU Chat API allowances are individual. TamuMux isolates TAMU profiles by owner and never pools another person&apos;s keys or daily budget.
-          Organizational pooling requires a documented shared-service credential.
+        <div className="stack" style={{ gap: 6 }}>
+          {!poolingEnabled ? (
+            <div>
+              Single-owner isolation is active by default: TamuMux isolates TAMU profiles by owner and never pools another person&apos;s keys or daily
+              budget unless Experimental Multi-Account Pooling is enabled.
+            </div>
+          ) : null}
+          <div>
+            One TAMU API key grants access to both <strong>Commercial Cloud</strong> ($20/day) and <strong>TAMUS Hosted</strong> ($100/day) models.
+            TamuMux creates one account per bucket using the same key so it can track and enforce the two daily budgets separately.
+          </div>
         </div>
-        <div>
-          One TAMU API key grants access to both <strong>Commercial Cloud</strong> ($20/day) and <strong>TAMUS Hosted</strong> ($100/day) models.
-          TamuMux creates one account per bucket using the same key so it can track and enforce the two daily budgets separately.
-        </div>
+        {!poolingEnabled && policy ? (
+          <button type="button" disabled={busy} onClick={() => setConfirmPoolEnable(true)}>
+            Enable Experimental Pooling…
+          </button>
+        ) : null}
       </div>
       <div className="row">
         <button type="button" className="primary" onClick={openQuickAdd}>
@@ -507,6 +584,9 @@ export function AccountsView({
             Account or new preset
             <select value={quickTarget} onChange={(e) => setQuickTarget(e.target.value)}>
               <option value={PRESET_BOTH}>+ New TAMU key (Commercial Cloud $20/day + TAMUS Hosted $100/day)</option>
+              {poolingEnabled ? (
+                <option value={PRESET_NEW_POOLED_OWNER}>+ Add another TAMU account to pool (new owner + separate $20/$100 budgets)</option>
+              ) : null}
               {accounts.map((a) => (
                 <option key={a.id} value={a.id}>
                   {a.name} ({a.provider_type})
@@ -516,6 +596,23 @@ export function AccountsView({
               <option value={PRESET_HOSTED}>+ New TAMU Hosted only ($100/day)</option>
             </select>
           </label>
+          {quickTarget === PRESET_NEW_POOLED_OWNER ? (
+            <>
+              <p className="muted">
+                Creates a new individual owner with separate Commercial Cloud ($20/day) and TAMUS Hosted ($100/day) budgets, creates TAMU Commercial
+                and TAMU Hosted accounts under it, and saves this key to both in the OS vault.
+              </p>
+              <label>
+                Profile / Owner name
+                <input
+                  value={quickOwnerName}
+                  onChange={(e) => setQuickOwnerName(e.target.value)}
+                  placeholder={`Account ${nextPoolIndex}`}
+                  autoComplete="off"
+                />
+              </label>
+            </>
+          ) : null}
           {quickTarget === PRESET_BOTH ? (
             <p className="muted">
               {existingCommercial && existingHosted
@@ -731,6 +828,29 @@ export function AccountsView({
             Secret
             <input type="password" value={secret} onChange={(e) => setSecret(e.target.value)} autoComplete="new-password" placeholder={secretFor.cred ? "Leave blank to keep the saved secret" : "Paste upstream API key"} />
           </label>
+        </ConfirmDialog>
+      ) : null}
+
+      {confirmPoolEnable ? (
+        <ConfirmDialog
+          title="Enable Experimental Multi-Account Pooling?"
+          confirmLabel="I understand, enable pooling"
+          danger
+          onCancel={() => setConfirmPoolEnable(false)}
+          onConfirm={() => {
+            setConfirmPoolEnable(false);
+            setMultiAccountPool(true);
+          }}
+        >
+          <p>
+            <strong>Policy warning:</strong> Pooling API keys across multiple Texas A&amp;M accounts is an experimental feature and may violate Texas
+            A&amp;M University AI acceptable-use policies. TAMU Chat API allowances are intended for individual use; you are solely responsible for
+            complying with institutional policies.
+          </p>
+          <p className="muted">
+            When enabled, TamuMux routes and load-balances simultaneously across all enabled accounts, buckets, and keys (including across multiple
+            owners), and automatically swaps to another pooled account if one hits a rate limit or daily quota.
+          </p>
         </ConfirmDialog>
       ) : null}
 

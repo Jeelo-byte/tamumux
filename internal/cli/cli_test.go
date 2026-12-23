@@ -243,3 +243,81 @@ func TestKeysAddPrintsIDAndKeysTestResolvesUniqueAlias(t *testing.T) {
 		t.Fatalf("keys test ambiguous alias: code=%d out=%q err=%q", code, out, errOut)
 	}
 }
+
+func TestExperimentalPoolAndOwnersCLI(t *testing.T) {
+	policy := api.RoutingPolicy{
+		ID:                   "default",
+		ActiveOwnerID:        "default",
+		DefaultStrategy:      api.StrategyUsageAware,
+		UnknownBalancePolicy: api.UnknownPolicyConservative,
+		MaxAttempts:          3,
+		QueueSize:            64,
+		QueueTimeoutMs:       10_000,
+	}
+	owners := []api.Owner{{ID: "default", Name: "Default", Kind: api.OwnerIndividual}}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /control/v1/routing/policy", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(policy)
+	})
+	mux.HandleFunc("PUT /control/v1/routing/policy", func(w http.ResponseWriter, r *http.Request) {
+		var next api.RoutingPolicy
+		if err := json.NewDecoder(r.Body).Decode(&next); err != nil {
+			http.Error(w, "bad policy", http.StatusBadRequest)
+			return
+		}
+		policy = next
+		_ = json.NewEncoder(w).Encode(policy)
+	})
+	mux.HandleFunc("GET /control/v1/owners", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(owners)
+	})
+	mux.HandleFunc("POST /control/v1/owners", func(w http.ResponseWriter, r *http.Request) {
+		var o api.Owner
+		if err := json.NewDecoder(r.Body).Decode(&o); err != nil {
+			http.Error(w, "bad owner", http.StatusBadRequest)
+			return
+		}
+		o.ID = "own_2"
+		owners = append(owners, o)
+		_ = json.NewEncoder(w).Encode(o)
+	})
+	testControl(t, mux)
+
+	// Enable experimental pool.
+	code, out, errOut := invoke(t, "", "routes", "set", "--experimental-pool=true")
+	if code != api.ExitOK || errOut != "" || !strings.Contains(out, "WARNING") || !strings.Contains(out, "TAMU policies") || !policy.ExperimentalMultiAccountPool {
+		t.Fatalf("routes set --experimental-pool=true: code=%d out=%q err=%q policy=%+v", code, out, errOut, policy)
+	}
+
+	// Human-readable routes show displays enabled state.
+	code, out, errOut = invoke(t, "", "routes", "show")
+	if code != api.ExitOK || errOut != "" || !strings.Contains(out, "Experimental multi-account pool: ENABLED") {
+		t.Fatalf("routes show enabled: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Disable experimental pool with --json.
+	code, out, errOut = invoke(t, "", "routes", "set", "--experimental-pool=false", "--json")
+	isJSONResult(t, code, out, errOut)
+	if policy.ExperimentalMultiAccountPool {
+		t.Fatalf("expected experimental pool disabled: %+v", policy)
+	}
+
+	code, out, errOut = invoke(t, "", "routes", "show")
+	if code != api.ExitOK || errOut != "" || !strings.Contains(out, "Experimental multi-account pool: disabled") {
+		t.Fatalf("routes show disabled: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Owners add and list.
+	code, out, errOut = invoke(t, "", "owners", "add", "Second Owner")
+	if code != api.ExitOK || errOut != "" || !strings.Contains(out, "Owner added: Second Owner (own_2)") {
+		t.Fatalf("owners add: code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, out, errOut = invoke(t, "", "owners", "list")
+	if code != api.ExitOK || errOut != "" || !strings.Contains(out, "own_2") || !strings.Contains(out, "Second Owner") {
+		t.Fatalf("owners list: code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, _, _ = invoke(t, "", "owners", "add", "Bad Kind", "--kind", "invalid")
+	if code != api.ExitUsage {
+		t.Fatalf("expected ExitUsage for invalid owner kind, got %d", code)
+	}
+}

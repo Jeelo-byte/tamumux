@@ -318,9 +318,11 @@ type decision struct {
 
 // decide runs the whole pipeline without side effects.
 func (e *Engine) decide(rs *routingState, req RouteRequest) (*decision, error) {
+	explicitOwner := req.OwnerID
 	if req.OwnerID == "" {
 		req.OwnerID = rs.policy.ActiveOwnerID
 	}
+	poolAll := rs.policy.ExperimentalMultiAccountPool && (explicitOwner == "" || explicitOwner == rs.policy.ActiveOwnerID)
 	d := &decision{}
 	var pinned *pin
 	unknownPin := false
@@ -343,7 +345,7 @@ func (e *Engine) decide(rs *routingState, req RouteRequest) (*decision, error) {
 		return d, nil
 	}
 
-	ev, err := e.evaluate(rs, req, pinned, "")
+	ev, err := e.evaluate(rs, req, pinned, "", poolAll)
 	if err != nil {
 		return d, err
 	}
@@ -366,7 +368,7 @@ func (e *Engine) decide(rs *routingState, req RouteRequest) (*decision, error) {
 			if rs.policy.FallbackModel != "" {
 				freq.Model = rs.policy.FallbackModel
 			}
-			fb, err := e.evaluate(rs, freq, nil, rs.policy.FallbackAccountID)
+			fb, err := e.evaluate(rs, freq, nil, rs.policy.FallbackAccountID, poolAll)
 			if err != nil {
 				return d, err
 			}
@@ -386,7 +388,11 @@ func (e *Engine) decide(rs *routingState, req RouteRequest) (*decision, error) {
 	}
 
 	d.groups = ev.groups
-	d.wrrKey = req.OwnerID + "\x00" + req.Model + "\x00"
+	wrrOwner := req.OwnerID
+	if poolAll {
+		wrrOwner = "*"
+	}
+	d.wrrKey = wrrOwner + "\x00" + req.Model + "\x00"
 	reason := e.choose(rs, d)
 	d.pick = e.chooseCandidate(d.picked)
 	if d.sim.FallbackUsed {
@@ -446,12 +452,12 @@ func (d *decision) reject(ev *evaluation, code, model, note string) *decision {
 
 // evaluate filters every account and key. A non-empty target restricts it to the
 // configured fallback account.
-func (e *Engine) evaluate(rs *routingState, req RouteRequest, pinned *pin, target string) (*evaluation, error) {
+func (e *Engine) evaluate(rs *routingState, req RouteRequest, pinned *pin, target string, poolAll bool) (*evaluation, error) {
 	ev := &evaluation{}
 	groups := map[string]*group{}
 	listed := false
 	for _, a := range rs.accounts {
-		if a.OwnerID == req.OwnerID && isTAMU(a) {
+		if (poolAll || a.OwnerID == req.OwnerID) && isTAMU(a) {
 			if _, explicit, ok := resolveModel(a, req.Model); ok && explicit {
 				listed = true
 			}
@@ -461,7 +467,7 @@ func (e *Engine) evaluate(rs *routingState, req RouteRequest, pinned *pin, targe
 		if target != "" && a.ID != target {
 			continue
 		}
-		if err := e.evaluateAccount(rs, ev, groups, a, req, pinned, target != "", listed); err != nil {
+		if err := e.evaluateAccount(rs, ev, groups, a, req, pinned, target != "", listed, poolAll); err != nil {
 			return nil, err
 		}
 	}
@@ -472,13 +478,14 @@ func (e *Engine) evaluate(rs *routingState, req RouteRequest, pinned *pin, targe
 	return ev, nil
 }
 
-func (e *Engine) evaluateAccount(rs *routingState, ev *evaluation, groups map[string]*group, a api.Account, req RouteRequest, pinned *pin, fallback, listed bool) error {
-	// 1. Owner scope. One request only ever sees one owner's accounts.
-	if a.OwnerID != req.OwnerID {
+func (e *Engine) evaluateAccount(rs *routingState, ev *evaluation, groups map[string]*group, a api.Account, req RouteRequest, pinned *pin, fallback, listed, poolAll bool) error {
+	// 1. Owner scope. One request only ever sees one owner's accounts unless
+	// opt-in experimental multi-account pooling is enabled.
+	if !poolAll && a.OwnerID != req.OwnerID {
 		ev.exclude(a, nil, CodeOwnerScope, "belongs to another owner")
 		return nil
 	}
-	if isTAMU(a) && rs.owners[a.OwnerID].Kind != api.OwnerIndividual && rs.owners[a.OwnerID].InstitutionalApprovalRef == "" {
+	if !rs.policy.ExperimentalMultiAccountPool && isTAMU(a) && rs.owners[a.OwnerID].Kind != api.OwnerIndividual && rs.owners[a.OwnerID].InstitutionalApprovalRef == "" {
 		ev.exclude(a, nil, CodeApprovalRequired, "TAMU access is individual; pooling needs an institutional approval reference")
 		return nil
 	}

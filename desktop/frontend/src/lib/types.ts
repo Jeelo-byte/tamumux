@@ -115,6 +115,7 @@ export interface RoutingPolicy {
   max_attempts: number;
   queue_size: number;
   queue_timeout_ms: number;
+  experimental_multi_account_pool?: boolean;
   per_model_caps?: Record<string, PerModelCap> | null;
   updated_at?: ISODate;
 }

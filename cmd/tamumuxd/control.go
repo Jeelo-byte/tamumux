@@ -483,10 +483,28 @@ func (d *Daemon) controlMux() http.Handler {
 				writeErr(w, http.StatusBadRequest, "invalid policy JSON")
 				return
 			}
+			prev, prevErr := d.store.GetRoutingPolicy()
 			saved, err := d.store.UpsertRoutingPolicy(p)
 			if err != nil {
 				writeStoreErr(w, err)
 				return
+			}
+			if prevErr == nil && prev.ExperimentalMultiAccountPool != saved.ExperimentalMultiAccountPool {
+				if saved.ExperimentalMultiAccountPool {
+					_ = d.store.AppendAudit(api.AuditEvent{
+						Level:           "warn",
+						Category:        "policy",
+						ReasonCode:      "experimental_multi_account_pool_enabled",
+						MessageRedacted: "experimental multi-account/key pooling enabled (experimental; pooling multiple individual TAMU accounts or keys may violate TAMU policies)",
+					})
+				} else {
+					_ = d.store.AppendAudit(api.AuditEvent{
+						Level:           "info",
+						Category:        "policy",
+						ReasonCode:      "experimental_multi_account_pool_disabled",
+						MessageRedacted: "experimental multi-account/key pooling disabled; single-owner isolation restored",
+					})
+				}
 			}
 			d.bus.Publish("policy", "routing policy updated", saved)
 			writeJSON(w, http.StatusOK, saved)

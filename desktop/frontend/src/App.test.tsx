@@ -757,7 +757,7 @@ describe("TamuMux desktop parity", () => {
       bridge.emitMenu("check-updates");
     });
     expect(await screen.findByRole("heading", { name: "Activity & Settings" })).toBeInTheDocument();
-    expect(await screen.findByText(/Update trust not configured in this development build/)).toBeInTheDocument();
+    expect((await screen.findAllByText(/Update trust not configured in this development build/)).length).toBeGreaterThan(0);
     expect(screen.queryByText("You are up to date")).not.toBeInTheDocument();
 
     bridge.CheckUpdate = async () => ({
@@ -775,5 +775,141 @@ describe("TamuMux desktop parity", () => {
       bridge.emitMenu("check-updates");
     });
     expect(await screen.findByText("You are up to date")).toBeInTheDocument();
+  });
+
+  it("auto-checks for updates on launch for release builds, supports confirm/apply, release notes, and dismiss", async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    bridge.state.version.version = "2.0.0";
+    bridge.state.settings.auto_check_updates = true;
+    bridge.state.updateAvailable = true;
+    const applyCalls: unknown[] = [];
+    bridge.ApplyUpdate = async (req) => {
+      applyCalls.push(req);
+      return { ok: true, version: req.version, restart_pending: true, message: `Updated to ${req.version}; restarting tamumuxd` };
+    };
+    mount(bridge);
+    await ready();
+
+    const banner = await screen.findByTestId("update-banner");
+    expect(banner).toHaveTextContent("Update available: v2.0.1 (current v2.0.0)");
+    expect(banner.textContent).not.toContain("vv");
+    expect(bridge.calls.filter((c) => c.method === "CheckUpdate")).toHaveLength(1);
+
+    // SSE refreshes must not re-fire auto-check.
+    act(() => {
+      bridge.emit({ type: "request", summary: "routine traffic" });
+    });
+    await waitFor(() => expect(bridge.calls.filter((c) => c.method === "GetStatus").length).toBeGreaterThan(1));
+    expect(bridge.calls.filter((c) => c.method === "CheckUpdate")).toHaveLength(1);
+
+    // Release notes navigates to Activity and stays synced with updateInfo.
+    await user.click(within(banner).getByRole("button", { name: "Release notes" }));
+    expect(await screen.findByRole("heading", { name: "Activity & Settings" })).toBeInTheDocument();
+    expect(screen.getByText(/Fix DST countdown edge case/)).toBeInTheDocument();
+
+    // Update now opens confirmation dialog and triggers ApplyUpdate on confirm.
+    await user.click(within(screen.getByTestId("update-banner")).getByRole("button", { name: "Update now" }));
+    const dialog = await screen.findByRole("dialog", { name: "Update TamuMux to v2.0.1?" });
+    expect(dialog).toHaveTextContent(/Ed25519 signature/i);
+    expect(dialog).toHaveTextContent(/tamumuxd/i);
+    expect(applyCalls).toHaveLength(0);
+    await user.click(within(dialog).getByRole("button", { name: "Update now" }));
+    await waitFor(() => expect(applyCalls).toEqual([{ version: "2.0.1" }]));
+    expect(await screen.findByText(/Updated to 2\.0\.1; restarting tamumuxd/)).toBeInTheDocument();
+    expect(screen.queryByTestId("update-banner")).not.toBeInTheDocument();
+  });
+
+  it("dismisses the launch update banner for the current session", async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    bridge.state.version.version = "v2.0.0";
+    bridge.state.settings.auto_check_updates = true;
+    bridge.state.updateAvailable = true;
+    mount(bridge);
+    await ready();
+
+    const banner = await screen.findByTestId("update-banner");
+    expect(banner).toHaveTextContent("Update available: v2.0.1 (current v2.0.0)");
+    await user.click(within(banner).getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByTestId("update-banner")).not.toBeInTheDocument();
+  });
+
+  it("skips launch auto-check for dev versions or when auto_check_updates is false", async () => {
+    const devBridge = createMockBridge();
+    devBridge.state.version.version = "dev";
+    devBridge.state.settings.auto_check_updates = true;
+    devBridge.state.updateAvailable = true;
+    const { unmount } = mount(devBridge);
+    await ready();
+    expect(devBridge.calls.filter((c) => c.method === "CheckUpdate")).toHaveLength(0);
+    expect(screen.queryByTestId("update-banner")).not.toBeInTheDocument();
+    unmount();
+
+    const disabledBridge = createMockBridge();
+    disabledBridge.state.version.version = "2.0.0";
+    disabledBridge.state.settings.auto_check_updates = false;
+    disabledBridge.state.updateAvailable = true;
+    mount(disabledBridge);
+    await ready();
+    expect(disabledBridge.calls.filter((c) => c.method === "CheckUpdate")).toHaveLength(0);
+    expect(screen.queryByTestId("update-banner")).not.toBeInTheDocument();
+  });
+
+  it("requires policy confirmation to enable Experimental Multi-Account Pooling and exposes pooled-account Quick Add", async () => {
+    const user = userEvent.setup();
+    const { bridge, container } = mount();
+    await ready();
+
+    // Navigate to Routing & Limits and attempt to enable pooling.
+    await user.keyboard("3");
+    await screen.findByTestId("experimental-pooling");
+    const toggle = screen.getByRole("switch", { name: "Experimental: Multi-Account & Multi-Key Pooling" });
+    expect(toggle).not.toBeChecked();
+
+    await user.click(toggle);
+    const dialog = await screen.findByRole("dialog", { name: "Enable Experimental Multi-Account Pooling?" });
+    expect(dialog).toHaveTextContent(/may violate Texas A&M University AI acceptable-use policies/i);
+    expect(dialog).toHaveTextContent(/simultaneously across all enabled accounts/i);
+    expect(bridge.state.policy.experimental_multi_account_pool).toBe(false);
+
+    await user.click(within(dialog).getByRole("button", { name: /enable pooling/i }));
+    await waitFor(() => expect(bridge.state.policy.experimental_multi_account_pool).toBe(true));
+    expect(bridge.calls.some((c) => c.method === "UpdateRoutingPolicy" && (c.args[0] as { experimental_multi_account_pool?: boolean }).experimental_multi_account_pool === true)).toBe(true);
+    expect(screen.getByRole("switch", { name: "Experimental: Multi-Account & Multi-Key Pooling" })).toBeChecked();
+
+    // Navigate to Accounts & Keys: active warning banner and pooled-owner Quick Add preset appear.
+    await user.keyboard("2");
+    const poolBanner = await screen.findByTestId("experimental-pool-banner");
+    expect(poolBanner).toHaveTextContent(/Experimental Multi-Account Pooling is enabled/i);
+    expect(poolBanner).toHaveTextContent(/may violate Texas A&M University AI acceptable-use policies/i);
+
+    await user.click(screen.getByRole("button", { name: "Add API Key" }));
+    const quickDialog = await screen.findByRole("dialog", { name: "Quick Add API Key" });
+    const select = within(quickDialog).getByLabelText("Account or new preset");
+    await user.selectOptions(select, "__new_tamu_pooled_owner__");
+    await user.type(within(quickDialog).getByLabelText("Profile / Owner name"), "Pool Account 2");
+    await user.clear(within(quickDialog).getByLabelText("Key alias"));
+    await user.type(within(quickDialog).getByLabelText("Key alias"), "pool-key-2");
+    const pooledSecret = "sk-canary-pooled-owner-778899";
+    await user.type(within(quickDialog).getByLabelText("API key"), pooledSecret);
+    await user.click(within(quickDialog).getByRole("button", { name: "Save API Key" }));
+
+    await waitFor(() => expect(bridge.calls.some((c) => c.method === "CreateOwner")).toBe(true));
+    await waitFor(() => expect(bridge.state.owners.some((o) => o.name === "Pool Account 2" && o.kind === "individual")).toBe(true));
+    const newOwner = bridge.state.owners.find((o) => o.name === "Pool Account 2")!;
+    expect(bridge.state.buckets.filter((b) => b.bucket.owner_id === newOwner.id)).toHaveLength(2);
+    expect(bridge.state.accounts.filter((a) => a.owner_id === newOwner.id)).toHaveLength(2);
+    expect(bridge.state.credentials.filter((c) => c.alias === "pool-key-2")).toHaveLength(2);
+    expect(document.body.textContent).not.toContain(pooledSecret);
+    expect(JSON.stringify(bridge.calls)).not.toContain(pooledSecret);
+
+    const axeResults = await axe.run(container, { rules: { "color-contrast": { enabled: false } } });
+    expect(axeResults.violations.map((v) => v.id)).toEqual([]);
+
+    // Disabling pooling from the banner updates routing policy immediately.
+    await user.click(within(screen.getByTestId("experimental-pool-banner")).getByRole("button", { name: "Disable pooling" }));
+    await waitFor(() => expect(bridge.state.policy.experimental_multi_account_pool).toBe(false));
+    expect(screen.queryByTestId("experimental-pool-banner")).not.toBeInTheDocument();
   });
 });

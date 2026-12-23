@@ -68,6 +68,9 @@ type actionResult struct {
 	err     error
 	update  *api.UpdateCheckResult
 }
+type autoUpdateResult struct {
+	update *api.UpdateCheckResult
+}
 
 type field struct {
 	label, value string
@@ -106,6 +109,7 @@ type Model struct {
 	overviewDetail                            string
 	feedback                                  string
 	update                                    *api.UpdateCheckResult
+	autoUpdateChecked                         bool
 	live                                      []api.ControlEvent
 	incoming                                  chan api.ControlEvent
 	streamOpen                                bool
@@ -186,11 +190,13 @@ func (m *Model) refresh() tea.Cmd {
 		switch view {
 		case Overview:
 			d.accounts, _ = client.ListAccounts(ctx)
+			d.routing, _ = client.GetRoutingPolicy(ctx)
 		case Keys:
 			d.accounts, msg.err = client.ListAccounts(ctx)
 			if msg.err == nil {
 				d.keys, msg.err = client.ListCredentials(ctx)
 			}
+			d.routing, _ = client.GetRoutingPolicy(ctx)
 		case Models:
 			d.models, msg.err = client.ListModels(ctx, false)
 			if msg.err == nil {
@@ -218,6 +224,7 @@ func (m *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	case loaded:
 		m.refreshing = false
 		m.offline = msg.offline
+		var cmds []tea.Cmd
 		if !msg.offline {
 			m.data.status = msg.data.status
 			if msg.view == m.view && msg.rangeName == m.usageRange && msg.err == nil {
@@ -227,10 +234,26 @@ func (m *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.err != nil {
 				m.feedback = api.RedactSecrets(msg.err.Error())
 			}
+			if !m.autoUpdateChecked {
+				m.autoUpdateChecked = true
+				if !isDevVersion(msg.data.status.Version) {
+					cmds = append(cmds, m.autoCheckUpdate())
+				}
+			}
 		}
 		if m.refreshPending {
 			m.refreshPending = false
-			return m, m.refresh()
+			cmds = append(cmds, m.refresh())
+		}
+		if len(cmds) == 1 {
+			return m, cmds[0]
+		}
+		if len(cmds) > 1 {
+			return m, tea.Batch(cmds...)
+		}
+	case autoUpdateResult:
+		if msg.update != nil {
+			m.update = msg.update
 		}
 	case heartbeat:
 		var connect tea.Cmd
@@ -428,6 +451,28 @@ func (m *Model) confirm(title, warning string, action tea.Cmd) {
 
 func details(text string) tea.Cmd {
 	return func() tea.Msg { return actionResult{detail: text} }
+}
+
+func isDevVersion(v string) bool {
+	v = strings.TrimSpace(v)
+	return v == "" || v == "dev" || strings.HasPrefix(strings.ToLower(v), "dev") || v == "0.0.0"
+}
+
+func (m *Model) autoCheckUpdate() tea.Cmd {
+	client, ctx := m.client, m.ctx
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		settings, err := client.GetSettings(ctx)
+		if err != nil || !settings.AutoCheckUpdates {
+			return autoUpdateResult{}
+		}
+		r, err := client.CheckUpdate(ctx)
+		if err != nil {
+			return autoUpdateResult{}
+		}
+		return autoUpdateResult{update: &r}
+	}
 }
 
 func valueRequired(value, label string) error {

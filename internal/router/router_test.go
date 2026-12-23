@@ -962,3 +962,82 @@ func TestAnthropicMessagesEndpointIsRouted(t *testing.T) {
 	}
 	h.settle(res, 100)
 }
+
+func TestExperimentalMultiAccountPoolRoutesAcrossOwners(t *testing.T) {
+	h := newHarness(t)
+	_, err := h.st.UpsertOwner(api.Owner{ID: "friend", Name: "Friend"})
+	h.ok(err)
+	for _, b := range store.DefaultTAMUBuckets("friend") {
+		_, err := h.st.UpsertBucket(b)
+		h.ok(err)
+	}
+	tamu := func(a *api.Account) {
+		a.ProviderType, a.BaseURL, a.MaxConcurrency = api.ProviderTAMU, "https://chat-api.tamu.ai", 100
+	}
+	h.account("mine", store.DefaultOwnerID, store.DefaultCommercialBucketID, 1, tamu)
+	h.account("theirs", "friend", "friend-commercial_cloud", 1, tamu)
+
+	// Disabled by default: strict single-owner isolation.
+	if got := h.run(10, 1000); got["mine"] != 10 || got["theirs"] != 0 {
+		t.Fatalf("expected single-owner routing when disabled, got %v", got)
+	}
+	if r := reasonFor(h.simulate(api.SimulateRouteRequest{}), "theirs"); r != CodeOwnerScope {
+		t.Fatalf("expected CodeOwnerScope when disabled, got %q", r)
+	}
+
+	// Enable experimental multi-account pooling.
+	h.policy(func(p *api.RoutingPolicy) { p.ExperimentalMultiAccountPool = true })
+
+	// usage_aware distributes evenly across both owners' buckets.
+	if got := h.run(20, 100_000); got["mine"] != 10 || got["theirs"] != 10 {
+		t.Fatalf("expected even usage_aware split across pooled owners, got %v", got)
+	}
+
+	// weighted_round_robin shares WRR state smoothly across pooled owners.
+	acct, err := h.st.GetAccount("mine")
+	h.ok(err)
+	acct.Weight = 3
+	_, err = h.st.UpsertAccount(acct)
+	h.ok(err)
+	h.policy(func(p *api.RoutingPolicy) { p.DefaultStrategy = api.StrategyWeightedRoundRobin })
+	if got := h.run(40, 0); got["mine"] != 30 || got["theirs"] != 10 {
+		t.Fatalf("expected 30/10 WRR split across pooled owners, got %v", got)
+	}
+
+	// Explicit non-active OwnerID still restricts to that owner.
+	for i := 0; i < 4; i++ {
+		res := h.reserve(RouteRequest{OwnerID: "friend"})
+		if res.Account.ID != "theirs" {
+			t.Fatalf("explicit owner scope ignored under pooling: got %s", res.Account.ID)
+		}
+		h.settle(res, 0)
+	}
+
+	// Exhausting primary owner's bucket routes directly to the other pooled owner without fallback.
+	h.ok(h.e.MarkBucketExhausted(store.DefaultCommercialBucketID, time.Time{}))
+	res := h.reserve(RouteRequest{})
+	if res.Account.ID != "theirs" || res.FallbackUsed {
+		t.Fatalf("expected direct pooled failover to theirs, got %+v", res)
+	}
+	h.settle(res, 0)
+
+	// Unapproved org_pool TAMU account skips CodeApprovalRequired when experimental pooling is enabled.
+	_, err = h.st.UpsertOwner(api.Owner{ID: "unapproved", Name: "Unapproved Pool", Kind: api.OwnerOrgPool})
+	h.ok(err)
+	_, err = h.st.UpsertBucket(api.BudgetBucket{ID: "b-unapproved", OwnerID: "unapproved", ProviderType: api.ProviderTAMU, BucketKey: api.BucketCommercialCloud, Name: "Unapproved", DailyLimitMicroUSD: 10_000_000, WarnThresholdPct: 80})
+	h.ok(err)
+	h.account("pool-acct", "unapproved", "b-unapproved", 1, tamu)
+	if r := reasonFor(h.simulate(api.SimulateRouteRequest{OwnerID: "unapproved"}), "pool-acct"); r != "" {
+		t.Fatalf("expected unapproved TAMU pool account to be eligible when experimental pooling is enabled, excluded for %q", r)
+	}
+
+	// Disabling restores strict owner isolation and approval requirement.
+	h.policy(func(p *api.RoutingPolicy) {
+		p.ExperimentalMultiAccountPool = false
+		p.DefaultStrategy = api.StrategyUsageAware
+	})
+	h.reject(RouteRequest{OwnerID: "unapproved"}, CodeApprovalRequired)
+	if r := reasonFor(h.simulate(api.SimulateRouteRequest{}), "theirs"); r != CodeOwnerScope {
+		t.Fatalf("expected CodeOwnerScope after disabling pooling, got %q", r)
+	}
+}

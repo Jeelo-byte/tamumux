@@ -182,7 +182,7 @@
         </details>
         <details>
           <summary>Keep keys and allowances private</summary>
-          <p>The gateway listens only on <code>127.0.0.1</code>. Each owner has a separate vault and allowance. TamuMux never pools budgets across users.</p>
+          <p>The gateway listens only on <code>127.0.0.1</code>. Profiles are isolated by owner by default, with an opt-in experimental multi-account pooling flag (subject to Texas A&amp;M acceptable-use policies).</p>
           <p>Keys go into Windows Credential Manager, macOS Keychain or Linux Secret Service, with an AES-256-GCM encrypted file as a fallback. Prompts, outputs and secrets stay out of SQLite, logs, diagnostics and exports.</p>
           <a href="https://github.com/Jeelo-byte/tamumux/blob/master/SECURITY.md">Security policy</a>
         </details>

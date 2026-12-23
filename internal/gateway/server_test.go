@@ -323,3 +323,100 @@ func TestUpdateSettingsLiveOriginsAndTimeouts(t *testing.T) {
 		t.Fatalf("live snapshot idle=%s ttl=%s port=%d", idle, ttl, port)
 	}
 }
+
+func TestExperimentalMultiAccountPoolDiscoveryAndFailover(t *testing.T) {
+	t.Run("model discovery across owners and cache invalidation on toggle", func(t *testing.T) {
+		owner2Up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/openai/models" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"owner2-special","object":"model","owned_by":"tamu"}]}`))
+		}))
+		defer owner2Up.Close()
+
+		f := setup(t, mocktamu.Options{})
+		f.buckets["commercial2"] = api.BudgetBucket{ID: "commercial2", OwnerID: "owner2", BucketKey: api.BucketCommercialCloud, ResetTimezone: "America/Chicago"}
+		f.accounts = append(f.accounts, api.Account{ID: "commercial2", OwnerID: "owner2", BudgetBucketID: "commercial2", Enabled: true, ProviderType: api.ProviderMock, BaseURL: owner2Up.URL, UpstreamPrefix: "/openai", SupportsResponses: true, SupportsStreaming: true, SupportsTools: true})
+		f.creds = append(f.creds, api.Credential{ID: "d", Alias: "alias-d", AccountID: "commercial2", VaultRef: "cred_d", Enabled: true, State: api.CredStateActive, HasSecret: true})
+		_ = f.v.Set("cred_d", "upstream-private-D")
+
+		// Disabled: only active owner's models are discovered.
+		w := f.do("GET", "/v1/models", "")
+		if w.Code != 200 || strings.Contains(w.Body.String(), "owner2-special") {
+			t.Fatalf("disabled pooling should not discover owner2 models: %d %s", w.Code, w.Body.String())
+		}
+
+		// Toggling pooling on immediately invalidates cache and discovers owner2's models.
+		f.policy.ExperimentalMultiAccountPool = true
+		if _, stale := f.CachedModels(); !stale {
+			t.Fatal("toggling ExperimentalMultiAccountPool on did not invalidate model cache")
+		}
+		w = f.do("GET", "/v1/models", "")
+		if w.Code != 200 || !strings.Contains(w.Body.String(), "owner2-special") || !strings.Contains(w.Body.String(), "mock-commercial") {
+			t.Fatalf("enabled pooling should discover models across owners: %d %s", w.Code, w.Body.String())
+		}
+
+		// Toggling pooling off immediately invalidates cache and hides owner2's models again.
+		f.policy.ExperimentalMultiAccountPool = false
+		if _, stale := f.CachedModels(); !stale {
+			t.Fatal("toggling ExperimentalMultiAccountPool off did not invalidate model cache")
+		}
+		w = f.do("GET", "/v1/models", "")
+		if w.Code != 200 || strings.Contains(w.Body.String(), "owner2-special") {
+			t.Fatalf("disabling pooling should hide owner2 models: %d %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("swaps to second owner bucket on daily_quota_exhausted without fallback consent", func(t *testing.T) {
+		const keyD = "upstream-private-D"
+		f := setup(t, mocktamu.Options{KeyFaults: map[string]string{keyA: "quota-commercial"}})
+		f.policy.ExperimentalMultiAccountPool = true
+		f.policy.FallbackConsent = false
+		f.policy.MaxAttempts = 1 // verify pooling allows failover even when MaxAttempts is small
+		f.buckets["commercial2"] = api.BudgetBucket{ID: "commercial2", OwnerID: "owner2", BucketKey: api.BucketCommercialCloud, ResetTimezone: "America/Chicago"}
+		f.accounts = append(f.accounts, api.Account{ID: "commercial2", OwnerID: "owner2", BudgetBucketID: "commercial2", Enabled: true, ProviderType: api.ProviderMock, BaseURL: f.mock.URL(), UpstreamPrefix: "/openai", SupportsResponses: true, SupportsStreaming: true, SupportsTools: true})
+		f.creds = append(f.creds, api.Credential{ID: "d", Alias: "alias-d", AccountID: "commercial2", VaultRef: "cred_d", Enabled: true, State: api.CredStateActive, HasSecret: true})
+		_ = f.v.Set("cred_d", keyD)
+
+		w := f.do("POST", chatPath, prompt)
+		if w.Code != 200 {
+			t.Fatalf("expected pooled quota failover to succeed, got %d %s", w.Code, w.Body.String())
+		}
+		if len(f.exhausted) != 1 || f.exhausted["commercial"].IsZero() {
+			t.Fatalf("expected primary commercial bucket marked exhausted, got %+v", f.exhausted)
+		}
+		if _, _, alias := f.LastRoute(); alias != "alias-d" {
+			t.Fatalf("expected request served by second owner's alias-d, got %q", alias)
+		}
+		if f.mock.Count() != 2 {
+			t.Fatalf("expected 2 upstream attempts (quota fail + pooled retry), got %d", f.mock.Count())
+		}
+	})
+
+	t.Run("swaps to second owner bucket on 429 rate_limited", func(t *testing.T) {
+		const keyD = "upstream-private-D"
+		f := setup(t, mocktamu.Options{RetryAfter: 10 * time.Second, KeyFaults: map[string]string{keyA: "rate"}})
+		f.policy.ExperimentalMultiAccountPool = true
+		f.policy.FallbackConsent = false
+		f.buckets["commercial2"] = api.BudgetBucket{ID: "commercial2", OwnerID: "owner2", BucketKey: api.BucketCommercialCloud, ResetTimezone: "America/Chicago"}
+		f.accounts = append(f.accounts, api.Account{ID: "commercial2", OwnerID: "owner2", BudgetBucketID: "commercial2", Enabled: true, ProviderType: api.ProviderMock, BaseURL: f.mock.URL(), UpstreamPrefix: "/openai", SupportsResponses: true, SupportsStreaming: true, SupportsTools: true})
+		f.creds = append(f.creds, api.Credential{ID: "d", Alias: "alias-d", AccountID: "commercial2", VaultRef: "cred_d", Enabled: true, State: api.CredStateActive, HasSecret: true})
+		_ = f.v.Set("cred_d", keyD)
+
+		w := f.do("POST", chatPath, prompt)
+		if w.Code != 200 {
+			t.Fatalf("expected pooled 429 failover to succeed, got %d %s", w.Code, w.Body.String())
+		}
+		if !f.cooldown["a"].After(time.Now()) {
+			t.Fatalf("expected primary credential marked rate-limit cooldown, got %+v", f.cooldown)
+		}
+		if _, _, alias := f.LastRoute(); alias != "alias-d" {
+			t.Fatalf("expected request served by second owner's alias-d, got %q", alias)
+		}
+		if f.mock.Count() != 2 {
+			t.Fatalf("expected 2 upstream attempts (429 + pooled retry), got %d", f.mock.Count())
+		}
+	})
+}

@@ -187,18 +187,19 @@ type PerModelCap struct {
 }
 
 type RoutingPolicy struct {
-	ID                   string                 `json:"id"`
-	ActiveOwnerID        string                 `json:"active_owner_id"`
-	DefaultStrategy      RoutingStrategy        `json:"default_strategy"`
-	UnknownBalancePolicy UnknownBalancePolicy   `json:"unknown_balance_policy"`
-	FallbackConsent      bool                   `json:"fallback_consent"`
-	FallbackAccountID    string                 `json:"fallback_account_id,omitempty"`
-	FallbackModel        string                 `json:"fallback_model,omitempty"`
-	MaxAttempts          int                    `json:"max_attempts"`
-	QueueSize            int                    `json:"queue_size"`
-	QueueTimeoutMs       int                    `json:"queue_timeout_ms"`
-	PerModelCaps         map[string]PerModelCap `json:"per_model_caps,omitempty"`
-	UpdatedAt            time.Time              `json:"updated_at"`
+	ID                           string                 `json:"id"`
+	ActiveOwnerID                string                 `json:"active_owner_id"`
+	DefaultStrategy              RoutingStrategy        `json:"default_strategy"`
+	UnknownBalancePolicy         UnknownBalancePolicy   `json:"unknown_balance_policy"`
+	FallbackConsent              bool                   `json:"fallback_consent"`
+	FallbackAccountID            string                 `json:"fallback_account_id,omitempty"`
+	FallbackModel                string                 `json:"fallback_model,omitempty"`
+	MaxAttempts                  int                    `json:"max_attempts"`
+	QueueSize                    int                    `json:"queue_size"`
+	QueueTimeoutMs               int                    `json:"queue_timeout_ms"`
+	ExperimentalMultiAccountPool bool                   `json:"experimental_multi_account_pool,omitempty"`
+	PerModelCaps                 map[string]PerModelCap `json:"per_model_caps,omitempty"`
+	UpdatedAt                    time.Time              `json:"updated_at"`
 }
 
 type ModelPrice struct {

@@ -251,6 +251,7 @@ export function defaultFixture(now = Date.now()): MockState {
       max_attempts: 3,
       queue_size: 32,
       queue_timeout_ms: 15000,
+      experimental_multi_account_pool: false,
       per_model_caps: {
         "gpt-5.5": { model_id: "gpt-5.5", daily_cap_microusd: 5_000_000, max_concurrency: 2, hard_cap_enabled: false },
       },
@@ -609,8 +610,40 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
     CreateOwner: (o) =>
       needRunning(() => {
         if (o.kind === "org_pool" && !o.institutional_approval_ref) throw new Error("control API (400): org_pool owners require an institutional approval reference");
-        const owner = { ...clone(o), id: o.id || newId("owner"), created_at: new Date(now()).toISOString() };
+        const ts = new Date(now()).toISOString();
+        const owner = { ...clone(o), id: o.id || newId("owner"), created_at: ts };
         state.owners.push(owner);
+        if (owner.kind === "individual") {
+          const tz = state.settings.default_reset_timezone || "America/Chicago";
+          const mkBucket = (key: BudgetBucket["bucket_key"], name: string, limit: number): BucketState => ({
+            bucket: {
+              id: newId("bkt"),
+              owner_id: owner.id,
+              provider_type: "tamu",
+              bucket_key: key,
+              name,
+              daily_limit_microusd: limit,
+              reset_timezone: tz,
+              reset_hour: 0,
+              reset_minute: 0,
+              hard_cap_enabled: false,
+              warn_threshold_pct: 80,
+              soft_cap_microusd: null,
+              created_at: ts,
+              updated_at: ts,
+            },
+            windowSpend: 0,
+            spendSinceSnapshot: 0,
+            reserved: 0,
+            hasUnknown: false,
+            inFlight: 0,
+            snapshots: [],
+          });
+          state.buckets.push(
+            mkBucket("commercial_cloud", "Commercial Cloud", 20_000_000),
+            mkBucket("tamus_hosted", "TAMUS Hosted", 100_000_000),
+          );
+        }
         publish("account", `owner ${owner.name} created`, owner);
         return owner;
       }),
@@ -713,7 +746,7 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
         const candidates: RouteCandidateScore[] = [];
         for (const a of state.accounts) {
           const ex = (reason_code: string, detail: string, extra: Partial<CandidateExclusion> = {}) => exclusions.push({ account_id: a.id, account_name: a.name, bucket_id: a.budget_bucket_id, reason_code, detail, ...extra });
-          if (a.owner_id !== (req.owner_id || state.policy.active_owner_id)) { ex("owner_scope", "Account belongs to a different owner; TAMU allowances are never pooled across owners"); continue; }
+          if (!state.policy.experimental_multi_account_pool && a.owner_id !== (req.owner_id || state.policy.active_owner_id)) { ex("owner_scope", "Account belongs to a different owner; TAMU allowances are never pooled across owners"); continue; }
           if (!a.enabled) { ex("account_disabled", "Account is paused"); continue; }
           if (!model || !(model.account_ids ?? []).includes(a.id)) { ex("model_not_available", `Model ${req.model} is not offered by this account`); continue; }
           if (a.allowed_models && a.allowed_models.length && !a.allowed_models.includes(req.model)) { ex("model_not_allowed", "Model is not in this account's allowlist"); continue; }

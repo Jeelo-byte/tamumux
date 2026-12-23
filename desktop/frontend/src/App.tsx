@@ -14,6 +14,7 @@ import type {
   RoutingPolicy,
   ServiceStatus,
   Settings,
+  UpdateCheckResult,
   VersionInfo,
 } from "./lib/types";
 import logo from "./assets/icon.svg";
@@ -50,11 +51,23 @@ function resolveTheme(pref: string): "dark" | "light" {
   return window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
 }
 
+function isDevVersion(v?: string): boolean {
+  const s = (v ?? "").trim().toLowerCase();
+  return !s || s === "dev" || s.startsWith("dev") || s.endsWith("-dev") || s.includes("-dev.") || s === "0.0.0";
+}
+
+function formatVersionLabel(v?: string): string {
+  const s = (v ?? "").trim();
+  if (!s) return "unknown";
+  return s.startsWith("v") || s.startsWith("V") ? s : `v${s}`;
+}
+
 export default function App({ demo = false, bridge: injected }: { demo?: boolean; bridge?: Bridge }) {
   const bridge = useMemo(() => injected ?? getBridge(), [injected]);
   const searchRef = useRef<HTMLInputElement>(null);
   const toastSeq = useRef(1);
   const themeHydrated = useRef(false);
+  const autoCheckedRef = useRef(false);
 
   const viewRef = useRef<ViewId>("overview");
   const [view, setView] = useState<ViewId>("overview");
@@ -92,6 +105,10 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
   const [integrations, setIntegrations] = useState<IntegrationStatus[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [version, setVersion] = useState<VersionInfo | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
+  const [updateConfirmOpen, setUpdateConfirmOpen] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
 
   const toast = useCallback((level: string, message: string) => {
     const id = toastSeq.current++;
@@ -176,6 +193,19 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
   }, [refresh]);
 
   useEffect(() => {
+    if (autoCheckedRef.current) return;
+    if (loading || !status?.running || !settings || !version) return;
+    autoCheckedRef.current = true;
+    if (demo || !settings.auto_check_updates || isDevVersion(version.version)) return;
+    void bridge
+      .CheckUpdate()
+      .then((res) => {
+        setUpdateInfo(res);
+      })
+      .catch(() => undefined);
+  }, [bridge, demo, loading, settings, status?.running, version]);
+
+  useEffect(() => {
     if (view === "connections" && status?.running) {
       void bridge
         .ListIntegrations()
@@ -227,17 +257,22 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
       }
       if (action === "check-updates") {
         navigate("activity");
-        void bridge.CheckUpdate().then((r) => {
-          if (r.update_available) {
-            toast("info", `Update ${r.latest_version} available`);
-            return;
-          }
-          if (r.diagnostic) {
-            toast("warning", r.diagnostic);
-            return;
-          }
-          toast("success", "You are up to date");
-        });
+        void bridge
+          .CheckUpdate()
+          .then((r) => {
+            setUpdateInfo(r);
+            setUpdateDismissed(false);
+            if (r.update_available) {
+              toast("info", `Update ${r.latest_version} available`);
+              return;
+            }
+            if (r.diagnostic) {
+              toast("warning", r.diagnostic);
+              return;
+            }
+            toast("success", "You are up to date");
+          })
+          .catch((e) => toast("error", toError(e).message));
       }
     });
     return () => {
@@ -259,6 +294,7 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
         setKeyConfirm(false);
         setStopServiceConfirm(false);
         setStopQuitConfirm(false);
+        setUpdateConfirmOpen(false);
         return;
       }
       if (isTypingTarget(e.target) || document.querySelector('[role="dialog"]')) return;
@@ -367,6 +403,31 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
 
         {loading ? <div className="content muted">Loading TamuMux…</div> : null}
 
+        {updateInfo?.update_available && !updateDismissed ? (
+          <div className="banner info" role="status" data-testid="update-banner">
+            <div>
+              <strong>Update available:</strong> {formatVersionLabel(updateInfo.latest_version)} (current{" "}
+              {formatVersionLabel(updateInfo.current_version || version?.version)})
+            </div>
+            <div className="row">
+              <button
+                type="button"
+                className="primary"
+                disabled={applyingUpdate}
+                onClick={() => setUpdateConfirmOpen(true)}
+              >
+                {applyingUpdate ? "Updating…" : "Update now"}
+              </button>
+              <button type="button" onClick={() => navigate("activity")}>
+                Release notes
+              </button>
+              <button type="button" onClick={() => setUpdateDismissed(true)}>
+                Dismiss
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         <main id="main" className="content" tabIndex={-1}>
           {view === "overview" && !loading ? (
             <OverviewView
@@ -389,8 +450,10 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
             <AccountsView
               quickAdd={destination.quickAdd}
               onCopyKey={() => setKeyConfirm(true)}
+              onNavigate={navigate}
               bridge={bridge}
               status={status}
+              policy={policy}
               owners={owners}
               buckets={buckets}
               accounts={accounts}
@@ -422,6 +485,8 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
               audit={audit}
               settings={settings}
               version={version}
+              update={updateInfo}
+              onUpdateChange={setUpdateInfo}
               query={query}
               onToast={toast}
               onRefresh={refresh}
@@ -504,6 +569,31 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
           }}
         >
           <p>This drains tamumuxd and closes the desktop window. IDE clients will lose the local endpoint.</p>
+        </ConfirmDialog>
+      ) : null}
+
+      {updateConfirmOpen && updateInfo ? (
+        <ConfirmDialog
+          title={`Update TamuMux to ${formatVersionLabel(updateInfo.latest_version)}?`}
+          confirmLabel="Update now"
+          onCancel={() => setUpdateConfirmOpen(false)}
+          onConfirm={() => {
+            setUpdateConfirmOpen(false);
+            setApplyingUpdate(true);
+            void bridge
+              .ApplyUpdate({ version: updateInfo.latest_version })
+              .then((res) => {
+                toast(res.ok ? "success" : "warning", res.message || res.warning || "Update applied");
+                if (res.ok) setUpdateDismissed(true);
+              })
+              .catch((e) => toast("error", toError(e).message))
+              .finally(() => setApplyingUpdate(false));
+          }}
+        >
+          <p>
+            TamuMux will back up your local state, verify the release Ed25519 signature, replace the binaries, and restart <code>tamumuxd</code>.
+          </p>
+          {updateInfo.diagnostic ? <p className="muted">{updateInfo.diagnostic}</p> : null}
         </ConfirmDialog>
       ) : null}
 

@@ -3,7 +3,7 @@ import type { Bridge } from "../lib/bridge";
 import { toError } from "../lib/bridge";
 import { bucketLabel, dollarsToMicro, matchesQuery, microToDollarsInput, strategyLabel } from "../lib/format";
 import type { Account, BucketStatus, ModelInfo, RoutingPolicy, SimulateRouteResponse } from "../lib/types";
-import { Badge, Empty } from "../ui";
+import { Badge, ConfirmDialog, Empty } from "../ui";
 
 function SyncedBlurInput({
   serverValue,
@@ -72,6 +72,7 @@ export function RoutingView({
   const [stream, setStream] = useState(true);
   const [tools, setTools] = useState(false);
   const [sim, setSim] = useState<SimulateRouteResponse | null>(null);
+  const [confirmPoolEnable, setConfirmPoolEnable] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const p = draft ?? policy;
@@ -83,6 +84,23 @@ export function RoutingView({
       await bridge.UpdateRoutingPolicy(p);
       setDraft(null);
       onToast("success", "Routing policy saved");
+      await onRefresh();
+    } catch (e) {
+      onToast("error", toError(e).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleMultiAccountPool = async (enabled: boolean) => {
+    setBusy(true);
+    try {
+      await bridge.UpdateRoutingPolicy({ ...p, experimental_multi_account_pool: enabled });
+      setDraft(null);
+      onToast(
+        enabled ? "warning" : "success",
+        enabled ? "Experimental Multi-Account Pooling enabled" : "Experimental Multi-Account Pooling disabled",
+      );
       await onRefresh();
     } catch (e) {
       onToast("error", toError(e).message);
@@ -188,6 +206,50 @@ export function RoutingView({
             Save routing policy
           </button>
         </div>
+      </section>
+
+      <section className="card" data-testid="experimental-pooling">
+        <div className="row">
+          <h3>Experimental features</h3>
+          <Badge tone={p.experimental_multi_account_pool ? "warn" : "default"}>Experimental</Badge>
+          {p.experimental_multi_account_pool ? <Badge tone="warn">Pooling active</Badge> : null}
+        </div>
+        <label className="switch" style={{ marginTop: 12 }}>
+          <span>
+            Experimental: Multi-Account &amp; Multi-Key Pooling
+            <small>
+              Route and load-balance simultaneously across all enabled accounts, buckets, and keys (including across multiple owners), swapping
+              automatically if one hits a rate limit or daily quota.
+            </small>
+          </span>
+          <input
+            type="checkbox"
+            role="switch"
+            aria-label="Experimental: Multi-Account & Multi-Key Pooling"
+            checked={!!p.experimental_multi_account_pool}
+            disabled={busy}
+            onChange={(e) => {
+              if (e.target.checked) {
+                setConfirmPoolEnable(true);
+              } else {
+                void toggleMultiAccountPool(false);
+              }
+            }}
+          />
+        </label>
+        {p.experimental_multi_account_pool ? (
+          <div className="banner warn" role="status" style={{ marginTop: 12 }}>
+            <div>
+              <strong>Policy warning:</strong> Pooling API keys across multiple Texas A&amp;M accounts is an experimental feature and may violate
+              Texas A&amp;M University AI acceptable-use policies. TAMU Chat API allowances are intended for individual use; you are solely
+              responsible for complying with institutional policies.
+            </div>
+          </div>
+        ) : (
+          <p className="muted">
+            Disabled by default. Single-owner isolation keeps each TAMU profile separate unless you explicitly enable pooling.
+          </p>
+        )}
       </section>
 
       <section className="card">
@@ -401,6 +463,28 @@ export function RoutingView({
           </div>
         ) : null}
       </section>
+      {confirmPoolEnable ? (
+        <ConfirmDialog
+          title="Enable Experimental Multi-Account Pooling?"
+          confirmLabel="I understand, enable pooling"
+          danger
+          onCancel={() => setConfirmPoolEnable(false)}
+          onConfirm={() => {
+            setConfirmPoolEnable(false);
+            void toggleMultiAccountPool(true);
+          }}
+        >
+          <p>
+            <strong>Policy warning:</strong> Pooling API keys across multiple Texas A&amp;M accounts is an experimental feature and may violate Texas
+            A&amp;M University AI acceptable-use policies. TAMU Chat API allowances are intended for individual use; you are solely responsible for
+            complying with institutional policies.
+          </p>
+          <p className="muted">
+            When enabled, TamuMux routes and load-balances simultaneously across all enabled accounts, buckets, and keys (including across multiple
+            owners), and automatically swaps to another pooled account if one hits a rate limit or daily quota.
+          </p>
+        </ConfirmDialog>
+      ) : null}
     </div>
   );
 }

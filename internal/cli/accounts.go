@@ -15,6 +15,52 @@ import (
 	"github.com/jeelo-byte/tamumux/internal/ipc"
 )
 
+func (a *app) owners(args []string) error {
+	op, args, err := subcommand("owners", args, "list", "add")
+	if err != nil {
+		return err
+	}
+	f := options("owners " + op)
+	if op == "list" {
+		if _, err := parse(f, args, 0, ""); err != nil {
+			return err
+		}
+		owners, err := a.client.ListOwners(a.ctx)
+		if err := a.control(err, api.ExitError); err != nil {
+			return err
+		}
+		var lines []string
+		for _, item := range owners {
+			lines = append(lines, fmt.Sprintf("%s  %s  [%s]", item.ID, item.Name, item.Kind))
+		}
+		return a.emit(owners, nonemptyLines(lines, "No owners configured."))
+	}
+	var owner api.Owner
+	kind := string(api.OwnerIndividual)
+	f.StringVar(&kind, "kind", kind, "individual or org_pool")
+	f.StringVar(&owner.InstitutionalApprovalRef, "approval-ref", "", "institutional approval reference")
+	f.StringVar(&owner.Notes, "notes", "", "optional notes")
+	pos, err := parse(f, args, 1, "NAME")
+	if err != nil {
+		return err
+	}
+	owner.Name = strings.TrimSpace(pos[0])
+	if owner.Name == "" {
+		return failure(api.ExitUsage, "owner name is required")
+	}
+	switch api.OwnerKind(kind) {
+	case api.OwnerIndividual, api.OwnerOrgPool:
+		owner.Kind = api.OwnerKind(kind)
+	default:
+		return failure(api.ExitUsage, "kind must be individual or org_pool")
+	}
+	result, err := a.client.CreateOwner(a.ctx, owner)
+	if err := a.control(err, api.ExitError); err != nil {
+		return err
+	}
+	return a.emit(result, fmt.Sprintf("Owner added: %s (%s)", result.Name, result.ID))
+}
+
 func (a *app) accounts(args []string) error {
 	op, args, err := subcommand("accounts", args, "list", "add", "rename", "enable", "pause", "priority", "remove")
 	if err != nil {

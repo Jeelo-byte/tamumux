@@ -144,6 +144,13 @@ func (s *Server) accountModels(ctx context.Context, a api.Account, creds []api.C
 	return models, nil
 }
 
+func modelCacheKey(policy api.RoutingPolicy) string {
+	if policy.ExperimentalMultiAccountPool {
+		return policy.ActiveOwnerID + "|pool"
+	}
+	return policy.ActiveOwnerID
+}
+
 func (s *Server) RefreshModels(ctx context.Context) ([]api.ModelInfo, error) {
 	return s.refreshModels(ctx, true)
 }
@@ -177,7 +184,7 @@ func (s *Server) refreshModels(ctx context.Context, force bool) ([]api.ModelInfo
 	all := []api.ModelInfo{}
 	success, failed := 0, 0
 	for _, a := range accounts {
-		if !a.Enabled || a.OwnerID != policy.ActiveOwnerID {
+		if !a.Enabled || (!policy.ExperimentalMultiAccountPool && a.OwnerID != policy.ActiveOwnerID) {
 			continue
 		}
 		entries, err := s.accountModels(ctx, a, creds)
@@ -193,7 +200,7 @@ func (s *Server) refreshModels(ctx context.Context, force bool) ([]api.ModelInfo
 	}
 	s.mu.Lock()
 	s.models = all
-	s.modelOwner = policy.ActiveOwnerID
+	s.modelOwner = modelCacheKey(policy)
 	s.refreshed = s.opts.Now()
 	if failed != 0 {
 		s.refreshed = time.Time{}
@@ -210,9 +217,10 @@ func (s *Server) CachedModels() ([]api.ModelInfo, bool) {
 	if err != nil {
 		return nil, true
 	}
+	cacheKey := modelCacheKey(policy)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.modelOwner != policy.ActiveOwnerID || s.models == nil {
+	if s.modelOwner != cacheKey || s.models == nil {
 		return nil, true
 	}
 	stale := s.opts.Now().Sub(s.refreshed) >= s.ttl
@@ -271,7 +279,7 @@ func (s *Server) supports(ctx context.Context, res *Reservation, req RouteReques
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.modelOwner == res.Account.OwnerID {
+	if s.modelOwner == res.Account.OwnerID || strings.HasSuffix(s.modelOwner, "|pool") {
 		for _, m := range s.models {
 			if (m.ID == res.ResolvedModel || (!res.FallbackUsed && m.ID == req.Model)) && slices.Contains(m.AccountIDs, res.Account.ID) {
 				return (!req.Stream || m.SupportsStreaming) && (!req.NeedsTools || m.SupportsTools) && ((responses && m.SupportsResponses) || (!responses && m.SupportsChat))

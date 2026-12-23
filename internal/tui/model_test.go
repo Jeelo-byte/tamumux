@@ -696,3 +696,255 @@ func TestQuickAddBothBucketsAndSingleBucketOverride(t *testing.T) {
 		t.Fatalf("unexpected single-bucket creds: %d", len(gotCreds))
 	}
 }
+
+func TestAutoUpdateCheckOnLaunchAndDirectApply(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	var settingsCalls, checkCalls, applyCalls atomic.Int64
+	var autoCheckEnabled atomic.Bool
+	autoCheckEnabled.Store(true)
+	var appliedReq ipc.UpdateApplyRequest
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /control/v1/settings", func(w http.ResponseWriter, _ *http.Request) {
+		settingsCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(config.Settings{AutoCheckUpdates: autoCheckEnabled.Load()})
+	})
+	mux.HandleFunc("GET /control/v1/update/check", func(w http.ResponseWriter, _ *http.Request) {
+		checkCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(api.UpdateCheckResult{
+			CurrentVersion:  "0.5.0",
+			LatestVersion:   "v0.6.0",
+			UpdateAvailable: true,
+		})
+	})
+	mux.HandleFunc("POST /control/v1/update/apply", func(w http.ResponseWriter, r *http.Request) {
+		applyCalls.Add(1)
+		_ = json.NewDecoder(r.Body).Decode(&appliedReq)
+		_ = json.NewEncoder(w).Encode(ipc.UpdateActionResult{OK: true, Version: appliedReq.Version, Message: "Update v0.6.0 staged."})
+	})
+
+	paths := setupMockControl(t, mux)
+
+	// 1. Skips dev builds completely.
+	for _, devVer := range []string{"", "dev", "DEV-abc123", "0.0.0"} {
+		m := New(context.Background(), ipc.NewClient(paths))
+		_, cmd := m.Update(loaded{view: Overview, rangeName: "today", data: viewData{status: api.ServiceStatus{Running: true, Version: devVer}}})
+		if cmd != nil {
+			t.Fatalf("expected nil cmd for dev version %q", devVer)
+		}
+		if !m.autoUpdateChecked {
+			t.Fatalf("expected autoUpdateChecked=true for %q", devVer)
+		}
+	}
+	if settingsCalls.Load() != 0 || checkCalls.Load() != 0 {
+		t.Fatalf("expected 0 calls for dev builds, got settings=%d check=%d", settingsCalls.Load(), checkCalls.Load())
+	}
+
+	// 2. Skips CheckUpdate when auto_check_updates is false.
+	autoCheckEnabled.Store(false)
+	mDisabled := New(context.Background(), ipc.NewClient(paths))
+	_, cmd := mDisabled.Update(loaded{view: Overview, rangeName: "today", data: viewData{status: api.ServiceStatus{Running: true, Version: "0.5.0"}}})
+	if cmd == nil {
+		t.Fatal("expected auto-check cmd for release build")
+	}
+	_, _ = mDisabled.Update(cmd())
+	if settingsCalls.Load() != 1 || checkCalls.Load() != 0 {
+		t.Fatalf("expected settings=1 check=0 when disabled, got settings=%d check=%d", settingsCalls.Load(), checkCalls.Load())
+	}
+	if mDisabled.update != nil {
+		t.Fatalf("expected nil update when auto_check_updates=false, got %+v", mDisabled.update)
+	}
+
+	// 3. Runs once on launch when auto_check_updates is true, displays banner, and allows U apply from Overview.
+	autoCheckEnabled.Store(true)
+	settingsCalls.Store(0)
+	checkCalls.Store(0)
+	m := New(context.Background(), ipc.NewClient(paths))
+	m.feedback = "existing notice"
+	_, cmd = m.Update(loaded{view: Overview, rangeName: "today", data: viewData{status: api.ServiceStatus{Running: true, Profile: "default", Version: "0.5.0"}}})
+	if cmd == nil {
+		t.Fatal("expected auto-check cmd on first online loaded")
+	}
+	// Second loaded message must NOT re-trigger auto-check.
+	_, secondCmd := m.Update(loaded{view: Overview, rangeName: "today", data: viewData{status: api.ServiceStatus{Running: true, Profile: "default", Version: "0.5.0"}}})
+	if secondCmd != nil {
+		t.Fatal("expected auto-check to run only once")
+	}
+	_, _ = m.Update(cmd())
+	if settingsCalls.Load() != 1 || checkCalls.Load() != 1 {
+		t.Fatalf("expected settings=1 check=1, got settings=%d check=%d", settingsCalls.Load(), checkCalls.Load())
+	}
+	if m.feedback != "existing notice" {
+		t.Fatalf("autoUpdateResult clobbered feedback: %q", m.feedback)
+	}
+	if m.update == nil || !m.update.UpdateAvailable || m.update.LatestVersion != "v0.6.0" {
+		t.Fatalf("unexpected update state: %+v", m.update)
+	}
+
+	// Verify banner on Overview and no duplicate 'v' prefix.
+	view := m.View()
+	if !strings.Contains(view, "[UPDATE v0.6.0 · U apply]") {
+		t.Fatalf("expected update indicator in Overview header:\n%s", view)
+	}
+	for _, line := range strings.Split(view, "\n") {
+		if ansi.StringWidth(line) > 80 {
+			t.Fatalf("line exceeds 80 columns: %q", line)
+		}
+	}
+
+	// Help text mentions U apply update.
+	textKey(m, "?")
+	if got := m.View(); !strings.Contains(got, "Apply available update") {
+		t.Fatalf("help view missing U apply update:\n%s", got)
+	}
+	press(m, tea.KeyEsc)
+
+	// Press U from Overview to open direct apply confirmation dialog.
+	if applyCmd := textKey(m, "U"); applyCmd != nil || m.dialog == nil {
+		t.Fatal("expected U to open confirmation dialog without immediate mutation")
+	}
+	if m.dialog.title != "Apply update v0.6.0?" {
+		t.Fatalf("unexpected dialog title: %q", m.dialog.title)
+	}
+	wantWarning := "TamuMux will back up state, verify the signed package, replace tamumuxd/tamumux binaries, and restart the service."
+	if m.dialog.warning != wantWarning {
+		t.Fatalf("unexpected dialog warning: %q", m.dialog.warning)
+	}
+	dialogView := m.View()
+	for _, line := range strings.Split(dialogView, "\n") {
+		if ansi.StringWidth(line) > 80 {
+			t.Fatalf("dialog line exceeds 80 columns: %q", line)
+		}
+	}
+	if !strings.Contains(dialogView, "Apply update v0.6.0?") || !strings.Contains(dialogView, "restart the service.") {
+		t.Fatalf("dialog text truncated or missing:\n%s", dialogView)
+	}
+
+	// Confirm with 'y' and verify ApplyUpdate IPC call.
+	confirmCmd := textKey(m, "y")
+	if confirmCmd == nil || m.dialog != nil {
+		t.Fatal("confirming U dialog did not return apply command")
+	}
+	_, _ = m.Update(confirmCmd())
+	if applyCalls.Load() != 1 || appliedReq.Version != "v0.6.0" {
+		t.Fatalf("unexpected ApplyUpdate call: count=%d req=%+v", applyCalls.Load(), appliedReq)
+	}
+	if m.feedback != "Update v0.6.0 staged." {
+		t.Fatalf("unexpected feedback after apply: %q", m.feedback)
+	}
+}
+
+func TestExperimentalMultiAccountPoolingToggleInKeysAndModels(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	policy := api.RoutingPolicy{
+		ID:                           "default",
+		DefaultStrategy:              api.StrategyUsageAware,
+		ExperimentalMultiAccountPool: false,
+	}
+	var putCalls atomic.Int64
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /control/v1/status", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(api.ServiceStatus{Running: true, Profile: "tui-mock"})
+	})
+	mux.HandleFunc("GET /control/v1/accounts", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]api.Account{})
+	})
+	mux.HandleFunc("GET /control/v1/credentials", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]api.Credential{})
+	})
+	mux.HandleFunc("GET /control/v1/models", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]api.ModelInfo{})
+	})
+	mux.HandleFunc("GET /control/v1/routing/policy", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(policy)
+	})
+	mux.HandleFunc("PUT /control/v1/routing/policy", func(w http.ResponseWriter, r *http.Request) {
+		putCalls.Add(1)
+		var next api.RoutingPolicy
+		_ = json.NewDecoder(r.Body).Decode(&next)
+		policy = next
+		_ = json.NewEncoder(w).Encode(policy)
+	})
+
+	paths := setupMockControl(t, mux)
+	m := New(context.Background(), ipc.NewClient(paths))
+	m.offline, m.view = false, Keys
+
+	// Footer shows P pool and fits in 80 columns.
+	keysView := m.View()
+	if !strings.Contains(keysView, "P pool") {
+		t.Fatalf("Keys footer missing P pool:\n%s", keysView)
+	}
+	if strings.Contains(keysView, "[EXPERIMENTAL POOLING ON]") {
+		t.Fatalf("unexpected pooling badge when disabled:\n%s", keysView)
+	}
+
+	// Press P in Keys view opens TAMU policy warning dialog.
+	if cmd := textKey(m, "P"); cmd != nil || m.dialog == nil {
+		t.Fatal("expected P to open confirmation dialog when enabling pooling")
+	}
+	if m.dialog.title != "Enable Experimental Multi-Account Pooling?" {
+		t.Fatalf("unexpected dialog title: %q", m.dialog.title)
+	}
+	if !strings.Contains(m.dialog.warning, "TAMU AI acceptable-use policies") || !strings.Contains(m.dialog.warning, "policy compliance") {
+		t.Fatalf("unexpected warning text: %q", m.dialog.warning)
+	}
+	dialogView := m.View()
+	for _, line := range strings.Split(dialogView, "\n") {
+		if ansi.StringWidth(line) > 80 {
+			t.Fatalf("pooling dialog line exceeds 80 columns: %q", line)
+		}
+	}
+	if !strings.Contains(dialogView, "TAMU AI acceptable-use") || !strings.Contains(dialogView, "policy compliance.") {
+		t.Fatalf("pooling dialog text truncated:\n%s", dialogView)
+	}
+
+	// Esc cancels without mutating policy.
+	press(m, tea.KeyEsc)
+	if m.dialog != nil || putCalls.Load() != 0 {
+		t.Fatalf("Esc did not cleanly cancel pooling dialog: dialog=%v puts=%d", m.dialog, putCalls.Load())
+	}
+
+	// Confirm enabling pooling with y.
+	textKey(m, "P")
+	cmd := textKey(m, "y")
+	if cmd == nil || m.dialog != nil {
+		t.Fatal("confirming pooling dialog did not return update command")
+	}
+	_, refreshCmd := m.Update(cmd())
+	if putCalls.Load() != 1 || !policy.ExperimentalMultiAccountPool {
+		t.Fatalf("expected ExperimentalMultiAccountPool=true, puts=%d policy=%+v", putCalls.Load(), policy)
+	}
+	// Run refresh so Keys view picks up updated routing policy.
+	if refreshCmd != nil {
+		_, _ = m.Update(refreshCmd())
+	}
+	if got := m.View(); !strings.Contains(got, "[EXPERIMENTAL POOLING ON]") {
+		t.Fatalf("expected [EXPERIMENTAL POOLING ON] in Keys header:\n%s", got)
+	}
+
+	// Switch to Models view and verify badge + P disables cleanly without confirmation dialog.
+	m.view = Models
+	m.data.routing = policy
+	if got := m.View(); !strings.Contains(got, "[EXPERIMENTAL POOLING ON]") || !strings.Contains(got, "P pool") {
+		t.Fatalf("expected pooling badge and footer hint in Models view:\n%s", got)
+	}
+	disableCmd := textKey(m, "P")
+	if disableCmd == nil || m.dialog != nil {
+		t.Fatal("disabling pooling should toggle immediately without confirmation dialog")
+	}
+	_, refreshCmd = m.Update(disableCmd())
+	if putCalls.Load() != 2 || policy.ExperimentalMultiAccountPool {
+		t.Fatalf("expected ExperimentalMultiAccountPool=false, puts=%d policy=%+v", putCalls.Load(), policy)
+	}
+	if m.feedback != "Experimental multi-account pooling disabled." {
+		t.Fatalf("unexpected disable feedback: %q", m.feedback)
+	}
+	if refreshCmd != nil {
+		_, _ = m.Update(refreshCmd())
+	}
+	if got := m.View(); strings.Contains(got, "[EXPERIMENTAL POOLING ON]") {
+		t.Fatalf("pooling badge remained after disabling:\n%s", got)
+	}
+}

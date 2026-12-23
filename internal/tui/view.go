@@ -184,12 +184,22 @@ func budgetRow(status api.BucketStatus) row {
 
 var footer = [...]string{
 	"Enter detail · a add · m models · o setup · b snap · l key · r rot · s stop",
-	"a add key · n acct · t test · x replace · e edit · p pause · d del · r rot",
-	"r refresh · Enter simulate · p set price · s strategy",
+	"a add · n acct · t test · x repl · e edit · p pause · d del · r rot · P pool",
+	"r refresh · Enter simulate · p set price · s strategy · P pool",
 	"t today · m month · d 30 days · b snapshot",
 	"Enter details · / filter",
 	"i one-click setup · p preview · v verify · c custom · d disconnect",
 	"c check · a apply · b rollback",
+}
+
+func formatUpdateTag(version string) string {
+	v := strings.TrimSpace(version)
+	v = strings.TrimPrefix(v, "v")
+	v = strings.TrimPrefix(v, "V")
+	if v == "" {
+		return ""
+	}
+	return "v" + v
 }
 
 func (m *Model) View() string {
@@ -201,6 +211,13 @@ func (m *Model) View() string {
 	heading := "TamuMux  " + running
 	if m.data.status.Profile != "" {
 		heading += "  " + m.data.status.Profile
+	}
+	if m.update != nil && m.update.UpdateAvailable {
+		if tag := formatUpdateTag(m.update.LatestVersion); tag != "" {
+			heading += "  [UPDATE " + tag + " · U apply]"
+		} else {
+			heading += "  [UPDATE · U apply]"
+		}
 	}
 	var tabs []string
 	for i, label := range tabNames {
@@ -255,7 +272,8 @@ func terminalText(value string) string {
 func (m *Model) body(height int) []string {
 	switch {
 	case m.dialog != nil:
-		lines := append([]string{m.dialog.title, ""}, strings.Split(m.dialog.warning, "\n")...)
+		width := max(20, m.size.Width)
+		lines := append([]string{m.dialog.title, ""}, wrapLines(m.dialog.warning, width)...)
 		return append(lines, "", "Enter or y confirm · Esc or n cancel")
 	case m.form != nil:
 		lines := []string{m.form.title}
@@ -279,7 +297,8 @@ func (m *Model) body(height int) []string {
 		return []string{"Keyboard shortcuts", "", "1 - 7             Jump to view", "Tab / Shift+Tab   Next / previous view",
 			"↑ / ↓ or k / j    Move selection", "Enter            Open or run selected action",
 			"/                Filter the current list", "Esc              Close dialog or clear filter",
-			"F5               Refresh the current view", "?                Toggle help", "q / Ctrl+C       Quit", "",
+			"F5               Refresh the current view", "U                Apply available update",
+			"?                Toggle help", "q / Ctrl+C       Quit", "",
 			footer[m.view]}
 	case m.detail != "":
 		detail := m.detail
@@ -304,9 +323,16 @@ func (m *Model) body(height int) []string {
 		empty = "No budget buckets or accounts available."
 	case Keys:
 		header = []string{"Accounts and keys (1 TAMU key covers Commercial $20/day + Hosted $100/day)"}
+		if m.data.routing.ExperimentalMultiAccountPool {
+			header = append(header, "[EXPERIMENTAL POOLING ON]  Multi-account pooling enabled (P to disable)")
+		}
 		empty = "No accounts yet. Press a to add a TAMU key (sets up both buckets), or n."
 	case Models:
-		header = []string{fmt.Sprintf("Models (%d) • %s", len(m.data.models), m.data.routing.DefaultStrategy)}
+		line := fmt.Sprintf("Models (%d) • %s", len(m.data.models), m.data.routing.DefaultStrategy)
+		if m.data.routing.ExperimentalMultiAccountPool {
+			line += "  [EXPERIMENTAL POOLING ON]"
+		}
+		header = []string{line}
 		empty = "No cached models. Press r to refresh discovery."
 	case Usage:
 		r := m.data.usage
@@ -362,4 +388,30 @@ func (m *Model) body(height int) []string {
 		}
 	}
 	return lines
+}
+
+func wrapLines(text string, width int) []string {
+	var out []string
+	for _, paragraph := range strings.Split(text, "\n") {
+		if paragraph == "" || width <= 0 || ansi.StringWidth(paragraph) <= width {
+			out = append(out, paragraph)
+			continue
+		}
+		words := strings.Fields(paragraph)
+		if len(words) == 0 {
+			out = append(out, "")
+			continue
+		}
+		current := words[0]
+		for _, w := range words[1:] {
+			if ansi.StringWidth(current)+1+ansi.StringWidth(w) <= width {
+				current += " " + w
+			} else {
+				out = append(out, current)
+				current = w
+			}
+		}
+		out = append(out, current)
+	}
+	return out
 }

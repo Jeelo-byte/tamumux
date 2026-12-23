@@ -172,6 +172,7 @@ kbd { color: var(--muted); background: var(--bg-muted); border: 1px solid var(--
 .search svg { left: 10px; }
 .search kbd { right: 9px; }
 .banner { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 14px; border-radius: 9px; background: var(--bg-muted); font-size: 13px; }
+.banner > button, .banner > .row { flex: none; }
 .main > .banner { margin: 12px var(--gutter) 0; }
 .banner.warn { background: color-mix(in srgb, var(--warn) 12%, var(--bg-elev)); }
 .banner.info { background: color-mix(in srgb, var(--info) 9%, var(--bg-elev)); }

@@ -61,7 +61,7 @@ jobs:
 
   build-macos:
     name: macos-arm64
-    runs-on: macos-15
+    runs-on: macos-latest
     permissions:
       contents: read
     steps:
@@ -312,6 +312,24 @@ jobs:
             --repo "${{ github.repository }}" \
             --title "TamuMux ${VERSION}" \
             --notes-file "${RUNNER_TEMP}/release-notes.md"
+      - name: Sync Homebrew Cask to master
+        if: steps.gate.outputs.configured == 'true'
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin master
+          git checkout -B master origin/master
+          mkdir -p Casks
+          cp dist/tamumux.rb Casks/tamumux.rb
+          if ! git diff --quiet -- Casks/tamumux.rb; then
+            git add Casks/tamumux.rb
+            git commit -m "chore(homebrew): sync Casks/tamumux.rb for v${VERSION} [skip ci]"
+            git push origin HEAD:master
+          else
+            echo "Casks/tamumux.rb is already up to date."
+          fi
       - name: Unsigned development notice
         if: steps.gate.outputs.configured != 'true'
         run: |
