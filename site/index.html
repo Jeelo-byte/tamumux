@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#ffffff">
+  <script>
+    const themeQuery = matchMedia("(prefers-color-scheme: dark)");
+    function applyTheme(preference) {
+      const root = document.documentElement;
+      root.dataset.preference = ["light", "dark"].includes(preference) ? preference : "system";
+      const dark = root.dataset.preference === "system" ? themeQuery.matches : preference === "dark";
+      root.dataset.theme = dark ? "dark" : "light";
+      document.querySelector('meta[name="theme-color"]').content = dark ? "#111216" : "#ffffff";
+    }
+    try { applyTheme(localStorage.getItem("tamumux-theme")); }
+    catch { applyTheme("system"); }
+  </script>
+  <title>TamuMux | Local AI gateway for Texas A&amp;M</title>
+  <meta name="description" content="Connect your editors and CLI tools to Texas A&amp;M AI with one local key. Track both daily budgets in TamuMux for Windows, macOS and Linux.">
+  <link rel="icon" href="./assets/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./assets/icon-256.png">
+  <link rel="preload" href="./assets/manrope.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="./styles.css">
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="download-icon" viewBox="0 0 24 24">
+      <path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/>
+    </symbol>
+    <symbol id="copy-icon" viewBox="0 0 24 24">
+      <rect x="8" y="8" width="13" height="13" rx="2"/>
+      <path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2"/>
+    </symbol>
+    <symbol id="book-icon" viewBox="0 0 24 24">
+      <path d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14"/>
+    </symbol>
+  </svg>
+  <header class="wrap masthead">
+    <a class="brand" href="./"><img src="./assets/icon.svg" alt="" width="40" height="40">TamuMux</a>
+    <nav aria-label="Main">
+      <a href="#connect">Connect</a>
+      <a href="#downloads">Downloads</a>
+      <a class="docs" href="https://github.com/Jeelo-byte/tamumux/blob/master/docs/QUICKSTART.md">Docs</a>
+      <a class="repo" href="https://github.com/Jeelo-byte/tamumux" aria-label="GitHub repository">
+        <svg viewBox="0 0 24 24" aria-hidden="true" width="21" height="21" fill="currentColor">
+          <path d="M12 .5a12 12 0 0 0-3.8 23.4c.6.1.82-.26.82-.58v-2.24c-3.34.73-4.05-1.42-4.05-1.42-.54-1.38-1.33-1.75-1.33-1.75-1.09-.74.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.83 2.81 1.3 3.49.99.1-.78.41-1.3.76-1.6-2.67-.3-5.47-1.34-5.47-5.94 0-1.31.47-2.38 1.24-3.22-.12-.3-.54-1.52.12-3.18 0 0 1.01-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.66 1.66.24 2.88.12 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.63-5.48 5.93.43.37.81 1.1.81 2.23v3.29c0 .32.22.69.83.58A12 12 0 0 0 12 .5Z"/>
+        </svg>
+        <span>GitHub</span>
+      </a>
+      <div class="theme" hidden>
+        <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="9"/>
+          <path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor"/>
+        </svg>
+        <select aria-label="Color theme" id="theme">
+          <option value="system">System</option>
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+        </select>
+      </div>
+    </nav>
+  </header>
+  <main id="main">
+    <div class="wrap hero">
+      <div>
+        <h1>One gateway for<br>Texas A&amp;M AI.</h1>
+        <p>TamuMux connects your editors and CLI tools to TAMU models with one local URL and one persistent key. Track both daily budgets as you work.</p>
+        <div class="actions">
+          <a class="button primary" id="recommended" href="#downloads">
+            <svg class="icon" aria-hidden="true"><use href="#download-icon"/></svg>
+            <span>Download TamuMux</span>
+          </a>
+          <a class="button" href="https://github.com/Jeelo-byte/tamumux/blob/master/docs/QUICKSTART.md">
+            <svg class="icon" aria-hidden="true"><use href="#book-icon"/></svg>
+            Quick start
+          </a>
+        </div>
+        <div class="version-line">
+          <span data-version>v2.2.0</span><span id="arch"></span>
+          <a href="#downloads">All platforms</a>
+        </div>
+      </div>
+      <div class="gateway">
+        <img src="./assets/gateway.webp" width="1600" height="1200" alt="Three cables converge in a maroon TamuMux gateway marked 127.0.0.1:4000." fetchpriority="high">
+        <button type="button" id="simulate" aria-label="Simulate a request through the local gateway" hidden>
+          <svg viewBox="0 0 800 600" aria-hidden="true">
+            <path pathLength="1" d="M0 327C75 332 121 336 199 305"/>
+            <path pathLength="1" d="M0 397C80 376 133 397 253 344"/>
+            <path pathLength="1" d="M0 487C110 445 161 444 295 389"/>
+            <path pathLength="1" d="M287 262L332 245C358 238 380 261 407 256L456 237"/>
+            <path pathLength="1" d="M314 292L456 237"/>
+            <path pathLength="1" d="M342 321L384 305C414 293 390 267 410 255L456 237"/>
+            <path pathLength="1" d="M568 221C660 181 700 226 800 223"/>
+          </svg>
+          <span id="route">Simulate a request</span>
+        </button>
+      </div>
+    </div>
+
+    <section id="connect" class="connect">
+      <div class="wrap split">
+        <div>
+          <h2>Connect your tools</h2>
+          <p>Open TamuMux, add your personal TAMU key in <strong>Accounts &amp; Keys</strong> and select <strong>Test</strong>. Then run the command for your client.</p>
+          <p>Prefer the desktop app? Choose your client in <strong>Connections</strong>, preview the changes, then select <strong>Setup</strong> and <strong>Verify</strong>.</p>
+        </div>
+        <div>
+          <div class="tabs" id="clients" hidden></div>
+          <div id="client-instructions">
+            <noscript><h3>OpenCode</h3></noscript>
+            <div class="command terminal">
+              <code id="setup-command">tamumux opencode install</code>
+              <button class="copy" type="button" aria-label="Copy client command" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#copy-icon"/></svg><span>Copy</span>
+              </button>
+            </div>
+            <p id="client-tip">This installs the read-only OpenCode plugin. Set <code>TAMUMUX_LOCAL_API_KEY</code> for the OpenCode server and select a model under <strong>tamumux</strong>.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap split access">
+      <div>
+        <h2>One local address</h2>
+        <p>Your tools talk to <code>tamumuxd</code> on your computer. It forwards requests to <code>chat-api.tamu.ai</code> and keeps running when you close the desktop window or terminal interface.</p>
+        <p>For manual setup, copy the local key from <strong>Overview</strong>. Keep your TAMU key in TamuMux.</p>
+      </div>
+      <div class="protocols">
+        <h3>OpenAI</h3>
+        <div class="command">
+          <code>http://127.0.0.1:4000/v1</code>
+          <button class="copy" type="button" aria-label="Copy OpenAI base URL" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#copy-icon"/></svg><span>Copy</span>
+          </button>
+        </div>
+        <ul class="paths">
+          <li><code>/v1/models</code></li>
+          <li><code>/v1/chat/completions</code></li>
+          <li><code>/v1/responses</code></li>
+        </ul>
+        <h3>Anthropic</h3>
+        <div class="command">
+          <code>http://127.0.0.1:4000</code>
+          <button class="copy" type="button" aria-label="Copy Anthropic base URL" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#copy-icon"/></svg><span>Copy</span>
+          </button>
+        </div>
+        <ul class="paths"><li><code>/v1/messages</code></li></ul>
+      </div>
+    </section>
+
+    <section class="wrap split usage">
+      <div>
+        <h2>Daily allowances</h2>
+        <p>Each budget resets at <strong>00:00 America/Chicago</strong> by default, including on daylight saving time changes. Keys for the same account and budget share an allowance.</p>
+        <p class="clock" hidden>Next reset in <span id="countdown" role="timer"></span></p>
+      </div>
+      <div>
+        <dl class="limits">
+          <div><dt>Commercial Cloud</dt><dd>$20<span>/day</span></dd></div>
+          <div><dt>TAMUS Hosted</dt><dd>$100<span>/day</span></dd></div>
+        </dl>
+        <p>Record your remaining balance from <a href="https://chat.tamu.ai">Your AI Usage</a> in <strong>Usage › Reconcile</strong>. TamuMux subtracts new spend from that snapshot, counting in whole microdollars. Calls without a price stay <code>unknown</code>.</p>
+      </div>
+    </section>
+
+    <div class="wrap split details">
+      <div>
+        <h2>How TamuMux works</h2>
+      </div>
+      <div>
+        <details>
+          <summary>Switch between desktop and terminal</summary>
+          <p>Manage the same accounts, routes, budgets, connections and updates from the desktop app, the 80×24 keyboard TUI (<code>tamumux</code>) or the CLI. Use <code>tamumux status --json</code> in scripts.</p>
+          <p>On macOS, check live usage in the menu bar or turn on the optional Atoll Dynamic Island Live Activity in Settings.</p>
+          <a href="https://github.com/Jeelo-byte/tamumux/blob/master/docs/KEYBOARD.md">Keyboard reference</a>
+        </details>
+        <details>
+          <summary>Keep keys and allowances private</summary>
+          <p>The gateway listens only on <code>127.0.0.1</code>. Each owner has a separate vault and allowance. TamuMux never pools budgets across users.</p>
+          <p>Keys go into Windows Credential Manager, macOS Keychain or Linux Secret Service, with an AES-256-GCM encrypted file as a fallback. Prompts, outputs and secrets stay out of SQLite, logs, diagnostics and exports.</p>
+          <a href="https://github.com/Jeelo-byte/tamumux/blob/master/SECURITY.md">Security policy</a>
+        </details>
+        <details>
+          <summary>Verify updates and roll back</summary>
+          <p>Before installing an update, TamuMux verifies the Ed25519 signature on the release manifest and checks the version, platform, file size and SHA-256 checksum. A failed health check automatically restores the previous version.</p>
+          <a href="https://github.com/Jeelo-byte/tamumux/blob/master/docs/TROUBLESHOOTING.md">Troubleshooting and recovery</a>
+        </details>
+      </div>
+    </div>
+
+    <section class="downloads" id="downloads">
+      <div class="wrap split">
+        <div>
+          <h2>Get TamuMux</h2>
+          <div class="version-line">
+            <span data-version>v2.2.0</span>
+            <a href="https://github.com/Jeelo-byte/tamumux/blob/master/CHANGELOG.md">Changelog</a>
+            <a href="https://github.com/Jeelo-byte/tamumux/releases/latest">All releases</a>
+          </div>
+        </div>
+        <div>
+          <div id="platforms" class="tabs" hidden></div>
+          <div class="platform" id="windows">
+            <h3>Windows x64</h3>
+            <div class="packages">
+              <a class="button primary" href="https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.0/TamuMux-Setup-2.2.0-windows-amd64.exe">
+                <svg class="icon" aria-hidden="true"><use href="#download-icon"/></svg>Installer (.exe)
+              </a>
+              <a href="https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.0/TamuMux-2.2.0-windows-amd64-portable.zip">Portable ZIP</a>
+              <a href="https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.0/winget-manifests-2.2.0.tar.gz">WinGet manifests</a>
+            </div>
+            <p>Run the installer for your user account. If SmartScreen flags an unsigned build, verify the download before choosing <strong>More info</strong> and <strong>Run anyway</strong>.</p>
+          </div>
+          <div class="platform" id="macos">
+            <h3>macOS arm64</h3>
+            <div class="packages">
+              <a class="button primary" href="https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.0/TamuMux-2.2.0-macos-arm64.dmg">
+                <svg class="icon" aria-hidden="true"><use href="#download-icon"/></svg>Disk image (.dmg)
+              </a>
+              <a href="https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.0/TamuMux-2.2.0-macos-arm64.pkg">Installer (.pkg)</a>
+              <a href="https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.0/TamuMux-2.2.0-macos-arm64-cli.tar.gz">CLI archive</a>
+              <a href="https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.0/tamumux.rb">Homebrew cask</a>
+            </div>
+            <p>Drag TamuMux to Applications. For an ad-hoc signed build, verify the download, then choose <strong>Open Anyway</strong> in Privacy &amp; Security or clear quarantine once in Terminal.</p>
+            <div class="command">
+              <code>xattr -dr com.apple.quarantine /Applications/TamuMux.app</code>
+              <button class="copy" type="button" aria-label="Copy quarantine command" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#copy-icon"/></svg><span>Copy</span>
+              </button>
+            </div>
+          </div>
+          <div class="platform" id="linux">
+            <h3>Linux x64</h3>
+            <div class="packages">
+              <a class="button primary" href="https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.0/tamumux_2.2.0_amd64.deb">
+                <svg class="icon" aria-hidden="true"><use href="#download-icon"/></svg>Debian / Ubuntu (.deb)
+              </a>
+              <a href="https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.0/TamuMux-2.2.0-linux-amd64.AppImage">AppImage</a>
+              <a href="https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.0/TamuMux-2.2.0-linux-amd64-cli.tar.gz">Headless CLI archive</a>
+            </div>
+            <p>Install the Debian package, make the AppImage executable with <code>chmod +x</code> before running it, or extract the CLI archive for a headless setup.</p>
+          </div>
+          <div class="verification">
+            <a href="https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.0/SHA256SUMS.txt">SHA256SUMS.txt</a>
+            <a href="https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.0/release-manifest.json">Ed25519-signed manifest</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap">
+    <img src="./assets/icon.svg" width="32" height="32" alt="">
+    <p>TamuMux is an independent, unofficial open-source project under the <a href="https://github.com/Jeelo-byte/tamumux/blob/master/LICENSE">MIT License</a>. It is not affiliated with or endorsed by Texas A&amp;M University or the Texas A&amp;M University System.</p>
+    <a href="https://github.com/Jeelo-byte/tamumux/blob/master/SECURITY.md">Security policy</a>
+  </footer>
+  <div id="copy-status" role="status"></div>
+</body>
+</html>
