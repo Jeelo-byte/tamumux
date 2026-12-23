@@ -12,7 +12,7 @@ import {
   resetClockLabel,
   strategyLabel,
 } from "../lib/format";
-import type { BucketStatus, RequestRecord, ServiceStatus } from "../lib/types";
+import type { Account, BucketStatus, Credential, IntegrationStatus, ModelInfo, RequestRecord, ServiceStatus } from "../lib/types";
 import { Badge, ConfirmDialog, Empty, provenanceBadge } from "../ui";
 
 function BudgetCard({ status, now }: { status: BucketStatus; now: number }) {
@@ -60,16 +60,26 @@ export function OverviewView({
   bridge,
   status,
   requests,
+  accounts,
+  credentials,
+  models,
+  integrations,
   query,
   onToast,
   onRefresh,
+  onNavigate,
 }: {
   bridge: Bridge;
   status: ServiceStatus | null;
   requests: RequestRecord[];
+  accounts: Account[];
+  credentials: Credential[];
+  models: ModelInfo[];
+  integrations: IntegrationStatus[];
   query: string;
   onToast: (level: string, message: string) => void;
   onRefresh: () => Promise<void>;
+  onNavigate: (view: "overview" | "accounts" | "routing" | "usage" | "connections" | "activity") => void;
 }) {
   const [now, setNow] = useState(Date.now());
   const [busy, setBusy] = useState(false);
@@ -83,6 +93,12 @@ export function OverviewView({
 
   const buckets = (status?.buckets ?? []).filter((b) => b.bucket.bucket_key === "commercial_cloud" || b.bucket.bucket_key === "tamus_hosted");
   const feed = requests.filter((r) => matchesQuery(query, r.local_request_id, r.client_name, r.requested_model, r.selected_model, r.status, r.route_reason));
+  const opencode = integrations.find((i) => i.id === "opencode");
+  const chatModelIds = models.filter((m) => m.supports_chat).map((m) => m.id);
+  const activeCreds = credentials.filter((c) => c.enabled && c.has_secret && c.state === "active").length;
+  const setupStep1Done = credentials.length > 0;
+  const setupStep2Done = models.length > 0;
+  const setupStep3Done = !!(opencode?.configured && opencode?.plugin_installed);
 
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -138,6 +154,90 @@ export function OverviewView({
           </button>
         </div>
       </section>
+
+      {status?.running ? (
+        <section className="card" data-testid="quick-setup">
+          <div className="row">
+            <h3>Quick Setup</h3>
+            <span className="spacer" />
+            <span className="muted">
+              {accounts.length} account(s) · {activeCreds} active key(s)
+            </span>
+          </div>
+          <div className="grid three">
+            <div className="card">
+              <div className="row">
+                <strong>1. API Keys</strong>
+                <span className="spacer" />
+                <Badge tone={setupStep1Done ? "ok" : "warn"}>{setupStep1Done ? "Configured" : "Action needed"}</Badge>
+              </div>
+              <p className="muted" style={{ marginBottom: 10 }}>
+                {credentials.length > 0 ? `${credentials.length} key(s) stored in OS vault.` : "Add your TAMU or OpenAI-compatible key."}
+              </p>
+              <button type="button" onClick={() => onNavigate("accounts")}>
+                Manage API Keys
+              </button>
+            </div>
+            <div className="card">
+              <div className="row">
+                <strong>2. Models</strong>
+                <span className="spacer" />
+                <Badge tone={setupStep2Done ? "ok" : "warn"}>{setupStep2Done ? `${models.length} discovered` : "Not refreshed"}</Badge>
+              </div>
+              <p className="muted" style={{ marginBottom: 10 }}>
+                Discover available chat models from your active keys.
+              </p>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  run(async () => {
+                    const list = await bridge.ListModels(true);
+                    onToast("success", `Discovered ${list.length} model(s)`);
+                  })
+                }
+              >
+                Refresh Models
+              </button>
+            </div>
+            <div className="card">
+              <div className="row">
+                <strong>3. OpenCode &amp; Plugins</strong>
+                <span className="spacer" />
+                <Badge tone={setupStep3Done ? "ok" : opencode?.supported === false ? "danger" : "info"}>
+                  {setupStep3Done ? "Connected" : opencode?.supported === false ? "Unsupported" : "Ready"}
+                </Badge>
+              </div>
+              <p className="muted" style={{ marginBottom: 10 }}>
+                Install the bundled plugin, sync models, and configure OpenCode in one click.
+              </p>
+              <div className="row">
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={busy || !opencode?.supported}
+                  onClick={() =>
+                    run(async () => {
+                      const res = await bridge.InstallIntegration("opencode", {
+                        dry_run: false,
+                        config_path: opencode?.config_path,
+                        model_ids: chatModelIds.length ? chatModelIds : undefined,
+                        sync_service_env: true,
+                      });
+                      onToast("success", res.message || "OpenCode configured with plugin");
+                    })
+                  }
+                >
+                  One-Click OpenCode Setup
+                </button>
+                <button type="button" onClick={() => onNavigate("connections")}>
+                  All Clients
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      ) : null}
 
       <section className="card">
         <h3>Active route</h3>

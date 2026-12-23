@@ -260,3 +260,174 @@ func TestIPCEventRefreshReadsNewStateWithoutRestart(t *testing.T) {
 		t.Fatal("event subscription did not stop")
 	}
 }
+
+func setupMockControl(t *testing.T, mux http.Handler) config.Paths {
+	t.Helper()
+	t.Setenv("TAMUMUX_HOME", t.TempDir())
+	paths, err := config.ResolvePaths("tui-mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := ipc.GenerateAndWriteControlToken(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := ipc.ListenControl(paths.ControlSocket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: ipc.RequireControlAuth(token, mux)}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close(); _ = listener.Close() })
+	return paths
+}
+
+func TestNumberKeysQuickAddOneClickAndModels(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	const secret = "sk-tui-quick-canary-42"
+	var gotAccount api.Account
+	var gotCred ipc.UpsertCredentialRequest
+	var gotInstall ipc.IntegrationActionRequest
+	var gotPrice api.ModelPrice
+	var refreshed atomic.Int64
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /control/v1/status", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(api.ServiceStatus{Running: true, Profile: "tui-mock", InferencePort: 4000, InferenceURL: "http://127.0.0.1:4000/v1"})
+	})
+	mux.HandleFunc("PUT /control/v1/accounts", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotAccount)
+		gotAccount.ID = "acct_quick"
+		_ = json.NewEncoder(w).Encode(gotAccount)
+	})
+	mux.HandleFunc("PUT /control/v1/credentials", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotCred)
+		_ = json.NewEncoder(w).Encode(api.Credential{ID: "cred_quick", AccountID: gotCred.AccountID, Alias: gotCred.Alias, HasSecret: true, Enabled: true, State: api.CredStateActive})
+	})
+	mux.HandleFunc("POST /control/v1/credentials/cred_quick/test", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(ipc.TestCredentialResult{OK: true, HTTPStatus: 200, LatencyMs: 55, ModelsCount: 2})
+	})
+	mux.HandleFunc("GET /control/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("refresh") == "true" {
+			refreshed.Add(1)
+		}
+		_ = json.NewEncoder(w).Encode([]api.ModelInfo{{ID: "gpt-4.1", BucketKey: api.BucketCommercialCloud, SupportsChat: true}})
+	})
+	mux.HandleFunc("PUT /control/v1/prices", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotPrice)
+		_ = json.NewEncoder(w).Encode(gotPrice)
+	})
+	mux.HandleFunc("POST /control/v1/integrations/opencode/install", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotInstall)
+		_ = json.NewEncoder(w).Encode(ipc.IntegrationActionResult{
+			Changed: true,
+			Message: "OpenCode connected.",
+			Status:  api.IntegrationStatus{ID: "opencode", Name: "OpenCode", Supported: true, Configured: true, PluginInstalled: true},
+		})
+	})
+
+	paths := setupMockControl(t, mux)
+	m := New(context.Background(), ipc.NewClient(paths))
+	m.offline = false
+	m.data.status = api.ServiceStatus{
+		Running:       true,
+		ActiveOwnerID: "default",
+		InferencePort: 4000,
+		Buckets: []api.BucketStatus{
+			{Bucket: api.BudgetBucket{ID: "commercial_cloud", OwnerID: "default", BucketKey: api.BucketCommercialCloud, Name: "Commercial Cloud"}},
+		},
+	}
+
+	// Number keys 1-7 jump directly to matching tabs.
+	for i := Overview; i < viewCount; i++ {
+		textKey(m, fmt.Sprintf("%d", int(i)+1))
+		if m.view != i {
+			t.Fatalf("key %d went to view %d, want %d", int(i)+1, m.view, i)
+		}
+	}
+
+	// Quick add API key from empty Keys view.
+	textKey(m, "2")
+	m.busy = false
+	textKey(m, "a")
+	if m.form == nil || m.form.title != "Quick add API key" {
+		t.Fatalf("expected Quick add API key form, got %+v", m.form)
+	}
+	press(m, tea.KeyTab) // bucket
+	press(m, tea.KeyTab) // alias
+	press(m, tea.KeyTab) // secret
+	textKey(m, secret)
+	if strings.Contains(m.View(), secret) {
+		t.Fatal("secret leaked in masked form view")
+	}
+	cmd := press(m, tea.KeyEnter)
+	if cmd == nil {
+		t.Fatal("quick add did not return command")
+	}
+	res := cmd()
+	_, _ = m.Update(res)
+	if !gotAccount.SupportsTools || !gotAccount.SupportsResponses || !gotAccount.SupportsStreaming {
+		t.Fatalf("quick add account missing capabilities: %+v", gotAccount)
+	}
+	if gotCred.Secret != secret || gotCred.Alias != "tamu-primary" {
+		t.Fatalf("unexpected credential payload: alias=%q hasSecret=%t", gotCred.Alias, gotCred.Secret != "")
+	}
+	if strings.Contains(m.feedback, secret) || strings.Contains(m.View(), secret) {
+		t.Fatal("secret leaked after quick add")
+	}
+	if !strings.Contains(m.feedback, "saved & verified") || refreshed.Load() != 1 {
+		t.Fatalf("expected verified + model refresh, got feedback=%q refreshed=%d", m.feedback, refreshed.Load())
+	}
+
+	// Integrations view shows [plugin]/[no plugin] and i triggers one-click install without a form.
+	textKey(m, "6")
+	m.busy = false
+	m.data.clients = []api.IntegrationStatus{
+		{ID: "opencode", Name: "OpenCode", Version: "v2.6.7", Supported: true, PluginInstalled: false},
+		{ID: "continue", Name: "Continue", Supported: true},
+	}
+	if got := m.View(); !strings.Contains(got, "[no plugin]") {
+		t.Fatalf("expected [no plugin] badge: %s", got)
+	}
+	m.data.clients[0].PluginInstalled = true
+	if got := m.View(); !strings.Contains(got, "[plugin]") {
+		t.Fatalf("expected [plugin] badge: %s", got)
+	}
+	cmd = textKey(m, "i")
+	if m.form != nil || cmd == nil {
+		t.Fatal("expected immediate one-click OpenCode install without form")
+	}
+	_, _ = m.Update(cmd())
+	if !gotInstall.SyncServiceEnv || gotInstall.DryRun {
+		t.Fatalf("unexpected OpenCode install payload: %+v", gotInstall)
+	}
+
+	// Models view r refreshes models with count feedback, p sets price.
+	textKey(m, "3")
+	m.busy = false
+	m.data.models = []api.ModelInfo{{ID: "gpt-4.1", BucketKey: api.BucketCommercialCloud, SupportsChat: true}}
+	cmd = textKey(m, "r")
+	if cmd == nil {
+		t.Fatal("models refresh returned nil cmd")
+	}
+	_, _ = m.Update(cmd())
+	if !strings.Contains(m.feedback, "Refreshed 1 model(s).") {
+		t.Fatalf("unexpected refresh feedback: %q", m.feedback)
+	}
+	m.busy = false
+	textKey(m, "p")
+	if m.form == nil || !strings.Contains(m.form.title, "gpt-4.1") {
+		t.Fatalf("expected price form, got %+v", m.form)
+	}
+	textKey(m, "1000000")
+	press(m, tea.KeyTab)
+	textKey(m, "2000000")
+	cmd = press(m, tea.KeyEnter)
+	if cmd == nil {
+		t.Fatal("price form returned nil cmd")
+	}
+	_, _ = m.Update(cmd())
+	if gotPrice.ModelID != "gpt-4.1" || gotPrice.InputMicroUSDPerMTok != 1000000 || gotPrice.OutputMicroUSDPerMTok != 2000000 {
+		t.Fatalf("unexpected price saved: %+v", gotPrice)
+	}
+}

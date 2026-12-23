@@ -181,6 +181,8 @@ func (m *Model) refresh() tea.Cmd {
 			return msg
 		}
 		switch view {
+		case Overview:
+			d.accounts, _ = client.ListAccounts(ctx)
 		case Keys:
 			d.accounts, msg.err = client.ListAccounts(ctx)
 			if msg.err == nil {
@@ -197,6 +199,7 @@ func (m *Model) refresh() tea.Cmd {
 			d.events, msg.err = client.ListAuditEvents(ctx, 100, "")
 		case Integrations:
 			d.clients, msg.err = client.ListIntegrations(ctx)
+			d.models, _ = client.ListModels(ctx, false)
 		}
 		return msg
 	}
@@ -312,6 +315,9 @@ func (m *Model) key(msg tea.KeyMsg) tea.Cmd {
 		m.searching = true
 	case value == "esc":
 		m.search, m.feedback = "", ""
+	case len(value) == 1 && value[0] >= '1' && value[0] <= '0'+byte(viewCount):
+		m.view = View(value[0] - '1')
+		return m.onNewView()
 	case bindings.Matches(msg, nav.next):
 		m.view = (m.view + 1) % viewCount
 		return m.onNewView()

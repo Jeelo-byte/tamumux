@@ -65,6 +65,7 @@ func (m *Manager) describe(ctx context.Context, id, configPath string) (api.Inte
 	switch s.ID {
 	case "opencode":
 		s.Name = "OpenCode"
+		s.SupportsStreaming, s.SupportsTools = true, true
 		bin, v := m.findOpenCode(ctx)
 		s.Detected, s.Version = bin != "", v
 		s.Supported = supportedVersion(v)
@@ -76,12 +77,15 @@ func (m *Manager) describe(ctx context.Context, id, configPath string) (api.Inte
 		}
 	case "continue":
 		s.Name, s.Supported = "Continue", true
+		s.SupportsStreaming, s.SupportsTools = true, true
 		s.Notes = "Continue YAML resolves the local key from its .env secret sources. Use a private, untracked .env file for IDE setup."
 	case "cline":
 		s.Name, s.Supported = "Cline", true
+		s.SupportsStreaming, s.SupportsTools = true, true
 		s.Notes = "Configure the OpenAI Compatible API provider in Cline."
 	case "generic":
 		s.Name, s.Supported = "OpenAI-compatible client", true
+		s.SupportsStreaming, s.SupportsTools = true, true
 	case "cursor":
 		s.Name = "Cursor"
 		s.Limitation = "Cursor's custom-provider requests can go through Cursor's remote proxy. A remote proxy cannot reach this machine's localhost. TamuMux only listens on local loopback."
@@ -260,24 +264,102 @@ func supportedVersion(version string) bool {
 	return err == nil && minor >= 6
 }
 
-func detectOpenCode(ctx context.Context) (string, string) {
-	bin, err := exec.LookPath("opencode")
-	if runtime.GOOS == "windows" && strings.EqualFold(filepath.Ext(bin), ".cmd") {
-		npmBinary := filepath.Join(filepath.Dir(bin), "node_modules", "@opencode", "cli", "bin", "opencode.exe")
-		if info, statErr := os.Stat(npmBinary); statErr == nil && info.Mode().IsRegular() {
-			bin = npmBinary
+func openCodeCandidates(goos, home string, lookPath func(string) (string, error), getenv func(string) string) []string {
+	var raw []string
+	if bin, err := lookPath("opencode"); err == nil && bin != "" {
+		if goos == "windows" && strings.EqualFold(filepath.Ext(bin), ".cmd") {
+			npmBinary := filepath.Join(filepath.Dir(bin), "node_modules", "@opencode", "cli", "bin", "opencode.exe")
+			raw = append(raw, npmBinary)
+		}
+		raw = append(raw, bin)
+	}
+	switch goos {
+	case "darwin":
+		raw = append(raw, "/opt/homebrew/bin/opencode", "/usr/local/bin/opencode")
+		if home != "" {
+			raw = append(raw,
+				filepath.Join(home, ".local", "bin", "opencode"),
+				filepath.Join(home, ".bun", "bin", "opencode"),
+				filepath.Join(home, ".opencode", "bin", "opencode"),
+			)
+			if matches, err := filepath.Glob(filepath.Join(home, "Library", "Application Support", "rune-opencode.stable", "cli", "*", "opencode-cli")); err == nil {
+				raw = append(raw, matches...)
+			}
+		}
+	case "linux":
+		if home != "" {
+			raw = append(raw,
+				filepath.Join(home, ".local", "bin", "opencode"),
+				"/usr/local/bin/opencode",
+				filepath.Join(home, ".bun", "bin", "opencode"),
+				filepath.Join(home, ".opencode", "bin", "opencode"),
+			)
+		} else {
+			raw = append(raw, "/usr/local/bin/opencode")
+		}
+	case "windows":
+		if appData := getenv("APPDATA"); appData != "" {
+			raw = append(raw,
+				filepath.Join(appData, "npm", "node_modules", "@opencode", "cli", "bin", "opencode.exe"),
+				filepath.Join(appData, "npm", "opencode.cmd"),
+			)
+		}
+		if localAppData := getenv("LOCALAPPDATA"); localAppData != "" {
+			raw = append(raw, filepath.Join(localAppData, "Programs", "OpenCode", "opencode.exe"))
 		}
 	}
-	if err != nil {
-		return "", ""
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, c := range raw {
+		if c == "" {
+			continue
+		}
+		key := c
+		if goos == "windows" {
+			key = strings.ToLower(c)
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, c)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	out, err := openCodeCommand(ctx, bin, "--version").Output()
-	if err != nil {
-		return bin, ""
+	return out
+}
+
+func selectOpenCode(candidates []string, exists func(string) bool, probe func(string) (string, error)) (string, string) {
+	firstBin, firstVer := "", ""
+	for _, bin := range candidates {
+		if !exists(bin) {
+			continue
+		}
+		ver, err := probe(bin)
+		ver = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ver), "opencode "))
+		if firstBin == "" {
+			firstBin, firstVer = bin, ver
+		}
+		if err == nil && supportedVersion(ver) {
+			return bin, ver
+		}
 	}
-	return bin, strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(out)), "opencode "))
+	return firstBin, firstVer
+}
+
+func detectOpenCode(ctx context.Context) (string, string) {
+	home, _ := os.UserHomeDir()
+	candidates := openCodeCandidates(runtime.GOOS, home, exec.LookPath, os.Getenv)
+	return selectOpenCode(candidates, func(path string) bool {
+		info, err := os.Stat(path)
+		return err == nil && info.Mode().IsRegular()
+	}, func(bin string) (string, error) {
+		pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		out, err := openCodeCommand(pctx, bin, "--version").Output()
+		if err != nil {
+			return "", err
+		}
+		return string(out), nil
+	})
 }
 
 func openCodeCommand(ctx context.Context, bin string, args ...string) *exec.Cmd {

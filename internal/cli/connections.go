@@ -31,6 +31,9 @@ func (a *app) integration(group string, args []string) error {
 	f.StringVar(&req.ConfigPath, "config", "", "client configuration path")
 	if op == "install" || op == "connect" {
 		f.StringVar(&req.ModelID, "model", "", "gateway model ID")
+		if id == "opencode" {
+			f.BoolVar(&req.SyncServiceEnv, "sync-env", true, "sync local key to OpenCode service and reload")
+		}
 	}
 	if op != "demo" && op != "status" {
 		f.BoolVar(&req.DryRun, "preview", false, "print the proposed configuration changes")
@@ -97,7 +100,10 @@ func (a *app) integration(group string, args []string) error {
 			action = a.client.RemoveIntegration
 		}
 	}
-	if !remove && online && req.ModelID == "" && (id == "opencode" || id == "continue") {
+	if req.DryRun {
+		req.SyncServiceEnv = false
+	}
+	if !remove && online && req.ModelID == "" && id == "continue" {
 		if models, err := a.client.ListModels(a.ctx, false); err == nil {
 			for _, model := range models {
 				if model.SupportsChat {

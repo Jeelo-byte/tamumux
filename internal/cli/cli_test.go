@@ -175,3 +175,45 @@ func TestExitCodesAndUpdaterEndpoints(t *testing.T) {
 		}
 	}
 }
+
+func TestKeysAddPrintsIDAndKeysTestResolvesUniqueAlias(t *testing.T) {
+	const secret = "test-alias-secret-canary-777"
+	mux := http.NewServeMux()
+	mux.HandleFunc("PUT /control/v1/credentials", func(w http.ResponseWriter, r *http.Request) {
+		var req ipc.UpsertCredentialRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		_ = json.NewEncoder(w).Encode(api.Credential{ID: "cred_abc12345", AccountID: req.AccountID, Alias: req.Alias, HasSecret: true})
+	})
+	mux.HandleFunc("GET /control/v1/credentials", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]api.Credential{
+			{ID: "cred_abc12345", AccountID: "acct_1", Alias: "tamu-primary", HasSecret: true},
+			{ID: "cred_dup1", AccountID: "acct_1", Alias: "dup-alias", HasSecret: true},
+			{ID: "cred_dup2", AccountID: "acct_2", Alias: "dup-alias", HasSecret: true},
+		})
+	})
+	mux.HandleFunc("POST /control/v1/credentials/{id}/test", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if id != "cred_abc12345" {
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"error":"credential not found"}`)
+			return
+		}
+		fmt.Fprint(w, `{"ok":true,"http_status":200,"latency_ms":42,"models_count":12}`)
+	})
+	testControl(t, mux)
+
+	code, out, errOut := invoke(t, secret+"\n", "keys", "add", "acct_1", "tamu-primary", "--key-stdin")
+	if code != api.ExitOK || !strings.Contains(out, "Local credential saved: tamu-primary (cred_abc12345)") || strings.Contains(out+errOut, secret) {
+		t.Fatalf("keys add human output: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	code, out, errOut = invoke(t, "", "keys", "test", "tamu-primary")
+	if code != api.ExitOK || !strings.Contains(out, "12 models, 42 ms") {
+		t.Fatalf("keys test unique alias: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	code, out, errOut = invoke(t, "", "keys", "test", "dup-alias")
+	if code != api.ExitUsage || !strings.Contains(errOut, "cred_dup1") || !strings.Contains(errOut, "cred_dup2") {
+		t.Fatalf("keys test ambiguous alias: code=%d out=%q err=%q", code, out, errOut)
+	}
+}

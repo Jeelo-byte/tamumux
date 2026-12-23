@@ -206,7 +206,12 @@ func (m *Manager) change(ctx context.Context, id string, req ipc.IntegrationActi
 				return result, err
 			}
 		}
-		configEdit.after.data, warnings, err = editOpenCode(src, path, &owned, pluginPath, settings.InferencePort, req.ModelID, remove)
+		var modelsToAdd []string
+		if req.ModelID != "" {
+			modelsToAdd = append(modelsToAdd, req.ModelID)
+		}
+		modelsToAdd = append(modelsToAdd, req.ModelIDs...)
+		configEdit.after.data, warnings, err = editOpenCode(src, path, &owned, pluginPath, settings.InferencePort, modelsToAdd, remove)
 		if err != nil {
 			return result, err
 		}
@@ -296,6 +301,42 @@ func planCommand(configPath string, owned *ownership, remove bool) (editPlan, er
 	return p, nil
 }
 
+func findPluginCandidates(exePath, resolvedExePath, goos string) []string {
+	var candidates []string
+	seenExe := map[string]bool{}
+	for _, p := range []string{exePath, resolvedExePath} {
+		if p == "" || seenExe[p] {
+			continue
+		}
+		seenExe[p] = true
+		dir := filepath.Dir(p)
+		candidates = append(candidates, filepath.Join(dir, "plugins", "opencode-tamumux"))
+		if goos == "darwin" {
+			contents := filepath.Dir(dir)
+			base := filepath.Base(dir)
+			if filepath.Base(contents) == "Contents" && (base == "MacOS" || base == "Helpers") {
+				candidates = append(candidates, filepath.Join(contents, "PlugIns", "opencode-tamumux"))
+			}
+		}
+	}
+	if goos == "darwin" {
+		candidates = append(candidates, "/Applications/TamuMux.app/Contents/PlugIns/opencode-tamumux")
+	}
+	if goos == "linux" {
+		candidates = append(candidates, "/usr/share/tamumux/plugins/opencode-tamumux")
+	}
+	seen := make(map[string]bool, len(candidates))
+	out := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		if seen[c] {
+			continue
+		}
+		seen[c] = true
+		out = append(out, c)
+	}
+	return out
+}
+
 func findPlugin() (string, error) {
 	if explicit := os.Getenv("TAMUMUX_PLUGIN_DIR"); explicit != "" {
 		path, err := filepath.Abs(explicit)
@@ -307,24 +348,97 @@ func findPlugin() (string, error) {
 		}
 		return "", fmt.Errorf("plugin directory is unavailable: %s", path)
 	}
-	var candidates []string
-	if exe, err := os.Executable(); err == nil {
-		dir := filepath.Dir(exe)
-		candidates = append(candidates, filepath.Join(dir, "plugins", "opencode-tamumux"))
-		contents := filepath.Dir(dir)
-		if runtime.GOOS == "darwin" && filepath.Base(dir) == "MacOS" && filepath.Base(contents) == "Contents" {
-			candidates = append(candidates, filepath.Join(contents, "PlugIns", "opencode-tamumux"))
+	var exe, resolved string
+	if e, err := os.Executable(); err == nil {
+		exe = e
+		if r, rerr := filepath.EvalSymlinks(e); rerr == nil {
+			resolved = r
 		}
 	}
-	if runtime.GOOS == "linux" {
-		candidates = append(candidates, "/usr/share/tamumux/plugins/opencode-tamumux")
-	}
-	for _, path := range candidates {
+	for _, path := range findPluginCandidates(exe, resolved, runtime.GOOS) {
 		if info, err := os.Stat(filepath.Join(path, "dist", "index.js")); err == nil && info.Mode().IsRegular() {
 			return path, nil
 		}
 	}
 	return "", errors.New("OpenCode plugin build is missing; install the packaged plugin or set TAMUMUX_PLUGIN_DIR")
+}
+
+func syncOpenCodeServiceEnv(servicePath, localKey string) error {
+	if strings.TrimSpace(localKey) == "" {
+		return errors.New("local bearer key is empty")
+	}
+	src, err := readConfigFile(servicePath)
+	if err != nil {
+		return err
+	}
+	doc := map[string]any{}
+	if src.exists && strings.TrimSpace(src.data) != "" {
+		if err := json.Unmarshal([]byte(src.data), &doc); err != nil {
+			return errors.New("OpenCode service.json is not valid JSON; leaving it unchanged")
+		}
+	}
+	envMap := map[string]any{}
+	if existing, ok := doc["env"]; ok && existing != nil {
+		cast, ok := existing.(map[string]any)
+		if !ok {
+			return errors.New("OpenCode service.json env field must be an object; leaving it unchanged")
+		}
+		for k, v := range cast {
+			envMap[k] = v
+		}
+	}
+	envMap[LocalKeyEnv] = localKey
+	doc["env"] = envMap
+	raw, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWrite(servicePath, string(raw)+"\n", 0o600)
+}
+
+// SyncOpenCodeRuntime optionally syncs TAMUMUX_LOCAL_API_KEY into OpenCode's
+// service.json (never touching opencode.jsonc with raw secrets and never placing
+// the key in argv) and best-effort restarts or reloads OpenCode.
+func (m *Manager) SyncOpenCodeRuntime(ctx context.Context, configPath, localKey string, syncEnv bool) (string, error) {
+	if (m.paths.Profile != "" && m.paths.Profile != config.DefaultProfile) || os.Getenv("TAMUMUX_HOME") != "" {
+		return "", nil
+	}
+	if configPath == "" {
+		return "", nil
+	}
+	var notes []string
+	if syncEnv {
+		if localKey == "" {
+			notes = append(notes, "OpenCode service env not updated (local bearer key unavailable).")
+		} else {
+			servicePath := filepath.Join(filepath.Dir(configPath), "service.json")
+			if err := syncOpenCodeServiceEnv(servicePath, localKey); err != nil {
+				return strings.Join(notes, " "), err
+			}
+			notes = append(notes, "Synced local key to OpenCode service env.")
+		}
+	}
+	bin, _ := m.findOpenCode(ctx)
+	if bin == "" {
+		return strings.Join(notes, " "), nil
+	}
+	run := func(args ...string) error {
+		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		return openCodeCommand(rctx, bin, args...).Run()
+	}
+	if syncEnv && localKey != "" {
+		if err := run("service", "restart"); err == nil {
+			notes = append(notes, "Restarted OpenCode service.")
+			return strings.Join(notes, " "), nil
+		}
+	}
+	if err := run("reload"); err == nil {
+		notes = append(notes, "Reloaded OpenCode configuration.")
+	} else {
+		notes = append(notes, "Restart OpenCode to pick up the updated config.")
+	}
+	return strings.Join(notes, " "), nil
 }
 
 func fileDiff(p editPlan) string {

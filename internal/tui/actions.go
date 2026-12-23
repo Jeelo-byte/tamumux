@@ -33,6 +33,27 @@ func (m *Model) action(key string) tea.Cmd {
 	switch m.view {
 	case Overview:
 		switch key {
+		case "a":
+			m.quickAddKey(selected)
+		case "m":
+			return m.do(func() tea.Msg {
+				mods, err := client.ListModels(m.ctx, true)
+				if err != nil {
+					return actionResult{err: err}
+				}
+				return actionResult{message: fmt.Sprintf("Refreshed %d model(s).", len(mods))}
+			})
+		case "o":
+			return m.do(func() tea.Msg {
+				r, err := client.InstallIntegration(m.ctx, "opencode", ipc.IntegrationActionRequest{SyncServiceEnv: true})
+				if err != nil {
+					return actionResult{err: err}
+				}
+				if strings.TrimSpace(r.Diff) != "" {
+					return actionResult{message: r.Message, detail: strings.TrimSpace(r.Message + "\n" + r.Diff)}
+				}
+				return actionResult{message: r.Message}
+			})
 		case "s":
 			m.confirm("Stop local service?", "Connected clients will need the service running to send requests.",
 				m.operation("Shutdown requested.", func(ctx context.Context) error { return client.Shutdown(ctx, true) }))
@@ -83,38 +104,234 @@ func (m *Model) action(key string) tea.Cmd {
 	return nil
 }
 
+func (m *Model) quickAddKey(selected row) {
+	client := m.client
+	if len(m.data.accounts) > 0 {
+		accountID := m.data.accounts[0].ID
+		switch item := selected.payload.(type) {
+		case api.Account:
+			accountID = item.ID
+		case api.Credential:
+			accountID = item.AccountID
+		}
+		m.keyForm(accountID, nil)
+		return
+	}
+	defaultBucket := "commercial_cloud"
+	if len(m.data.status.Buckets) > 0 {
+		defaultBucket = m.data.status.Buckets[0].Bucket.ID
+		for _, bs := range m.data.status.Buckets {
+			if bs.Bucket.BucketKey == api.BucketCommercialCloud || bs.Bucket.ID == "commercial_cloud" {
+				defaultBucket = bs.Bucket.ID
+				break
+			}
+		}
+	}
+	buckets := append([]api.BucketStatus(nil), m.data.status.Buckets...)
+	defaultOwner := m.data.status.ActiveOwnerID
+	if defaultOwner == "" {
+		defaultOwner = "default"
+	}
+	m.form = &form{
+		title: "Quick add API key",
+		fields: []field{
+			{label: "Account name", value: "TAMU Commercial"},
+			{label: "Bucket ID", value: defaultBucket},
+			{label: "Key alias", value: "tamu-primary"},
+			{label: "Upstream key", masked: true},
+		},
+		submit: func(values []string) (tea.Cmd, error) {
+			name, bucketID, alias, secret := values[0], values[1], values[2], values[3]
+			if err := valueRequired(name, "Account name"); err != nil {
+				return nil, err
+			}
+			if err := valueRequired(bucketID, "Bucket ID"); err != nil {
+				return nil, err
+			}
+			if alias == "" || secret == "" || strings.IndexFunc(secret, func(r rune) bool { return r <= ' ' || r == 127 }) >= 0 {
+				return nil, fmt.Errorf("enter an alias and one nonempty key without whitespace")
+			}
+			ownerID := defaultOwner
+			if len(buckets) > 0 {
+				found := false
+				for _, bs := range buckets {
+					if bs.Bucket.ID == bucketID {
+						ownerID = bs.Bucket.OwnerID
+						found = true
+						break
+					}
+				}
+				if !found {
+					return nil, fmt.Errorf("choose a bucket ID displayed in Overview")
+				}
+			}
+			return func() tea.Msg {
+				acc, err := client.UpsertAccount(m.ctx, api.Account{
+					OwnerID:           ownerID,
+					BudgetBucketID:    bucketID,
+					ProviderType:      api.ProviderTAMU,
+					Name:              name,
+					BaseURL:           "https://chat-api.tamu.ai",
+					UpstreamPrefix:    "/openai",
+					Enabled:           true,
+					Priority:          1,
+					Weight:            1,
+					SupportsTools:     true,
+					SupportsResponses: true,
+					SupportsStreaming: true,
+				})
+				if err != nil {
+					return actionResult{err: fmt.Errorf("%s", api.RedactSecrets(err.Error(), secret))}
+				}
+				return saveAndVerifyKey(m.ctx, client, ipc.UpsertCredentialRequest{
+					AccountID: acc.ID,
+					Alias:     alias,
+					Secret:    secret,
+					Priority:  1,
+					Enabled:   true,
+				})
+			}, nil
+		},
+	}
+}
+
+func saveAndVerifyKey(ctx context.Context, client *ipc.Client, req ipc.UpsertCredentialRequest) tea.Msg {
+	saved, err := client.UpsertCredential(ctx, req)
+	if err != nil {
+		return actionResult{err: fmt.Errorf("%s", api.RedactSecrets(err.Error(), req.Secret))}
+	}
+	res, terr := client.TestCredential(ctx, saved.ID)
+	if terr != nil {
+		return actionResult{message: fmt.Sprintf("Key %s (%s) saved (test error: %s).", saved.Alias, saved.ID, api.RedactSecrets(terr.Error(), req.Secret))}
+	}
+	if !res.OK {
+		return actionResult{message: fmt.Sprintf("Key %s (%s) saved (test failed: HTTP %d).", saved.Alias, saved.ID, res.HTTPStatus)}
+	}
+	count := res.ModelsCount
+	if mods, merr := client.ListModels(ctx, true); merr == nil && len(mods) > 0 {
+		count = len(mods)
+	}
+	return actionResult{message: fmt.Sprintf("Key %s (%s) saved & verified (%d models, %d ms).", saved.Alias, saved.ID, count, res.LatencyMs)}
+}
+
+func (m *Model) testKeysBatch(accountID string) tea.Cmd {
+	client, ctx := m.client, m.ctx
+	keys := append([]api.Credential(nil), m.data.keys...)
+	return m.do(func() tea.Msg {
+		total, passed, failed := 0, 0, 0
+		for _, c := range keys {
+			if accountID != "" && c.AccountID != accountID {
+				continue
+			}
+			if !c.Enabled || !c.HasSecret {
+				continue
+			}
+			total++
+			res, err := client.TestCredential(ctx, c.ID)
+			if err == nil && res.OK {
+				passed++
+			} else {
+				failed++
+			}
+		}
+		if total == 0 {
+			return actionResult{message: "No enabled keys with secrets to test."}
+		}
+		return actionResult{message: fmt.Sprintf("Tested %d key(s): %d passed, %d failed.", total, passed, failed)}
+	})
+}
+
 func (m *Model) keyAction(key string, selected row) tea.Cmd {
 	client := m.client
-	if key == "n" {
+	switch key {
+	case "a":
+		m.quickAddKey(selected)
+		return nil
+	case "T":
+		return m.testKeysBatch("")
+	case "l":
+		m.confirm("Show the local bearer key?", "The key will be visible in this terminal. Keep it private.", func() tea.Msg {
+			localKey, err := client.LocalKey(m.ctx)
+			return actionResult{detail: localKey, err: err}
+		})
+		return nil
+	case "n":
 		if len(m.data.status.Buckets) == 0 {
 			m.feedback = "Configure a budget bucket before adding an account."
 			return nil
 		}
 		first := m.data.status.Buckets[0].Bucket
 		buckets := append([]api.BucketStatus(nil), m.data.status.Buckets...)
-		m.form = &form{title: "Add TAMU account", fields: []field{{label: "Account name"}, {label: "Bucket ID", value: first.ID}},
+		m.form = &form{title: "Add account", fields: []field{
+			{label: "Account name"},
+			{label: "Bucket ID", value: first.ID},
+			{label: "Provider (tamu/openai_compatible)", value: string(api.ProviderTAMU)},
+			{label: "Base URL", value: "https://chat-api.tamu.ai"},
+			{label: "Prefix", value: "/openai"},
+			{label: "Optional key alias"},
+			{label: "Optional API key", masked: true},
+		},
 			submit: func(values []string) (tea.Cmd, error) {
 				if err := valueRequired(values[0], "Account name"); err != nil {
 					return nil, err
+				}
+				provider := api.ProviderType(strings.ToLower(values[2]))
+				if provider != api.ProviderTAMU && provider != api.ProviderOpenAICompatible {
+					return nil, fmt.Errorf("provider must be tamu or openai_compatible")
+				}
+				if err := valueRequired(values[3], "Base URL"); err != nil {
+					return nil, err
+				}
+				if err := valueRequired(values[4], "Prefix"); err != nil {
+					return nil, err
+				}
+				optionalSecret := values[6]
+				if optionalSecret != "" && strings.IndexFunc(optionalSecret, func(r rune) bool { return r <= ' ' || r == 127 }) >= 0 {
+					return nil, fmt.Errorf("supply one nonempty key without whitespace")
 				}
 				for _, status := range buckets {
 					bucket := status.Bucket
 					if bucket.ID != values[1] {
 						continue
 					}
-					return m.operation("Account saved.", func(ctx context.Context) error {
-						_, err := client.UpsertAccount(ctx, api.Account{OwnerID: bucket.OwnerID,
-							BudgetBucketID: bucket.ID, ProviderType: api.ProviderTAMU, Name: values[0],
-							BaseURL: "https://chat-api.tamu.ai", UpstreamPrefix: "/openai", Enabled: true,
-							Priority: 1, Weight: 1, SupportsStreaming: true})
-						return err
-					}), nil
+					alias := values[5]
+					if alias == "" {
+						alias = "primary"
+					}
+					return func() tea.Msg {
+						acc, err := client.UpsertAccount(m.ctx, api.Account{
+							OwnerID:           bucket.OwnerID,
+							BudgetBucketID:    bucket.ID,
+							ProviderType:      provider,
+							Name:              values[0],
+							BaseURL:           values[3],
+							UpstreamPrefix:    values[4],
+							Enabled:           true,
+							Priority:          1,
+							Weight:            1,
+							SupportsTools:     true,
+							SupportsResponses: true,
+							SupportsStreaming: true,
+						})
+						if err != nil {
+							return actionResult{err: fmt.Errorf("%s", api.RedactSecrets(err.Error(), optionalSecret))}
+						}
+						if optionalSecret == "" {
+							return actionResult{message: "Account saved."}
+						}
+						return saveAndVerifyKey(m.ctx, client, ipc.UpsertCredentialRequest{
+							AccountID: acc.ID,
+							Alias:     alias,
+							Secret:    optionalSecret,
+							Priority:  1,
+							Enabled:   true,
+						})
+					}, nil
 				}
 				return nil, fmt.Errorf("choose a bucket ID displayed in Overview")
 			}}
 		return nil
-	}
-	if key == "r" {
+	case "r":
 		m.confirm("Rotate local bearer key?", "Every connected client needs the new key after rotation.",
 			m.operation("Local bearer key rotated.", func(ctx context.Context) error {
 				_, err := client.RotateLocalKey(ctx)
@@ -126,12 +343,13 @@ func (m *Model) keyAction(key string, selected row) tea.Cmd {
 	case api.Account:
 		switch key {
 		case "enter":
-			return details(fmt.Sprintf("%s\nID: %s\nOwner: %s\nBudget: %s\nPriority %d  Weight %d  Concurrency %d",
-				item.Name, item.ID, item.OwnerID, item.BudgetBucketID, item.Priority, item.Weight, item.MaxConcurrency))
-		case "a":
-			m.keyForm(item.ID, nil)
+			return details(fmt.Sprintf("%s\nID: %s\nOwner: %s\nBudget: %s\nPriority %d  Weight %d  Concurrency %d\nTools: %t  Responses: %t  Streaming: %t",
+				item.Name, item.ID, item.OwnerID, item.BudgetBucketID, item.Priority, item.Weight, item.MaxConcurrency,
+				item.SupportsTools, item.SupportsResponses, item.SupportsStreaming))
 		case "e":
 			m.accountEdit(item)
+		case "t":
+			return m.testKeysBatch(item.ID)
 		case "p":
 			item.Enabled = !item.Enabled
 			return m.do(m.operation("Account updated.", func(ctx context.Context) error {
@@ -151,13 +369,16 @@ func (m *Model) keyAction(key string, selected row) tea.Cmd {
 		case "e":
 			m.priorityForm(item)
 		case "t":
-			return m.do(m.operation("Credential test passed.", func(ctx context.Context) error {
-				res, err := client.TestCredential(ctx, item.ID)
-				if err == nil && !res.OK {
-					return fmt.Errorf("credential test failed (HTTP %d)", res.HTTPStatus)
+			return m.do(func() tea.Msg {
+				res, err := client.TestCredential(m.ctx, item.ID)
+				if err != nil {
+					return actionResult{err: err}
 				}
-				return err
-			}))
+				if !res.OK {
+					return actionResult{err: fmt.Errorf("credential test failed (HTTP %d)", res.HTTPStatus)}
+				}
+				return actionResult{message: fmt.Sprintf("Key %s OK (%d models, %d ms).", item.Alias, res.ModelsCount, res.LatencyMs)}
+			})
 		case "p":
 			req := credentialRequest(item)
 			req.Enabled = !req.Enabled
@@ -170,20 +391,49 @@ func (m *Model) keyAction(key string, selected row) tea.Cmd {
 	return nil
 }
 
+func boolFlag(v bool) string {
+	if v {
+		return "y"
+	}
+	return "n"
+}
+
+func parseBoolFlag(raw string, label string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "y", "yes", "true", "1":
+		return true, nil
+	case "n", "no", "false", "0":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%s must be y or n", label)
+	}
+}
+
 func (m *Model) accountEdit(item api.Account) {
 	client := m.client
 	m.form = &form{title: "Edit account", fields: []field{
 		{label: "Name", value: item.Name}, {label: "Priority", value: strconv.Itoa(item.Priority)},
-		{label: "Weight", value: strconv.Itoa(item.Weight)}, {label: "Concurrency", value: strconv.Itoa(item.MaxConcurrency)}},
+		{label: "Weight", value: strconv.Itoa(item.Weight)}, {label: "Concurrency", value: strconv.Itoa(item.MaxConcurrency)},
+		{label: "Tools (y/n)", value: boolFlag(item.SupportsTools)},
+		{label: "Responses (y/n)", value: boolFlag(item.SupportsResponses)}},
 		submit: func(values []string) (tea.Cmd, error) {
 			priority, e1 := strconv.Atoi(values[1])
 			weight, e2 := strconv.Atoi(values[2])
 			maxActive, e3 := strconv.Atoi(values[3])
+			tools, e4 := parseBoolFlag(values[4], "Tools")
+			responses, e5 := parseBoolFlag(values[5], "Responses")
 			if values[0] == "" || e1 != nil || e2 != nil || e3 != nil || priority < 0 || weight < 1 || maxActive < 0 {
 				return nil, fmt.Errorf("enter a name, positive weight and non-negative priority and concurrency")
 			}
+			if e4 != nil {
+				return nil, e4
+			}
+			if e5 != nil {
+				return nil, e5
+			}
 			next := item
 			next.Name, next.Priority, next.Weight, next.MaxConcurrency = values[0], priority, weight, maxActive
+			next.SupportsTools, next.SupportsResponses = tools, responses
 			return m.operation("Account updated.", func(ctx context.Context) error {
 				_, err := client.UpsertAccount(ctx, next)
 				return err
@@ -201,6 +451,7 @@ func (m *Model) keyForm(accountID string, item *api.Credential) {
 	if item != nil {
 		req, title = credentialRequest(*item), "Replace upstream key"
 	}
+	client, ctx := m.client, m.ctx
 	m.form = &form{title: title,
 		fields: []field{{label: "Alias", value: req.Alias}, {label: "Upstream key", masked: true}},
 		submit: func(values []string) (tea.Cmd, error) {
@@ -209,7 +460,9 @@ func (m *Model) keyForm(accountID string, item *api.Credential) {
 			}
 			next := req
 			next.Alias, next.Secret = values[0], values[1]
-			return m.saveKey(next), nil
+			return func() tea.Msg {
+				return saveAndVerifyKey(ctx, client, next)
+			}, nil
 		}}
 }
 
@@ -262,7 +515,40 @@ func (m *Model) modelAction(key string, selected row) tea.Cmd {
 	client, ctx := m.client, m.ctx
 	switch key {
 	case "r":
-		return m.do(m.operation("Model discovery refreshed.", func(ctx context.Context) error { _, err := client.ListModels(ctx, true); return err }))
+		return m.do(func() tea.Msg {
+			mods, err := client.ListModels(ctx, true)
+			if err != nil {
+				return actionResult{err: err}
+			}
+			return actionResult{message: fmt.Sprintf("Refreshed %d model(s).", len(mods))}
+		})
+	case "p":
+		if model, ok := selected.payload.(api.ModelInfo); ok {
+			m.form = &form{
+				title: "Set price for " + model.ID,
+				fields: []field{
+					{label: "Input microUSD per MTok"},
+					{label: "Output microUSD per MTok"},
+				},
+				submit: func(values []string) (tea.Cmd, error) {
+					inRate, err1 := strconv.ParseInt(values[0], 10, 64)
+					outRate, err2 := strconv.ParseInt(values[1], 10, 64)
+					if err1 != nil || err2 != nil || inRate < 0 || outRate < 0 {
+						return nil, fmt.Errorf("enter non-negative whole microdollar rates")
+					}
+					return m.operation("Model price saved.", func(ctx context.Context) error {
+						_, err := client.UpsertModelPrice(ctx, api.ModelPrice{
+							ModelID:               model.ID,
+							BucketKey:             model.BucketKey,
+							InputMicroUSDPerMTok:  inRate,
+							OutputMicroUSDPerMTok: outRate,
+							SourceLabel:           "manual",
+						})
+						return err
+					}), nil
+				},
+			}
+		}
 	case "s":
 		policy := m.data.routing
 		m.form = &form{title: "Set routing strategy",
@@ -287,13 +573,21 @@ func (m *Model) modelAction(key string, selected row) tea.Cmd {
 	case "enter":
 		if model, ok := selected.payload.(api.ModelInfo); ok {
 			return m.do(func() tea.Msg {
-				out, err := client.SimulateRoute(ctx, api.SimulateRouteRequest{Model: model.ID, Endpoint: "/v1/chat/completions"})
+				out, err := client.SimulateRoute(ctx, api.SimulateRouteRequest{
+					Model:      model.ID,
+					Endpoint:   "/v1/chat/completions",
+					Stream:     true,
+					NeedsTools: true,
+				})
 				if err != nil {
 					return actionResult{err: err}
 				}
 				lines := []string{model.ID, "Routing simulation: " + out.Reason}
 				if out.Selected != nil {
 					lines = append(lines, "Selected: "+out.Selected.AccountName+" / "+out.Selected.CredentialAlias)
+				}
+				for _, cand := range out.Candidates {
+					lines = append(lines, fmt.Sprintf("  %s/%s score=%.3f p%d w%d", cand.AccountName, cand.CredentialAlias, cand.Score, cand.Priority, cand.Weight))
 				}
 				if out.WarningMessage != "" {
 					lines = append(lines, out.WarningMessage)
@@ -319,7 +613,34 @@ func (m *Model) integrationAction(key string, item api.IntegrationStatus) tea.Cm
 			}
 			return actionResult{detail: integrationDetails(r)}
 		})
-	case "i", "p":
+	case "i":
+		if item.ID != "opencode" && item.ID != "continue" {
+			return details(integrations.Snippet(item.ID, m.data.status.InferencePort, ""))
+		}
+		req := ipc.IntegrationActionRequest{SyncServiceEnv: item.ID == "opencode"}
+		return m.do(func() tea.Msg {
+			r, err := client.InstallIntegration(ctx, item.ID, req)
+			if err != nil {
+				return actionResult{err: err}
+			}
+			detail := ""
+			if strings.TrimSpace(r.Diff) != "" {
+				detail = strings.TrimSpace(r.Message + "\n" + r.Diff)
+			}
+			return actionResult{message: r.Message, detail: detail}
+		})
+	case "p":
+		if item.ID != "opencode" && item.ID != "continue" {
+			return details(integrations.Snippet(item.ID, m.data.status.InferencePort, ""))
+		}
+		return m.do(func() tea.Msg {
+			r, err := client.InstallIntegration(ctx, item.ID, ipc.IntegrationActionRequest{DryRun: true})
+			if err != nil {
+				return actionResult{err: err}
+			}
+			return actionResult{detail: strings.TrimSpace(r.Message + "\n" + r.Diff)}
+		})
+	case "c":
 		if item.ID != "opencode" && item.ID != "continue" {
 			return details(integrations.Snippet(item.ID, m.data.status.InferencePort, ""))
 		}
@@ -329,8 +650,15 @@ func (m *Model) integrationAction(key string, item api.IntegrationStatus) tea.Cm
 					return nil, err
 				}
 				return func() tea.Msg {
-					r, err := client.InstallIntegration(ctx, item.ID, ipc.IntegrationActionRequest{ModelID: values[0], DryRun: key == "p"})
-					return actionResult{detail: strings.TrimSpace(r.Message + "\n" + r.Diff), err: err}
+					r, err := client.InstallIntegration(ctx, item.ID, ipc.IntegrationActionRequest{
+						ModelID:        values[0],
+						SyncServiceEnv: item.ID == "opencode",
+					})
+					detail := ""
+					if strings.TrimSpace(r.Diff) != "" {
+						detail = strings.TrimSpace(r.Message + "\n" + r.Diff)
+					}
+					return actionResult{message: r.Message, detail: detail, err: err}
 				}, nil
 			}}
 	case "d":
@@ -344,8 +672,30 @@ func (m *Model) integrationAction(key string, item api.IntegrationStatus) tea.Cm
 }
 
 func integrationDetails(s api.IntegrationStatus) string {
-	return fmt.Sprintf("%s\nGateway self-test passed: %t\nClient traffic seen: %t\n%s\n%s",
-		s.Name, s.SelfTestPassed, s.ClientTrafficSeen, s.Notes, s.Limitation)
+	lines := []string{s.Name}
+	if s.Version != "" {
+		lines = append(lines, "Version: "+s.Version)
+	}
+	if s.ConfigPath != "" {
+		lines = append(lines, "Config: "+s.ConfigPath)
+	}
+	if s.ID == "opencode" {
+		lines = append(lines, fmt.Sprintf("Plugin installed: %t", s.PluginInstalled))
+		if s.PluginPath != "" {
+			lines = append(lines, "Plugin path: "+s.PluginPath)
+		}
+	}
+	lines = append(lines,
+		fmt.Sprintf("Gateway self-test passed: %t", s.SelfTestPassed),
+		fmt.Sprintf("Client traffic seen: %t", s.ClientTrafficSeen),
+	)
+	if s.Notes != "" {
+		lines = append(lines, s.Notes)
+	}
+	if s.Limitation != "" {
+		lines = append(lines, s.Limitation)
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (m *Model) updateAction(key string) tea.Cmd {

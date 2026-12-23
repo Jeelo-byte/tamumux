@@ -210,6 +210,25 @@ func (a *app) keys(args []string) error {
 		return a.emit(map[string]bool{"rotated": true}, "Local bearer key rotated. Fetch it with tamumux keys local-copy and update your clients.")
 	case "test":
 		result, err := a.client.TestCredential(a.ctx, pos[0])
+		if err != nil && strings.Contains(strings.ToLower(err.Error()), "credential not found") {
+			if creds, lerr := a.client.ListCredentials(a.ctx); lerr == nil {
+				var matches []api.Credential
+				for _, item := range creds {
+					if strings.EqualFold(item.Alias, pos[0]) {
+						matches = append(matches, item)
+					}
+				}
+				if len(matches) == 1 {
+					result, err = a.client.TestCredential(a.ctx, matches[0].ID)
+				} else if len(matches) > 1 {
+					ids := make([]string, 0, len(matches))
+					for _, m := range matches {
+						ids = append(ids, m.ID)
+					}
+					return failure(api.ExitUsage, "multiple credentials share alias %q; specify one of: %s", pos[0], strings.Join(ids, ", "))
+				}
+			}
+		}
 		if err := a.control(err, api.ExitAuthVault); err != nil {
 			return err
 		}
@@ -296,7 +315,7 @@ func (a *app) saveCredential(req ipc.UpsertCredentialRequest, withSecret, stdin 
 	}
 	stored.VaultRef = ""
 	stored.LastErrorCode = api.RedactSecrets(stored.LastErrorCode, req.Secret)
-	return a.emit(stored, "Local credential saved: "+stored.Alias)
+	return a.emit(stored, fmt.Sprintf("Local credential saved: %s (%s)", stored.Alias, stored.ID))
 }
 
 const maxSecretBytes = 64 << 10

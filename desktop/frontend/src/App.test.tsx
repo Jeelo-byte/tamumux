@@ -238,4 +238,85 @@ describe("TamuMux desktop parity", () => {
     const serious = results.violations.filter((v) => v.impact === "serious" || v.impact === "critical");
     expect(serious, serious.map((v) => `${v.id}: ${v.help}`).join("\n")).toEqual([]);
   });
+
+  it("supports Quick Add API Key preset flow without exposing secrets in DOM", async () => {
+    const user = userEvent.setup();
+    const { bridge } = mount();
+    await ready();
+    await user.keyboard("2");
+    await screen.findByRole("heading", { name: "Accounts & Keys" });
+
+    await user.click(screen.getByRole("button", { name: "Add API Key" }));
+    const dialog = await screen.findByRole("dialog", { name: "Quick Add API Key" });
+    await user.selectOptions(within(dialog).getByLabelText("Account or new preset"), "__new_tamu_commercial__");
+    await user.clear(within(dialog).getByLabelText("Key alias"));
+    await user.type(within(dialog).getByLabelText("Key alias"), "quick-key");
+    const secret = "sk-canary-quick-add-987654";
+    await user.type(within(dialog).getByLabelText("API key"), secret);
+    await user.click(within(dialog).getByRole("button", { name: "Save API Key" }));
+
+    await waitFor(() => expect(bridge.calls.some((c) => c.method === "UpsertAccount")).toBe(true));
+    await waitFor(() => expect(bridge.calls.some((c) => c.method === "UpsertCredential")).toBe(true));
+    await waitFor(() => expect(bridge.calls.some((c) => c.method === "TestCredential")).toBe(true));
+    expect(await screen.findByText("quick-key")).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain(secret);
+    expect(screen.getByTestId("local-gateway-key")).toBeInTheDocument();
+  });
+
+  it("provides Quick Setup shortcuts on Overview", async () => {
+    const user = userEvent.setup();
+    const { bridge } = mount();
+    await ready();
+    const quick = screen.getByTestId("quick-setup");
+    expect(quick).toBeInTheDocument();
+    await user.click(within(quick).getByRole("button", { name: "One-Click OpenCode Setup" }));
+    await waitFor(() =>
+      expect(
+        bridge.calls.some((c) => {
+          const req = c.args[1] as { sync_service_env?: boolean; model_ids?: string[] } | undefined;
+          return c.method === "InstallIntegration" && c.args[0] === "opencode" && req?.sync_service_env === true && (req?.model_ids?.length ?? 0) > 0;
+        }),
+      ).toBe(true),
+    );
+    await user.click(within(quick).getByRole("button", { name: "Manage API Keys" }));
+    expect(await screen.findByRole("heading", { name: "Accounts & Keys" })).toBeInTheDocument();
+  });
+
+  it("supports one-click OpenCode plugin install, Continue model picker, and passes axe on Connections", async () => {
+    const user = userEvent.setup();
+    const { bridge, container } = mount();
+    bridge.state.integrations[0].plugin_installed = false;
+    bridge.state.integrations[0].configured = false;
+    await ready();
+    await user.keyboard("5");
+    await screen.findByTestId("bundled-plugins");
+    expect(within(screen.getByTestId("client-opencode")).getByText("Plugin not installed")).toBeInTheDocument();
+
+    await user.click(within(screen.getByTestId("bundled-plugins")).getByRole("button", { name: "Install Plugin & Connect OpenCode" }));
+    await waitFor(() =>
+      expect(
+        bridge.calls.some((c) => {
+          const req = c.args[1] as { sync_service_env?: boolean; model_ids?: string[] } | undefined;
+          return c.method === "InstallIntegration" && c.args[0] === "opencode" && req?.sync_service_env === true && (req?.model_ids?.length ?? 0) > 0;
+        }),
+      ).toBe(true),
+    );
+    expect(await within(screen.getByTestId("client-opencode")).findByText("Plugin installed")).toBeInTheDocument();
+
+    const continueCard = screen.getByTestId("client-continue");
+    expect(within(continueCard).getByLabelText("Continue model")).toBeInTheDocument();
+    await user.click(within(continueCard).getByRole("button", { name: "Configure / Connect" }));
+    await waitFor(() =>
+      expect(
+        bridge.calls.some((c) => {
+          const req = c.args[1] as { dry_run?: boolean; model_id?: string } | undefined;
+          return c.method === "InstallIntegration" && c.args[0] === "continue" && req?.dry_run === false && !!req?.model_id;
+        }),
+      ).toBe(true),
+    );
+
+    const results = await axe.run(container, { rules: { "color-contrast": { enabled: false } } });
+    const serious = results.violations.filter((v) => v.impact === "serious" || v.impact === "critical");
+    expect(serious, serious.map((v) => `${v.id}: ${v.help}`).join("\n")).toEqual([]);
+  });
 });

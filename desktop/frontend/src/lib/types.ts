@@ -364,6 +364,8 @@ export interface IntegrationActionRequest {
   config_path?: string;
   dry_run?: boolean;
   model_id?: string;
+  model_ids?: string[];
+  sync_service_env?: boolean;
 }
 
 export interface IntegrationActionResult {

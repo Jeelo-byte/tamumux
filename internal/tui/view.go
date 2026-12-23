@@ -49,8 +49,12 @@ func (m *Model) rows() []row {
 			if account.Enabled {
 				state = "ACTIVE"
 			}
+			caps := "no-tools"
+			if account.SupportsTools {
+				caps = "tools"
+			}
 			rows = append(rows, row{
-				text:   fmt.Sprintf("[%s] %s  •  %s  •  priority %d", state, account.Name, account.BudgetBucketID, account.Priority),
+				text:   fmt.Sprintf("[%s] %s • %s • p%d [%s]", state, account.Name, account.BudgetBucketID, account.Priority, caps),
 				detail: account.ID + " " + account.OwnerID, payload: account})
 			for _, cred := range m.data.keys {
 				if cred.AccountID != account.ID {
@@ -117,8 +121,15 @@ func (m *Model) rows() []row {
 			if item.ClientTrafficSeen {
 				state = "TRAFFIC SEEN"
 			}
-			rows = append(rows, row{text: fmt.Sprintf("[%s] %s  %s", state, item.Name, item.Version),
-				detail: integrationDetails(item), payload: item})
+			line := fmt.Sprintf("[%s] %s  %s", state, item.Name, item.Version)
+			if item.ID == "opencode" {
+				if item.PluginInstalled {
+					line += " [plugin]"
+				} else {
+					line += " [no plugin]"
+				}
+			}
+			rows = append(rows, row{text: line, detail: integrationDetails(item), payload: item})
 		}
 	}
 	return rows
@@ -136,8 +147,17 @@ func credentialRow(cred api.Credential) row {
 	if cred.LastUsedAt != nil {
 		last = cred.LastUsedAt.Local().Format("Jan 02 15:04")
 	}
-	return row{text: fmt.Sprintf("  [%s] %s  •  priority %d  •  %s", state, cred.Alias, cred.Priority, last),
-		detail: fmt.Sprintf("Key %s\nID: %s\nAccount: %s\nState: [%s]\nLast use: %s", cred.Alias, cred.ID, cred.AccountID, state, last), payload: cred}
+	tested := "never"
+	if cred.LastTestedAt != nil {
+		tested = cred.LastTestedAt.Local().Format("Jan 02 15:04")
+	}
+	detail := fmt.Sprintf("Key %s\nID: %s\nAccount: %s\nState: [%s]\nLast use: %s\nLast tested: %s",
+		cred.Alias, cred.ID, cred.AccountID, state, last, tested)
+	if cred.LastErrorCode != "" {
+		detail += "\nLast error: " + cred.LastErrorCode
+	}
+	return row{text: fmt.Sprintf("  [%s] %s (%s) • p%d • %s", state, cred.Alias, cred.ID, cred.Priority, last),
+		detail: detail, payload: cred}
 }
 
 func budgetRow(status api.BucketStatus) row {
@@ -163,12 +183,12 @@ func budgetRow(status api.BucketStatus) row {
 }
 
 var footer = [...]string{
-	"b snapshot · s stop · r rotate key · l show local key",
-	"n account · a key · x replace · e edit · t test · p pause · d remove · r rotate",
-	"Enter simulate · r refresh models · s change strategy",
+	"a add key · m models · o opencode · b snap · l key · r rotate · s stop",
+	"a add key · n acct · t test · x replace · e edit · p pause · d del · r rot",
+	"r refresh · Enter simulate · p set price · s strategy",
 	"t today · m month · d 30 days · b snapshot",
 	"Enter details · / filter",
-	"i connect · p preview · v verify · d disconnect",
+	"i one-click setup · p preview · v verify · c custom · d disconnect",
 	"c check · a apply · b rollback",
 }
 
@@ -252,7 +272,7 @@ func (m *Model) body(height int) []string {
 		}
 		return append(lines, "", "Tab next field · Enter continue/save · Ctrl+U clear · Esc cancel")
 	case m.showHelp:
-		return []string{"Keyboard shortcuts", "", "Tab / Shift+Tab   Next / previous view",
+		return []string{"Keyboard shortcuts", "", "1 - 7             Jump to view", "Tab / Shift+Tab   Next / previous view",
 			"↑ / ↓ or k / j    Move selection", "Enter            Open or run selected action",
 			"/                Filter the current list", "Esc              Close dialog or clear filter",
 			"F5               Refresh the current view", "?                Toggle help", "q / Ctrl+C       Quit", "",
@@ -268,17 +288,17 @@ func (m *Model) body(height int) []string {
 	switch m.view {
 	case Overview:
 		header = []string{m.data.status.InferenceURL,
-			fmt.Sprintf("%d active requests  •  %d accounts  •  %d keys", m.data.status.ActiveInFlight,
-				m.data.status.AccountsCount, m.data.status.CredentialsCount)}
+			fmt.Sprintf("%d active • %d accounts • %d keys • %d models", m.data.status.ActiveInFlight,
+				m.data.status.AccountsCount, m.data.status.CredentialsCount, m.data.status.ModelsCachedCount)}
 		if m.data.status.LastRouteModel != "" {
 			header = append(header, "Last route: "+m.data.status.LastRouteModel+"  "+m.data.status.LastRouteReason)
 		}
 		empty = "No budget buckets available."
 	case Keys:
 		header = []string{"Accounts and keys"}
-		empty = "No accounts yet. Press n to add an account."
+		empty = "No accounts yet. Press a to quick-add an API key or n to add an account."
 	case Models:
-		header = []string{"Models and routing  •  " + string(m.data.routing.DefaultStrategy)}
+		header = []string{fmt.Sprintf("Models (%d) • %s", len(m.data.models), m.data.routing.DefaultStrategy)}
 		empty = "No cached models. Press r to refresh discovery."
 	case Usage:
 		r := m.data.usage

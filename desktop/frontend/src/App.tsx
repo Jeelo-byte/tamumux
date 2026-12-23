@@ -331,11 +331,24 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
 
         <main id="main" className="content">
           {view === "overview" ? (
-            <OverviewView bridge={bridge} status={status} requests={requests} query={query} onToast={toast} onRefresh={refresh} />
+            <OverviewView
+              bridge={bridge}
+              status={status}
+              requests={requests}
+              accounts={accounts}
+              credentials={credentials}
+              models={models}
+              integrations={integrations}
+              query={query}
+              onToast={toast}
+              onRefresh={refresh}
+              onNavigate={setView}
+            />
           ) : null}
           {view === "accounts" ? (
             <AccountsView
               bridge={bridge}
+              status={status}
               owners={owners}
               buckets={buckets}
               accounts={accounts}
@@ -350,7 +363,15 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
           ) : null}
           {view === "usage" ? <UsageView bridge={bridge} buckets={buckets} onToast={toast} onRefresh={refresh} /> : null}
           {view === "connections" ? (
-            <ConnectionsView bridge={bridge} integrations={integrations} query={query} onToast={toast} onRefresh={refresh} />
+            <ConnectionsView
+              bridge={bridge}
+              integrations={integrations}
+              models={models}
+              status={status}
+              query={query}
+              onToast={toast}
+              onRefresh={refresh}
+            />
           ) : null}
           {view === "activity" ? (
             <ActivityView

@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-func editOpenCode(src fileContents, path string, owned *ownership, plugin string, port int, model string, remove bool) (string, []string, error) {
+func editOpenCode(src fileContents, path string, owned *ownership, plugin string, port int, modelsToAdd []string, remove bool) (string, []string, error) {
 	if !src.exists && remove {
 		return "", nil, nil
 	}
@@ -57,8 +57,10 @@ func editOpenCode(src fileContents, path string, owned *ownership, plugin string
 				}
 			}
 		}
-		if model != "" {
-			models[model] = map[string]any{"name": model}
+		for _, model := range modelsToAdd {
+			if model = strings.TrimSpace(model); model != "" {
+				models[model] = map[string]any{"name": model, "tool_call": true}
+			}
 		}
 		desired := openCodeProvider(port, models)
 		expected := canonical(desired)

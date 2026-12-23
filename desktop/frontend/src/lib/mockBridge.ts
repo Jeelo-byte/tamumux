@@ -742,8 +742,12 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
         if (!i.supported) throw new Error(`control API (409): ${i.limitation ?? "unsupported client"}`);
         const diff = `--- ${i.config_path ?? "config"}\n+++ ${i.config_path ?? "config"}\n+  "tamumux": { "baseURL": "http://127.0.0.1:${state.settings.inference_port}/v1", "apiKey": "{env:TAMUMUX_LOCAL_API_KEY}" }`;
         if (req.dry_run) return { status: i, changed: !i.configured, diff, message: "Preview only — nothing written" };
-        const changed = !i.configured;
+        const changed = !i.configured || (id === "opencode" && !i.plugin_installed);
         i.configured = true;
+        if (id === "opencode") {
+          i.plugin_installed = true;
+          i.plugin_path = i.plugin_path || "~/.config/opencode/plugins/opencode-tamumux";
+        }
         publish("integration", `${i.name} configured`, i);
         return { status: i, changed, diff, backup_path: i.config_path ? i.config_path + ".tamumux.bak" : undefined, message: changed ? "Configured; unrelated settings preserved" : "Already configured (repaired idempotently)" };
       }),

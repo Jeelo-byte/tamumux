@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"github.com/jeelo-byte/tamumux/internal/accounting"
 	"github.com/jeelo-byte/tamumux/internal/api"
 	"github.com/jeelo-byte/tamumux/internal/ipc"
+	"github.com/jeelo-byte/tamumux/internal/store"
 )
 
 var validID = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.@:/+~-]{0,255}$`)
@@ -67,11 +69,11 @@ func (s *Server) TestCredential(ctx context.Context, credID string) (ipc.TestCre
 	var result ipc.TestCredentialResult
 	c, err := s.opts.Store.GetCredential(credID)
 	if err != nil {
-		return result, errors.New("credential not found")
+		return result, fmt.Errorf("credential not found: %w", store.ErrNotFound)
 	}
 	a, err := s.opts.Store.GetAccount(c.AccountID)
 	if err != nil {
-		return result, errors.New("account not found")
+		return result, fmt.Errorf("account not found: %w", store.ErrNotFound)
 	}
 	start := time.Now()
 	list, status, err := s.discover(ctx, a, c)

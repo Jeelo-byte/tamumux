@@ -365,3 +365,105 @@ func TestContinueKeepsSharedLegacyEnvironmentReference(t *testing.T) {
 		t.Fatal(out)
 	}
 }
+
+func TestSelectOpenCodeSkipsBrokenAndUnsupported(t *testing.T) {
+	candidates := openCodeCandidates("darwin", "/Users/demo", func(string) (string, error) {
+		return "/Users/demo/.opencode/bin/opencode", nil
+	}, func(string) string { return "" })
+	if len(candidates) < 2 || candidates[0] != "/Users/demo/.opencode/bin/opencode" || candidates[1] != "/opt/homebrew/bin/opencode" {
+		t.Fatalf("unexpected darwin candidates: %v", candidates)
+	}
+	bin, ver := selectOpenCode(candidates, func(p string) bool {
+		return p == "/Users/demo/.opencode/bin/opencode" || p == "/usr/local/bin/opencode" || p == "/opt/homebrew/bin/opencode"
+	}, func(p string) (string, error) {
+		switch p {
+		case "/Users/demo/.opencode/bin/opencode":
+			return "", fmt.Errorf("signal: killed")
+		case "/usr/local/bin/opencode":
+			return "opencode v1.9.0", nil
+		case "/opt/homebrew/bin/opencode":
+			return "opencode v2.6.7", nil
+		default:
+			return "", fmt.Errorf("unexpected")
+		}
+	})
+	if bin != "/opt/homebrew/bin/opencode" || ver != "v2.6.7" {
+		t.Fatalf("got (%q, %q), want (/opt/homebrew/bin/opencode, v2.6.7)", bin, ver)
+	}
+	// If none are supported, return the first existing candidate.
+	bin, ver = selectOpenCode([]string{"/broken", "/old"}, func(string) bool { return true }, func(p string) (string, error) {
+		if p == "/broken" {
+			return "", fmt.Errorf("killed")
+		}
+		return "opencode v1.5.0", nil
+	})
+	if bin != "/broken" || ver != "" {
+		t.Fatalf("fallback got (%q, %q), want (/broken, \"\")", bin, ver)
+	}
+}
+
+func TestFindPluginCandidatesDarwinHelpers(t *testing.T) {
+	candidates := findPluginCandidates("/opt/homebrew/bin/tamumux", "/Applications/TamuMux.app/Contents/Helpers/tamumux", "darwin")
+	want := filepath.Join("/Applications/TamuMux.app/Contents/Helpers/..", "PlugIns", "opencode-tamumux")
+	found := false
+	for _, c := range candidates {
+		if filepath.Clean(c) == filepath.Clean(want) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected %q in darwin candidates: %v", want, candidates)
+	}
+}
+
+func TestEditOpenCodeMultipleModelsAndServiceEnv(t *testing.T) {
+	m, root := integrationFixture(t)
+	ctx := context.Background()
+	path := filepath.Join(root, "opencode.jsonc")
+	writeFixture(t, path, "{\n  // keep comment\n  \"theme\": \"dark\"\n}\n")
+	req := ipc.IntegrationActionRequest{
+		ConfigPath: path,
+		ModelIDs:   []string{"claude-haiku-4-5", "gpt-4.1"},
+	}
+	first, err := m.Install(ctx, "opencode", req)
+	if err != nil || !first.Changed || !first.Status.Configured || !first.Status.PluginInstalled {
+		t.Fatalf("install multi-model: %+v, %v", first, err)
+	}
+	after := fixtureContents(t, path)
+	for _, s := range []string{"// keep comment", `"claude-haiku-4-5"`, `"gpt-4.1"`, `"tool_call": true`} {
+		if !strings.Contains(after, s) {
+			t.Errorf("missing %q in %s", s, after)
+		}
+	}
+	again, err := m.Install(ctx, "opencode", req)
+	if err != nil || again.Changed || fixtureContents(t, path) != after {
+		t.Fatalf("multi-model not idempotent: %+v, %v", again, err)
+	}
+	removed, err := m.Remove(ctx, "opencode", req)
+	if err != nil || !removed.Changed || removed.Status.Configured || removed.Status.PluginInstalled {
+		t.Fatalf("remove multi-model: %+v, %v", removed, err)
+	}
+	if strings.Contains(fixtureContents(t, path), "tamumux") {
+		t.Fatalf("tamumux remained after remove: %s", fixtureContents(t, path))
+	}
+
+	servicePath := filepath.Join(root, "service.json")
+	writeFixture(t, servicePath, `{"password":"keep-existing-password","env":{"OTHER":"1"}}`)
+	const localKey = "tmx_local_synthetic_test_value_1234"
+	if err := syncOpenCodeServiceEnv(servicePath, localKey); err != nil {
+		t.Fatalf("syncOpenCodeServiceEnv: %v", err)
+	}
+	updated := fixtureContents(t, servicePath)
+	for _, s := range []string{`"password": "keep-existing-password"`, `"OTHER": "1"`, `"` + LocalKeyEnv + `": "` + localKey + `"`} {
+		if !strings.Contains(updated, s) {
+			t.Errorf("missing %q in service.json: %s", s, updated)
+		}
+	}
+	// Malformed service.json must not be overwritten.
+	badPath := filepath.Join(root, "bad-service.json")
+	writeFixture(t, badPath, "{broken")
+	if err := syncOpenCodeServiceEnv(badPath, localKey); err == nil || fixtureContents(t, badPath) != "{broken" {
+		t.Fatalf("malformed service.json should fail unchanged: err=%v content=%q", err, fixtureContents(t, badPath))
+	}
+}

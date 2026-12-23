@@ -694,10 +694,59 @@ func (d *Daemon) controlMux() http.Handler {
 		case "install":
 			var req ipc.IntegrationActionRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
+			if !req.DryRun {
+				if id == "opencode" && req.ModelID == "" && len(req.ModelIDs) == 0 {
+					models, _ := d.gateway.CachedModels()
+					if len(models) == 0 {
+						rctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+						if fresh, ferr := d.gateway.RefreshModels(rctx); ferr == nil {
+							models = fresh
+						}
+						cancel()
+					}
+					for _, m := range models {
+						if m.SupportsChat {
+							req.ModelIDs = append(req.ModelIDs, m.ID)
+						}
+					}
+				} else if id == "continue" && req.ModelID == "" {
+					models, _ := d.gateway.CachedModels()
+					if len(models) == 0 {
+						rctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+						if fresh, ferr := d.gateway.RefreshModels(rctx); ferr == nil {
+							models = fresh
+						}
+						cancel()
+					}
+					for _, m := range models {
+						if m.SupportsChat {
+							req.ModelID = m.ID
+							break
+						}
+					}
+				}
+			}
 			res, err := d.integrations.Install(r.Context(), id, req)
 			if err != nil {
 				writeErr(w, http.StatusBadRequest, err.Error())
 				return
+			}
+			if !req.DryRun && id == "opencode" && res.Status.Configured {
+				var localKey string
+				if req.SyncServiceEnv {
+					localKey, _ = d.vault.Get(localKeyVaultRef)
+				}
+				if note, serr := d.integrations.SyncOpenCodeRuntime(r.Context(), res.Status.ConfigPath, localKey, req.SyncServiceEnv); serr != nil {
+					if res.Message != "" {
+						res.Message += " "
+					}
+					res.Message += "OpenCode runtime sync note: " + api.RedactSecrets(serr.Error(), localKey)
+				} else if note != "" {
+					if res.Message != "" {
+						res.Message += " "
+					}
+					res.Message += api.RedactSecrets(note, localKey)
+				}
 			}
 			d.bus.Publish("integration", "integration configured: "+id, res.Status)
 			writeJSON(w, http.StatusOK, res)

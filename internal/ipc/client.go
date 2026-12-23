@@ -100,15 +100,21 @@ func FindDaemonBinary() (string, error) {
 		}
 	}
 	if exe, err := os.Executable(); err == nil {
-		dir := filepath.Dir(exe)
-		candidate := filepath.Join(dir, name)
-		if _, err := os.Stat(candidate); err == nil {
-			return candidate, nil
+		candidates := []string{exe}
+		if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil && resolved != exe {
+			candidates = append(candidates, resolved)
 		}
-		// macOS .app bundle helper path: Contents/MacOS/tamumuxd
-		alt := filepath.Join(dir, "..", "Helpers", name)
-		if _, err := os.Stat(alt); err == nil {
-			return alt, nil
+		for _, binPath := range candidates {
+			dir := filepath.Dir(binPath)
+			candidate := filepath.Join(dir, name)
+			if _, err := os.Stat(candidate); err == nil {
+				return candidate, nil
+			}
+			// macOS .app bundle helper path: Contents/Helpers/tamumuxd
+			alt := filepath.Join(dir, "..", "Helpers", name)
+			if _, err := os.Stat(alt); err == nil {
+				return alt, nil
+			}
 		}
 	}
 	if p, err := exec.LookPath(name); err == nil {
@@ -391,9 +397,11 @@ func (c *Client) VerifyIntegration(ctx context.Context, id string) (api.Integrat
 }
 
 type IntegrationActionRequest struct {
-	ConfigPath string `json:"config_path,omitempty"`
-	DryRun     bool   `json:"dry_run,omitempty"`
-	ModelID    string `json:"model_id,omitempty"`
+	ConfigPath     string   `json:"config_path,omitempty"`
+	DryRun         bool     `json:"dry_run,omitempty"`
+	ModelID        string   `json:"model_id,omitempty"`
+	ModelIDs       []string `json:"model_ids,omitempty"`
+	SyncServiceEnv bool     `json:"sync_service_env,omitempty"`
 }
 
 type IntegrationActionResult struct {
