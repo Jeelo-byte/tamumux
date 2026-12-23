@@ -34,6 +34,8 @@ type Settings struct {
 	ConnectTimeoutSeconds int      `json:"connect_timeout_seconds"`
 	TTFBTimeoutSeconds    int      `json:"ttfb_timeout_seconds"`
 	IdleTimeoutSeconds    int      `json:"idle_timeout_seconds"`
+	MenuBarEnabled        bool     `json:"menu_bar_enabled"`
+	AtollWidgetEnabled    bool     `json:"atoll_widget_enabled"`
 }
 
 func DefaultSettings() Settings {
@@ -52,6 +54,8 @@ func DefaultSettings() Settings {
 		ConnectTimeoutSeconds: 15,
 		TTFBTimeoutSeconds:    60,
 		IdleTimeoutSeconds:    120,
+		MenuBarEnabled:        true,
+		AtollWidgetEnabled:    false,
 	}
 }
 

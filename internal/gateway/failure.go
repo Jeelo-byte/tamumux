@@ -22,8 +22,15 @@ type failure struct {
 }
 
 func (f failure) send(w http.ResponseWriter) {
+	f.write(w, false)
+}
+func (f failure) write(w http.ResponseWriter, anthropic bool) {
 	if f.retryAfter != "" {
 		w.Header().Set("Retry-After", f.retryAfter)
+	}
+	if anthropic {
+		anthropicProblem(w, f.status, f.msg)
+		return
 	}
 	problem(w, f.status, f.code, f.msg)
 }

@@ -24,6 +24,8 @@ import type {
   ServiceStatus,
   Settings,
   UsageBreakdownRow,
+  UsageDailyRow,
+  UsageQuery,
   UsageReport,
   VersionInfo,
 } from "./types";
@@ -161,7 +163,7 @@ export function defaultFixture(now = Date.now()): MockState {
     stale: false,
     discovered_at: iso(2 * MIN, now),
   });
-  const snapAt = iso(120 * MIN, now);
+  const snapAt = new Date(Math.max(now - 120 * MIN, nextResetAt(now, "America/Chicago", 0, 0).windowStart)).toISOString();
   return {
     running: true,
     connected: true,
@@ -200,7 +202,7 @@ export function defaultFixture(now = Date.now()): MockState {
         snapshots: [],
       },
       {
-        bucket: { ...bucket("bkt-lab", "custom", "Lab pool budget", 50_000_000, "owner-lab"), provider_type: "openai_compatible" },
+        bucket: bucket("bkt-lab", "custom", "Lab pool budget", 50_000_000, "owner-lab"),
         windowSpend: 1_000_000,
         spendSinceSnapshot: 0,
         reserved: 0,
@@ -217,9 +219,6 @@ export function defaultFixture(now = Date.now()): MockState {
         name: "Lab Pool A",
         owner_id: "owner-lab",
         budget_bucket_id: "bkt-lab",
-        provider_type: "openai_compatible",
-        base_url: "https://llm.lab.example.edu",
-        upstream_prefix: "/v1",
         enabled: false,
         priority: 3,
       }),
@@ -269,6 +268,16 @@ export function defaultFixture(now = Date.now()): MockState {
     ],
     integrations: [
       { id: "opencode", name: "OpenCode", detected: true, version: "2.6.7", supported: true, configured: true, config_path: "~/.config/opencode/opencode.jsonc", plugin_installed: true, plugin_path: "~/.config/opencode/plugins/tamumux", self_test_passed: true, client_traffic_seen: true, last_client_traffic_at: iso(3 * MIN, now), supports_streaming: true, supports_tools: true, notes: "Custom @ai-sdk/openai-compatible provider + read-only status plugin" },
+      ...[
+        ["claude-code", "Claude Code", "~/.claude/settings.json", "Set ANTHROPIC_AUTH_TOKEN to the local key before launching Claude Code."],
+        ["codex", "Codex CLI", "~/.codex/config.toml", "Choose a model with Responses API support."],
+        ["zed", "Zed", "~/.config/zed/settings.json", "Sync discovered models with Zed’s AI settings."],
+        ["aider", "Aider", "~/.aider.conf.yml", "Use the local key as OPENAI_API_KEY."],
+        ["roo-code", "Roo Code / Kilo Code", "", "Choose the OpenAI Compatible provider in the extension."],
+      ].map(([id, name, config_path, notes]) => ({
+        id, name, config_path, notes, detected: id !== "aider", supported: true, configured: false,
+        self_test_passed: false, client_traffic_seen: false, supports_streaming: true, supports_tools: true,
+      })),
       { id: "continue", name: "Continue", detected: true, version: "1.2.0", supported: true, configured: false, config_path: "~/.continue/config.yaml", self_test_passed: false, client_traffic_seen: false, supports_streaming: true, supports_tools: true },
       { id: "cline", name: "Cline", detected: false, supported: true, configured: false, self_test_passed: false, client_traffic_seen: false, supports_streaming: true, supports_tools: true, notes: "VS Code extension not found" },
       { id: "generic", name: "Generic OpenAI-compatible", detected: true, supported: true, configured: false, self_test_passed: true, client_traffic_seen: false, supports_streaming: true, supports_tools: true, notes: "Copy the base URL and local key into any OpenAI-compatible client" },
@@ -281,6 +290,8 @@ export function defaultFixture(now = Date.now()): MockState {
       log_retention_days: 30,
       log_max_rows: 50000,
       start_at_login: false,
+      menu_bar_enabled: true,
+      atoll_widget_enabled: false,
       telemetry_enabled: false,
       auto_check_updates: true,
       update_repo: "",
@@ -291,7 +302,7 @@ export function defaultFixture(now = Date.now()): MockState {
       ttfb_timeout_seconds: 60,
       idle_timeout_seconds: 120,
     },
-    version: { version: "2.0.0-dev", commit: "local", build_date: "unknown", channel: "dev", os: "windows", arch: "amd64", go_version: "go1.25", package_manager: "standalone", update_trust_enabled: false },
+    version: { version: "2.0.0-dev", commit: "local", build_date: "unknown", channel: "dev", os: "darwin", arch: "arm64", go_version: "go1.25", package_manager: "standalone", update_trust_enabled: false },
     lastRoute: { reason: "usage_aware: highest remaining fraction (67%)", model: "gpt-5.5", alias: "primary" },
     updateAvailable: true,
     localKey: "tmx_local_MOCKLOCALKEY0000000000000000abcd",
@@ -387,31 +398,131 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
     };
   };
 
-  const status = (): ServiceStatus => ({
-    running: state.running,
-    pid: state.running ? 4242 : 0,
-    started_at: new Date(now() - 3 * 3600_000).toISOString(),
-    uptime_seconds: state.running ? 3 * 3600 : 0,
-    version: state.version.version,
-    profile: "default",
-    inference_url: `http://127.0.0.1:${state.settings.inference_port}/v1`,
-    inference_port: state.settings.inference_port,
-    control_endpoint: "\\\\.\\pipe\\tamumux-control-mock",
-    vault_backend: "windows-credential-manager",
-    active_in_flight: state.buckets.reduce((n, b) => n + b.inFlight, 0),
-    last_route_reason: state.lastRoute.reason,
-    last_route_model: state.lastRoute.model,
-    last_route_alias: state.lastRoute.alias,
-    models_cached_count: state.models.length,
-    models_stale: false,
-    buckets: state.buckets.map(bucketStatus),
-    accounts_count: state.accounts.length,
-    credentials_count: state.credentials.length,
-    active_owner_id: state.policy.active_owner_id,
-    active_strategy: state.policy.default_strategy,
-    fallback_consent: state.policy.fallback_consent,
-    confirmed_client_seen: Object.fromEntries(state.integrations.filter((i) => i.client_traffic_seen && i.last_client_traffic_at).map((i) => [i.id, i.last_client_traffic_at as string])),
-  });
+  // The request feed is a short sample. Generate complete daily totals separately so
+  // dashboard, time series and grouped breakdowns agree across all named ranges.
+  const usage = (query: UsageQuery) => {
+    const t = now();
+    const zone = "America/Chicago";
+    const { windowStart, resetAt } = nextResetAt(t, zone, 0, 0);
+    const day = 86_400_000;
+    const today = new Date(windowStart).toISOString().slice(0, 10);
+    const back = query.range === "month" ? Number(today.slice(-2)) - 1 : query.range === "30d" ? 29 : 0;
+    const from = query.from ? Date.parse(query.from) : nextResetAt(windowStart - back * day + day / 2, zone, 0, 0).windowStart;
+    const to = query.to ? Date.parse(query.to) : resetAt;
+    if (from >= to) throw new Error("Choose an end time after the start time.");
+    const rows: (UsageDailyRow & { account: Account; alias: string; model: string; client: string; unknown: number })[] = [];
+    const daily: UsageDailyRow[] = [];
+    const days = Math.min(365, Math.ceil((windowStart - from) / day));
+    for (let offset = days; offset >= 0; offset--) {
+      const ts = windowStart - offset * day + day / 2;
+      const date = new Date(ts).toISOString().slice(0, 10);
+      const sampleAt = Math.min(ts, t);
+      if (sampleAt < from || sampleAt >= to) continue;
+      const total = { date, requests: 0, failures: 0, input_tokens: 0, output_tokens: 0, known_cost_microusd: 0 };
+      for (const account of state.accounts) {
+        if (account.owner_id !== (query.owner_id || state.policy.active_owner_id)) continue;
+        const hosted = account.id === "acct-hosted";
+        if (!hosted && account.id !== "acct-commercial") continue;
+        const bucket = state.buckets.find((b) => b.bucket.id === account.budget_bucket_id);
+        const factor = offset ? 0.35 + ((offset * (hosted ? 7 : 13)) % 19) / 12 : 1;
+        const row = {
+          date, account, alias: hosted ? "hosted-main" : "primary", model: hosted ? "qwen3-coder" : "gpt-5.5",
+          client: hosted ? "continue" : "opencode", unknown: bucket?.hasUnknown ? 2 : 0,
+          requests: Math.round((hosted ? 46 : 82) * factor),
+          failures: hosted ? 0 : 1,
+          input_tokens: Math.round((hosted ? 48_260 : 92_840) * factor),
+          output_tokens: Math.round((hosted ? 15_100 : 28_120) * factor),
+          known_cost_microusd: Math.round((bucket?.windowSpend ?? 0) * factor),
+        };
+        rows.push(row);
+        total.requests += row.requests;
+        total.failures += row.failures;
+        total.input_tokens += row.input_tokens;
+        total.output_tokens += row.output_tokens;
+        total.known_cost_microusd += row.known_cost_microusd;
+      }
+      if (total.requests) daily.push(total);
+    }
+    const group = (key: (row: typeof rows[number]) => string, label = key) => {
+      const result = new Map<string, UsageBreakdownRow>();
+      for (const row of rows) {
+        const id = key(row);
+        const entry = result.get(id) ?? {
+          key: id, label: label(row), requests: 0, attempts: 0, failures: 0, input_tokens: 0, output_tokens: 0,
+          cached_tokens: 0, reasoning_tokens: 0, known_cost_microusd: 0, unknown_cost_count: 0,
+          estimated_count: 0, measured_count: 0, avg_latency_ms: 980,
+        };
+        entry.requests += row.requests;
+        entry.attempts += row.requests;
+        entry.failures += row.failures;
+        entry.input_tokens += row.input_tokens;
+        entry.output_tokens += row.output_tokens;
+        entry.cached_tokens += Math.floor(row.input_tokens / 4);
+        entry.reasoning_tokens += Math.floor(row.output_tokens / 5);
+        entry.known_cost_microusd += row.known_cost_microusd;
+        entry.unknown_cost_count += row.unknown;
+        entry.measured_count += row.requests;
+        result.set(id, entry);
+      }
+      return [...result.values()];
+    };
+    return { from: new Date(from).toISOString(), to: new Date(to).toISOString(), daily, group };
+  };
+
+  const status = (): ServiceStatus => {
+    const buckets = state.buckets.map(bucketStatus);
+    const { group, daily } = usage({ range: "today" });
+    const today = daily[0];
+    const accounts = group((r) => r.account.id);
+    return {
+      anthropic_url: `http://127.0.0.1:${state.settings.inference_port}`,
+      today_requests: today?.requests ?? 0,
+      today_input_tokens: today?.input_tokens ?? 0,
+      today_output_tokens: today?.output_tokens ?? 0,
+      today_total_tokens: (today?.input_tokens ?? 0) + (today?.output_tokens ?? 0),
+      today_cost_microusd: today?.known_cost_microusd ?? 0,
+      account_summaries: state.accounts.map((account) => {
+        const keys = state.credentials.filter((c) => c.account_id === account.id);
+        const bucket = buckets.find((bs) => bs.bucket.id === account.budget_bucket_id);
+        const row = accounts.find((r) => r.key === account.id);
+        return {
+          account_id: account.id, account_name: account.name, enabled: account.enabled,
+          bucket_id: account.budget_bucket_id, bucket_name: bucket?.bucket.name ?? "Unknown",
+          bucket_key: bucket?.bucket.bucket_key ?? "unknown",
+          keys_total: keys.length, keys_healthy: keys.filter((c) => c.enabled && c.has_secret && c.state === "active").length,
+          requests_today: row?.requests ?? 0, input_tokens_today: row?.input_tokens ?? 0, output_tokens_today: row?.output_tokens ?? 0,
+          total_tokens_today: (row?.input_tokens ?? 0) + (row?.output_tokens ?? 0),
+          known_cost_today_microusd: row?.known_cost_microusd ?? 0, unknown_cost_today_count: row?.unknown_cost_count ?? 0,
+          daily_limit_microusd: bucket?.bucket.daily_limit_microusd ?? 0, projected_remaining_microusd: bucket?.projected_remaining_microusd,
+          remaining_fraction: bucket?.remaining_fraction, reset_at: bucket?.reset_at ?? "", seconds_until_reset: bucket?.seconds_until_reset ?? 0,
+          warning_triggered: !!bucket?.warning_triggered, hard_stopped: !!bucket?.hard_stopped,
+        };
+      }),
+      running: state.running,
+      pid: state.running ? 4242 : 0,
+      started_at: new Date(now() - 3 * 3600_000).toISOString(),
+      uptime_seconds: state.running ? 3 * 3600 : 0,
+      version: state.version.version,
+      profile: "default",
+      inference_url: `http://127.0.0.1:${state.settings.inference_port}/v1`,
+      inference_port: state.settings.inference_port,
+      control_endpoint: "/Users/demo/Library/Application Support/TamuMux/control.sock",
+      vault_backend: "macOS Keychain",
+      active_in_flight: state.buckets.reduce((n, b) => n + b.inFlight, 0),
+      last_route_reason: state.lastRoute.reason,
+      last_route_model: state.lastRoute.model,
+      last_route_alias: state.lastRoute.alias,
+      models_cached_count: state.models.length,
+      models_stale: false,
+      buckets,
+      accounts_count: state.accounts.length,
+      credentials_count: state.credentials.length,
+      active_owner_id: state.policy.active_owner_id,
+      active_strategy: state.policy.default_strategy,
+      fallback_consent: state.policy.fallback_consent,
+      confirmed_client_seen: Object.fromEntries(state.integrations.filter((i) => i.client_traffic_seen && i.last_client_traffic_at).map((i) => [i.id, i.last_client_traffic_at as string])),
+    };
+  };
 
   const findBucket = (id: string) => {
     const b = state.buckets.find((x) => x.bucket.id === id);
@@ -419,31 +530,9 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
     return b;
   };
 
-  const usageRows = (key: (r: RequestRecord) => string): UsageBreakdownRow[] => {
-    const m = new Map<string, UsageBreakdownRow>();
-    for (const r of state.requests) {
-      const k = key(r) || "unknown";
-      const row = m.get(k) ?? { key: k, label: k, requests: 0, attempts: 0, failures: 0, input_tokens: 0, output_tokens: 0, cached_tokens: 0, reasoning_tokens: 0, known_cost_microusd: 0, unknown_cost_count: 0, estimated_count: 0, measured_count: 0, avg_latency_ms: 0 };
-      row.avg_latency_ms = Math.round((row.avg_latency_ms * row.requests + r.latency_ms) / (row.requests + 1));
-      row.requests++;
-      row.attempts++;
-      if (r.status !== "completed") row.failures++;
-      row.input_tokens += 1200;
-      row.output_tokens += 350;
-      row.cached_tokens += 400;
-      row.reasoning_tokens += 50;
-      const priced = state.prices.some((p) => p.model_id === (r.selected_model || r.requested_model));
-      if (priced) row.known_cost_microusd += 5_000;
-      else row.unknown_cost_count++;
-      row.measured_count++;
-      m.set(k, row);
-    }
-    return [...m.values()];
-  };
-
   const methods: AppMethods = {
     GetConnectionState: () => ok({ connected: state.connected && state.running, profile: "default", last_event_at: new Date(now()).toISOString() }),
-    GetDesktopInfo: () => ok({ profile: "default", root_dir: "C:\\Users\\demo\\AppData\\Local\\TamuMux", control_endpoint: "\\\\.\\pipe\\tamumux-control-mock", gui: state.version, daemon_binary: "tamumuxd.exe" }),
+    GetDesktopInfo: () => ok({ profile: "default", root_dir: "/Users/demo/Library/Application Support/TamuMux", control_endpoint: "/Users/demo/Library/Application Support/TamuMux/control.sock", gui: state.version, daemon_binary: "tamumuxd" }),
     GetVersion: () => ok(state.version),
     ShowWindow: () => ok(undefined),
     HideWindow: () => ok(undefined),
@@ -500,9 +589,9 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
         ok: true,
         checked_at: new Date(now()).toISOString(),
         checks: [
-          { name: "Control IPC", status: "pass", detail: "Named pipe reachable with user-only DACL" },
+          { name: "Control IPC", status: "pass", detail: "User-only control socket reachable" },
           { name: "Inference listener", status: "pass", detail: `127.0.0.1:${state.settings.inference_port} bound` },
-          { name: "OS vault", status: "pass", detail: "Windows Credential Manager available" },
+          { name: "OS vault", status: "pass", detail: "macOS Keychain available" },
           { name: "Update trust", status: "warn", detail: "No pinned update public key in this dev build", resolution: "Install an official signed release to enable updates" },
           { name: "Clock / timezone", status: "pass", detail: "America/Chicago tzdata embedded" },
         ],
@@ -677,9 +766,8 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
 
     UsageReport: (q) =>
       needRunning((): UsageReport => {
-        const t = now();
-        const from = q.range === "custom" && q.from ? q.from : new Date(t - (q.range === "today" ? 12 : q.range === "month" ? 21 * 24 : 30 * 24) * 3600_000).toISOString();
-        const byModel = usageRows((r) => r.selected_model || r.requested_model);
+        const { from, to, daily, group } = usage(q);
+        const byModel = group((r) => r.model);
         const tot = byModel.reduce(
           (a, r) => ({ req: a.req + r.requests, att: a.att + r.attempts, fail: a.fail + r.failures, inp: a.inp + r.input_tokens, out: a.out + r.output_tokens, cache: a.cache + r.cached_tokens, reas: a.reas + r.reasoning_tokens, cost: a.cost + r.known_cost_microusd, unk: a.unk + r.unknown_cost_count }),
           { req: 0, att: 0, fail: 0, inp: 0, out: 0, cache: 0, reas: 0, cost: 0, unk: 0 },
@@ -687,7 +775,8 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
         return {
           range: q.range,
           from,
-          to: q.to ?? new Date(t).toISOString(),
+          to,
+          by_day: daily,
           total_requests: tot.req,
           total_attempts: tot.att,
           total_failures: tot.fail,
@@ -697,14 +786,14 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
           reasoning_tokens: tot.reas,
           known_cost_microusd: tot.cost,
           unknown_cost_count: tot.unk,
-          measured_coverage_pct: 66.7,
+          measured_coverage_pct: tot.req ? 100 : 0,
           coverage_label: tot.unk ? "Partial — some models have no known price" : "Complete",
           buckets: state.buckets.map(bucketStatus),
           by_model: byModel,
-          by_alias: usageRows((r) => (r.selected_model === "qwen3-coder" ? "hosted-main" : "primary")),
-          by_account: usageRows((r) => (r.selected_model === "qwen3-coder" ? "TAMU Hosted" : "TAMU Commercial")),
-          by_bucket: usageRows((r) => (r.selected_model === "qwen3-coder" ? "TAMUS Hosted" : "Commercial Cloud")),
-          by_client: usageRows((r) => r.client_name || "unknown"),
+          by_alias: group((r) => r.alias),
+          by_account: group((r) => r.account.id, (r) => r.account.name),
+          by_bucket: group((r) => r.account.budget_bucket_id, (r) => findBucket(r.account.budget_bucket_id).bucket.name),
+          by_client: group((r) => r.client),
         };
       }),
     RecordSnapshot: (s) =>
@@ -722,7 +811,7 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
     ExportUsage: (_q, format) =>
       needRunning(() => {
         if (format !== "csv" && format !== "json") throw new Error(`unsupported export format "${format}"`);
-        return { saved: true, path: `C:\\Users\\demo\\Downloads\\tamumux-usage.${format}`, bytes: 2048, format };
+        return { saved: true, path: `/Users/demo/Downloads/tamumux-usage.${format}`, bytes: 2048, format };
       }),
 
     ListIntegrations: () => needRunning(() => state.integrations),
@@ -740,7 +829,9 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
         const i = state.integrations.find((x) => x.id === id);
         if (!i) throw new Error("control API (404): unknown integration");
         if (!i.supported) throw new Error(`control API (409): ${i.limitation ?? "unsupported client"}`);
-        const diff = `--- ${i.config_path ?? "config"}\n+++ ${i.config_path ?? "config"}\n+  "tamumux": { "baseURL": "http://127.0.0.1:${state.settings.inference_port}/v1", "apiKey": "{env:TAMUMUX_LOCAL_API_KEY}" }`;
+        if (!i.config_path) return { status: i, changed: false, message: i.notes || "Use the local base URL and local key." };
+        const base = `http://127.0.0.1:${state.settings.inference_port}`;
+        const diff = `--- ${i.config_path ?? "config"}\n+++ ${i.config_path ?? "config"}\n+  "tamumux": { "baseURL": "${id === "claude-code" ? base : base + "/v1"}", "apiKey": "{env:TAMUMUX_LOCAL_API_KEY}" }`;
         if (req.dry_run) return { status: i, changed: !i.configured, diff, message: "Preview only — nothing written" };
         const changed = !i.configured || (id === "opencode" && !i.plugin_installed);
         i.configured = true;
@@ -755,6 +846,7 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
       needRunning(() => {
         const i = state.integrations.find((x) => x.id === id);
         if (!i) throw new Error("control API (404): unknown integration");
+        if (!i.config_path) return { status: i, changed: false, message: `Remove the local connection in ${i.name} settings.` };
         i.configured = false;
         i.plugin_installed = false;
         i.self_test_passed = false;
@@ -788,7 +880,7 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
       needRunning(() => {
         if (!req.confirm_data_loss) throw new Error("rollback requires explicit data-loss confirmation");
         publish("update", "rolled back to 1.9.4");
-        return { ok: true, version: "1.9.4", backup_dir: "C:\\Users\\demo\\AppData\\Local\\TamuMux\\backups\\2026-12-22", restart_pending: true, message: "Rolled back; restart pending" };
+        return { ok: true, version: "1.9.4", backup_dir: "/Users/demo/Library/Application Support/TamuMux/backups/2026-12-22", restart_pending: true, message: "Rolled back; restart pending" };
       }),
   };
 
@@ -825,7 +917,9 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
   for (const name of Object.keys(methods) as (keyof AppMethods)[]) {
     const orig = bridge[name] as (...a: unknown[]) => Promise<unknown>;
     (bridge as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
-      calls.push({ method: name, args: clone(args) });
+      const recorded = clone(args);
+      if (name === "UpsertCredential") delete (recorded[0] as { secret?: string }).secret;
+      calls.push({ method: name, args: recorded });
       return orig(...args);
     };
   }

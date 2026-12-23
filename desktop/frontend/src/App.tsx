@@ -16,7 +16,9 @@ import type {
   Settings,
   VersionInfo,
 } from "./lib/types";
-import { ConfirmDialog, Modal, Toasts, type ToastItem } from "./ui";
+import logo from "./assets/icon.svg";
+import { formatTokens, todayTokens } from "./lib/format";
+import { ConfirmDialog, Icon, Modal, Toasts, type ToastItem } from "./ui";
 import { AccountsView } from "./views/Accounts";
 import { ActivityView } from "./views/Activity";
 import { ConnectionsView } from "./views/Connections";
@@ -25,6 +27,8 @@ import { RoutingView } from "./views/Routing";
 import { UsageView } from "./views/Usage";
 
 export type ViewId = "overview" | "accounts" | "routing" | "usage" | "connections" | "activity";
+
+export type Destination = { quickAdd?: boolean; bucketId?: string; search?: string };
 
 const VIEWS: { id: ViewId; label: string; key: string }[] = [
   { id: "overview", label: "Overview", key: "1" },
@@ -62,7 +66,14 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [liveTick, setLiveTick] = useState(0);
+  const [destination, setDestination] = useState<Destination>({});
+  const navigate = useCallback((id: ViewId, target: Destination = {}) => {
+    setQuery(target.search ?? "");
+    setDestination(target);
+    setView(id);
+    const main = document.getElementById("main");
+    if (main) main.scrollTop = 0;
+  }, []);
 
   const [status, setStatus] = useState<ServiceStatus | null>(null);
   const [connection, setConnection] = useState<ConnectionState | null>(null);
@@ -160,7 +171,6 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
 
   useEffect(() => {
     const offEvent = bridge.onEvent(() => {
-      setLiveTick((n) => n + 1);
       void refresh();
     });
     const offConn = bridge.onConnection((st) => {
@@ -171,7 +181,7 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
     const offMenu = bridge.onMenu((action) => {
       if (action.startsWith("nav:")) {
         const id = action.slice(4) as ViewId;
-        if (VIEWS.some((v) => v.id === id)) setView(id);
+        if (VIEWS.some((v) => v.id === id)) navigate(id);
         return;
       }
       if (action === "refresh") void refresh();
@@ -201,11 +211,11 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
           .catch((e) => toast("error", toError(e).message));
       }
       if (action === "run-doctor") {
-        setView("activity");
+        navigate("activity");
         void bridge.RunDoctor().then((r) => toast(r.ok ? "success" : "warning", r.ok ? "Doctor checks passed" : "Doctor found issues"));
       }
       if (action === "check-updates") {
-        setView("activity");
+        navigate("activity");
         void bridge.CheckUpdate().then((r) => toast(r.update_available ? "info" : "success", r.update_available ? `Update ${r.latest_version} available` : "You are up to date"));
       }
     });
@@ -215,17 +225,21 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
       offNotice();
       offMenu();
     };
-  }, [applyTheme, bridge, refresh, theme, toast]);
+  }, [applyTheme, bridge, refresh, theme, toast, navigate]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (e.target === searchRef.current) {
+          setQuery("");
+          searchRef.current?.blur();
+        }
         setHelpOpen(false);
         setKeyConfirm(false);
         setStopQuitConfirm(false);
         return;
       }
-      if (isTypingTarget(e.target) && e.key !== "Escape") return;
+      if (isTypingTarget(e.target) || document.querySelector('[role="dialog"]')) return;
       if (e.key === "?" || (e.key === "/" && e.shiftKey)) {
         e.preventDefault();
         setHelpOpen(true);
@@ -245,12 +259,12 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
       const hit = VIEWS.find((v) => v.key === e.key);
       if (hit && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
-        setView(hit.id);
+        navigate(hit.id);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [refresh, toast]);
+  }, [refresh, toast, navigate]);
 
   const offline = !status?.running || connection?.connected === false;
   const current = VIEWS.find((v) => v.id === view)!;
@@ -272,42 +286,44 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
       </a>
       <aside className="sidebar">
         <div className="brand">
-          <img className="brand-mark" src="./icon.png" alt="" aria-hidden="true" width={32} height={32} />
+          <img className="brand-mark" src={logo} alt="" aria-hidden="true" width={32} height={32} />
           <div>
             <h1>TamuMux</h1>
-            <p>{desktop?.profile ? `profile ${desktop.profile}` : "local gateway"}</p>
+            <p>{desktop?.profile ? `${desktop.profile} profile` : "local gateway"}</p>
           </div>
         </div>
         <nav className="nav" aria-label="Primary">
           {VIEWS.map((v) => (
-            <button key={v.id} type="button" aria-current={view === v.id ? "page" : undefined} onClick={() => setView(v.id)}>
-              <span>{v.label}</span>
-              <kbd>{v.key}</kbd>
+            <button key={v.id} type="button" title={v.label} aria-keyshortcuts={v.key} aria-current={view === v.id ? "page" : undefined} onClick={() => navigate(v.id)}>
+              <Icon name={v.id} /><span>{v.label}</span>
+              <kbd aria-hidden="true" data-key={v.key} />
             </button>
           ))}
         </nav>
-        <p className="muted" style={{ marginTop: "auto", fontSize: 12 }}>
-          Press ? for shortcuts. Closing this window keeps the service running.
-        </p>
+        <div className="sidebar-foot">
+          <div className="gateway-status">
+            <div className="row">
+              <span className={offline ? "offline" : "online"}><i />{loading ? "Loading" : offline ? "Offline" : "Online"}</span>
+              {!offline && <span>{status?.active_in_flight ?? 0} active</span>}
+            </div>
+            <div className="token-count"><Icon name="tokens" size={15} />{offline ? "—" : formatTokens(todayTokens(status))} tokens today</div>
+          </div>
+          <p className="muted">Closing this window keeps the service running.</p>
+        </div>
       </aside>
       <div className="main">
         <header className="topbar">
           <h2>{current.label}</h2>
-          <input
-            ref={searchRef}
-            className="search"
-            type="search"
-            placeholder="Search this view (/)"
-            aria-label="Search this view"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-          <button type="button" onClick={() => applyTheme(theme === "dark" ? "light" : "dark")} aria-label="Toggle dark and light theme">
-            {theme === "dark" ? "Light theme" : "Dark theme"}
+          <div className="search">
+            <Icon name="search" size={16} />
+            <input ref={searchRef} type="search" placeholder="Search this view" aria-label="Search this view"
+              value={query} onChange={(e) => setQuery(e.target.value)} />
+            {!query && <kbd>/</kbd>}
+          </div>
+          <button type="button" className="icon-button" onClick={() => applyTheme(theme === "dark" ? "light" : "dark")} aria-label="Toggle dark and light theme" title="Toggle theme">
+            <Icon name={theme === "dark" ? "sun" : "moon"} />
           </button>
-          <button type="button" onClick={() => setHelpOpen(true)} aria-label="Keyboard shortcuts">
-            ?
-          </button>
+          <button type="button" className="icon-button" onClick={() => setHelpOpen(true)} aria-label="Keyboard shortcuts" title="Keyboard shortcuts"><Icon name="help" /></button>
         </header>
 
         {demo || bridge.kind === "mock" ? (
@@ -316,7 +332,7 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
           </div>
         ) : null}
 
-        {offline ? (
+        {offline && !loading ? (
           <div className="banner warn" role="alert">
             <div>
               <strong>Service offline.</strong> {connection?.error || error || "tamumuxd is not running. IDE clients on 127.0.0.1 cannot connect."}
@@ -329,8 +345,8 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
 
         {loading ? <div className="content muted">Loading TamuMux…</div> : null}
 
-        <main id="main" className="content">
-          {view === "overview" ? (
+        <main id="main" className="content" tabIndex={-1}>
+          {view === "overview" && !loading ? (
             <OverviewView
               bridge={bridge}
               status={status}
@@ -342,11 +358,15 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
               query={query}
               onToast={toast}
               onRefresh={refresh}
-              onNavigate={setView}
+              buckets={buckets}
+              onCopyKey={() => setKeyConfirm(true)}
+              onNavigate={navigate}
             />
           ) : null}
           {view === "accounts" ? (
             <AccountsView
+              quickAdd={destination.quickAdd}
+              onCopyKey={() => setKeyConfirm(true)}
               bridge={bridge}
               status={status}
               owners={owners}
@@ -359,11 +379,12 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
             />
           ) : null}
           {view === "routing" ? (
-            <RoutingView bridge={bridge} policy={policy} accounts={accounts} buckets={buckets} models={models} onToast={toast} onRefresh={refresh} />
+            <RoutingView query={query} bridge={bridge} policy={policy} accounts={accounts} buckets={buckets} models={models} onToast={toast} onRefresh={refresh} />
           ) : null}
-          {view === "usage" ? <UsageView bridge={bridge} buckets={buckets} onToast={toast} onRefresh={refresh} /> : null}
+          {view === "usage" ? <UsageView search={query} initialBucketId={destination.bucketId} bridge={bridge} buckets={buckets} onToast={toast} onRefresh={refresh} /> : null}
           {view === "connections" ? (
             <ConnectionsView
+              onCopyKey={() => setKeyConfirm(true)}
               bridge={bridge}
               integrations={integrations}
               models={models}
@@ -380,7 +401,6 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
               settings={settings}
               version={version}
               query={query}
-              liveTick={liveTick}
               onToast={toast}
               onRefresh={refresh}
             />
@@ -427,7 +447,7 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
               .catch((e) => toast("error", toError(e).message));
           }}
         >
-          <p>Copying the local key is a deliberate action. The full secret is placed on the clipboard and never rendered in this window.</p>
+          <p>Copying the local key is a deliberate action. Anyone with this key can send requests through your gateway. The full key goes to the OS clipboard and never appears here.</p>
         </ConfirmDialog>
       ) : null}
 

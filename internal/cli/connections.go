@@ -20,7 +20,7 @@ func (a *app) integration(group string, args []string) error {
 		id = "opencode"
 		op, args, err = subcommand(group, args, "install", "status", "remove", "demo")
 	} else {
-		id, args, err = subcommand(group, args, "opencode", "continue", "cline", "generic", "cursor")
+		id, args, err = subcommand(group, args, integrations.ClientIDs()...)
 	}
 	if err != nil {
 		return err
@@ -59,16 +59,7 @@ func (a *app) integration(group string, args []string) error {
 		return a.emit(result, fmt.Sprintf("OpenCode %s streamed a synthetic response and completed a local read tool round trip.", result.Version))
 	}
 	if verify {
-		status, err := m.Verify(a.ctx, id)
-		if req.ConfigPath != "" {
-			custom, customErr := m.Status(a.ctx, id, req.ConfigPath)
-			if customErr != nil {
-				return customErr
-			}
-			custom.SelfTestPassed, custom.ClientTrafficSeen, custom.LastClientTrafficAt =
-				status.SelfTestPassed, status.ClientTrafficSeen, status.LastClientTrafficAt
-			status = custom
-		}
+		status, err := m.VerifyConfig(a.ctx, id, req.ConfigPath)
 		if controlErr := a.control(err, api.ExitRouteFailed); controlErr != nil {
 			_ = a.emit(status, integrationStatusText(status))
 			return controlErr
@@ -81,9 +72,7 @@ func (a *app) integration(group string, args []string) error {
 			return err
 		}
 		if current, err := a.client.Status(a.ctx); err == nil {
-			if ts, ok := current.ConfirmedClientSeen[id]; ok {
-				s.ClientTrafficSeen, s.LastClientTrafficAt = true, &ts
-			}
+			integrations.ObserveTraffic(&s, current.ConfirmedClientSeen)
 		}
 		return a.emit(s, integrationStatusText(s))
 	}
@@ -103,14 +92,9 @@ func (a *app) integration(group string, args []string) error {
 	if req.DryRun {
 		req.SyncServiceEnv = false
 	}
-	if !remove && online && req.ModelID == "" && id == "continue" {
+	if !remove && online && req.ModelID == "" && integrations.FileBacked(id) {
 		if models, err := a.client.ListModels(a.ctx, false); err == nil {
-			for _, model := range models {
-				if model.SupportsChat {
-					req.ModelID = model.ID
-					break
-				}
-			}
+			integrations.FillModelSelection(id, &req, models)
 		}
 	}
 	if !req.DryRun && !a.machine {
@@ -142,6 +126,30 @@ func (a *app) integration(group string, args []string) error {
 		}
 	}
 	return a.emit(result, strings.TrimSpace(message))
+}
+
+func (a *app) connections(args []string) error {
+	if len(args) > 0 && args[0] == "list" {
+		args = args[1:]
+	}
+	if _, err := parse(options("connections"), args, 0, ""); err != nil {
+		return err
+	}
+	list, err := a.client.ListIntegrations(a.ctx)
+	if err != nil {
+		list = integrations.NewManager(a.paths).List(a.ctx)
+	}
+	if status, err := a.client.Status(a.ctx); err == nil {
+		for i := range list {
+			integrations.ObserveTraffic(&list[i], status.ConfirmedClientSeen)
+		}
+	}
+	lines := make([]string, 0, len(list))
+	for _, item := range list {
+		lines = append(lines, fmt.Sprintf("%-12s %s  detected=%t configured=%t traffic=%t",
+			item.ID, item.Name, item.Detected, item.Configured, item.ClientTrafficSeen))
+	}
+	return a.emit(list, strings.Join(lines, "\n"))
 }
 
 func integrationStatusText(s api.IntegrationStatus) string {

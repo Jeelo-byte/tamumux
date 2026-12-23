@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import axe from "axe-core";
 import { afterEach, describe, expect, it } from "vitest";
@@ -18,7 +18,7 @@ afterEach(() => {
 
 async function ready() {
   await screen.findByRole("heading", { name: "Overview" });
-  await screen.findByText("Commercial Cloud");
+  await screen.findByRole("heading", { name: "Commercial Cloud" });
 }
 
 describe("TamuMux desktop parity", () => {
@@ -54,6 +54,24 @@ describe("TamuMux desktop parity", () => {
     expect(document.body.textContent).toMatch(/tmx_local_••••••••/);
   });
 
+  it("cancels key copy from account and connection actions without invoking the bridge", async () => {
+    const user = userEvent.setup();
+    const { bridge } = mount();
+    await ready();
+    for (const key of ["2", "5"]) {
+      await user.keyboard(key);
+      const button = screen.getAllByRole("button", { name: "Copy Local Key" })[0];
+      await user.click(button);
+      const dialog = screen.getByRole("dialog", { name: "Copy local key?" });
+      await user.tab({ shift: true });
+      expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
+      await user.keyboard("{Escape}");
+      expect(button).toHaveFocus();
+    }
+    expect(bridge.calls.some((call) => call.method === "GetLocalKey")).toBe(false);
+    expect(bridge.clipboard).toEqual([]);
+  });
+
   it("shows the offline banner and starts the service in one click", async () => {
     const user = userEvent.setup();
     const bridge = createMockBridge();
@@ -62,7 +80,7 @@ describe("TamuMux desktop parity", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(/offline/i);
     await user.click(screen.getAllByRole("button", { name: "Start Service" })[0]);
     await waitFor(() => expect(bridge.state.running).toBe(true));
-    await screen.findByText("Commercial Cloud");
+    await screen.findByRole("heading", { name: "Commercial Cloud" });
   });
 
   it("navigates all six views with keys 1-6, search, help, escape, and refresh", async () => {
@@ -158,6 +176,7 @@ describe("TamuMux desktop parity", () => {
     await user.click(screen.getByRole("button", { name: "30d" }));
     await user.click(screen.getByRole("button", { name: "Export sanitized CSV" }));
     await waitFor(() => expect(bridge.calls.some((c) => c.method === "ExportUsage" && c.args[1] === "csv")).toBe(true));
+    await user.type(screen.getByLabelText("Official remaining $"), "14.00");
     await user.click(screen.getByRole("button", { name: "Record snapshot" }));
     await waitFor(() => expect(bridge.calls.some((c) => c.method === "RecordSnapshot")).toBe(true));
   });
@@ -231,12 +250,11 @@ describe("TamuMux desktop parity", () => {
     expect(screen.getAllByText(/2\.0\.1/).length).toBeGreaterThan(0);
   });
 
-  it("has no serious axe violations on the overview shell", async () => {
+  it("has no axe violations on the overview shell", async () => {
     const { container } = mount();
     await ready();
     const results = await axe.run(container, { rules: { "color-contrast": { enabled: false } } });
-    const serious = results.violations.filter((v) => v.impact === "serious" || v.impact === "critical");
-    expect(serious, serious.map((v) => `${v.id}: ${v.help}`).join("\n")).toEqual([]);
+    expect(results.violations.map((v) => v.id)).toEqual([]);
   });
 
   it("supports Quick Add API Key preset flow without exposing secrets in DOM", async () => {
@@ -261,6 +279,7 @@ describe("TamuMux desktop parity", () => {
     expect(await screen.findByText("quick-key")).toBeInTheDocument();
     expect(document.body.textContent).not.toContain(secret);
     expect(screen.getByTestId("local-gateway-key")).toBeInTheDocument();
+    expect(JSON.stringify(bridge.calls)).not.toContain(secret);
   });
 
   it("provides Quick Setup shortcuts on Overview", async () => {
@@ -316,7 +335,151 @@ describe("TamuMux desktop parity", () => {
     );
 
     const results = await axe.run(container, { rules: { "color-contrast": { enabled: false } } });
-    const serious = results.violations.filter((v) => v.impact === "serious" || v.impact === "critical");
-    expect(serious, serious.map((v) => `${v.id}: ${v.help}`).join("\n")).toEqual([]);
+    expect(results.violations.map((v) => v.id)).toEqual([]);
+  });
+
+  it("shows live totals and health for every account, including paused accounts", async () => {
+    const { bridge } = mount();
+    await ready();
+    expect(screen.getByText("184,320")).toBeInTheDocument();
+    expect(screen.getByText("184.3k tokens today")).toBeInTheDocument();
+    expect(screen.getByText("3 accounts · 4 keys")).toBeInTheDocument();
+    expect(screen.getByText("$5.60")).toBeInTheDocument();
+    for (const account of bridge.state.accounts) {
+      expect(screen.getByTestId("account-" + account.id)).toHaveTextContent(account.name);
+    }
+    const commercial = screen.getByTestId("account-acct-commercial");
+    expect(commercial).toHaveTextContent("1/2 healthy keys");
+    expect(commercial).toHaveTextContent("120,960");
+    expect(commercial).toHaveTextContent("$13.40 projected left");
+    expect(screen.getByTestId("account-acct-lab")).toHaveTextContent("Paused");
+    act(() => {
+      bridge.addSpend("bkt-commercial", 500_000);
+      bridge.emit({ type: "request" });
+    });
+    expect(await screen.findByText("$6.10")).toBeInTheDocument();
+    expect(commercial).toHaveTextContent("$2.85");
+    expect(commercial).toHaveTextContent("$12.90 projected left");
+  });
+
+  it("supports missing summaries, totals and Anthropic URL without duplicating shared costs", async () => {
+    const bridge = createMockBridge();
+    const get = bridge.GetStatus;
+    bridge.GetStatus = async () => ({ ...await get(), account_summaries: [], today_total_tokens: undefined, anthropic_url: "" });
+    bridge.state.settings.inference_port = 4200;
+    mount(bridge);
+    await ready();
+    expect(screen.getByText("184,320")).toBeInTheDocument();
+    expect(screen.getByText("http://127.0.0.1:4200")).toBeInTheDocument();
+    const account = screen.getByTestId("account-acct-commercial");
+    expect(account).toHaveTextContent("1/2 healthy keys");
+    expect(account).toHaveTextContent("Account usage unavailable");
+    expect(account).not.toHaveTextContent("$2.35");
+    expect(account).toHaveTextContent("$13.40 projected left");
+  });
+
+  it("copies only the Anthropic base URL and opens the requested snapshot bucket or quick-add form", async () => {
+    const user = userEvent.setup();
+    const { bridge } = mount();
+    await ready();
+    await user.click(screen.getByRole("button", { name: "Copy Anthropic URL" }));
+    expect(await navigator.clipboard.readText()).toBe("http://127.0.0.1:4000");
+    expect(bridge.calls.some((call) => call.method === "GetLocalKey")).toBe(false);
+    await user.click(within(screen.getByTestId("account-acct-hosted")).getByRole("button", { name: "Record snapshot" }));
+    expect(screen.getByLabelText("Budget bucket")).toHaveValue("bkt-hosted");
+    expect(screen.getByLabelText("Official remaining $")).toHaveFocus();
+    await user.click(screen.getByRole("button", { name: "Overview" }));
+    await user.click(screen.getByRole("button", { name: "Quick Add Key" }));
+    const dialog = screen.getByRole("dialog", { name: "Quick Add API Key" });
+    expect(dialog).not.toHaveTextContent(/OpenAI-compatible provider/i);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("exposes daily chart values through native range inputs and renders account and model shares", async () => {
+    const user = userEvent.setup();
+    const { bridge } = mount();
+    await ready();
+    await user.keyboard("4");
+    expect(await screen.findByRole("img", { name: "Daily spend" })).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "Daily token volume" })).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: /TAMU Commercial · 42%/ })).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: /qwen3-coder · 58%/ })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "30d" }));
+    const slider = await screen.findByRole("slider", { name: "Explore daily spend" });
+    expect(slider).toHaveAttribute("max", "29");
+    slider.focus();
+    const before = slider.getAttribute("aria-valuetext");
+    // jsdom does not implement native range keyboard increments.
+    fireEvent.change(slider, { target: { value: "28" } });
+    expect(slider.getAttribute("aria-valuetext")).not.toBe(before);
+    await user.click(screen.getByRole("button", { name: "Export sanitized JSON" }));
+    expect(bridge.calls.some((c) => c.method === "ExportUsage" && c.args[1] === "json")).toBe(true);
+  });
+
+  it("previews Claude Code without installing and supports the full integration catalog", async () => {
+    const user = userEvent.setup();
+    const { bridge } = mount();
+    await ready();
+    await user.keyboard("5");
+    for (const id of ["opencode", "claude-code", "codex", "zed", "aider", "roo-code", "continue", "cline", "generic", "cursor"]) {
+      expect(screen.getByTestId("client-" + id)).toBeInTheDocument();
+    }
+    const claude = within(screen.getByTestId("client-claude-code"));
+    expect(claude.getByText(/Anthropic Messages/)).toHaveTextContent("/v1/messages");
+    await user.click(claude.getByRole("button", { name: "Preview diff" }));
+    const preview = await screen.findByRole("dialog", { name: "Claude Code config preview" });
+    expect(preview).toHaveTextContent("http://127.0.0.1:4000");
+    expect(preview).not.toHaveTextContent(bridge.state.localKey);
+    expect(bridge.calls.filter((c) => c.method === "InstallIntegration").map((c) => c.args))
+      .toEqual([["claude-code", expect.objectContaining({ dry_run: true })]]);
+    await user.keyboard("{Escape}");
+    await user.click(claude.getByRole("button", { name: "Set up" }));
+    expect(await claude.findByText("Configured")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await user.click(claude.getByRole("button", { name: "Disconnect" }));
+    await waitFor(() => expect(claude.queryByText("Configured")).not.toBeInTheDocument());
+  });
+
+  it("persists both live usage preferences across incoming activity", async () => {
+    const user = userEvent.setup();
+    const { bridge } = mount();
+    await ready();
+    await user.keyboard("6");
+    const menu = screen.getByRole("switch", { name: "Menu Bar Live Usage" });
+    const atoll = screen.getByRole("switch", { name: "Atoll Dynamic Island Live Activity" });
+    expect(menu).toBeChecked();
+    expect(atoll).not.toBeChecked();
+    await user.click(menu);
+    await user.click(atoll);
+    act(() => bridge.emit({ type: "request" }));
+    await user.click(screen.getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(bridge.state.settings).toMatchObject({
+      menu_bar_enabled: false, atoll_widget_enabled: true, telemetry_enabled: false,
+    }));
+    expect(bridge.calls.some((c) => c.method === "UpdateSettings")).toBe(true);
+  });
+
+  it("disables Atoll on other platforms", async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    bridge.state.version.os = "windows";
+    mount(bridge);
+    await ready();
+    await user.keyboard("6");
+    expect(screen.getByRole("switch", { name: "Atoll Dynamic Island Live Activity" })).toBeDisabled();
+  });
+
+  it.each(["2", "3", "4", "6"])("has no axe violations in view %s", async (key) => {
+    const user = userEvent.setup();
+    const { container } = mount();
+    await ready();
+    await user.keyboard(key);
+    if (key === "4") {
+      await user.click(screen.getByRole("button", { name: "30d" }));
+      await screen.findByRole("slider", { name: "Explore daily spend" });
+    }
+    const results = await axe.run(container, { rules: { "color-contrast": { enabled: false } } });
+    expect(results.violations.map((v) => v.id)).toEqual([]);
   });
 });

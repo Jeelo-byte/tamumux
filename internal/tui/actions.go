@@ -65,9 +65,22 @@ func (m *Model) action(key string) tea.Cmd {
 				key, err := client.LocalKey(m.ctx)
 				return actionResult{detail: key, err: err}
 			})
-		case "b", "enter":
-			if b, ok := selected.payload.(api.BucketStatus); ok {
-				m.manualSnapshot(b.Bucket)
+		case "enter":
+			if selected.detail != "" {
+				m.detail, m.detailOffset = selected.detail, 0
+				m.overviewDetail = selected.id
+			}
+		case "b":
+			switch item := selected.payload.(type) {
+			case api.BucketStatus:
+				m.manualSnapshot(item.Bucket)
+			case api.AccountUsageSummary:
+				for _, bucket := range m.data.status.Buckets {
+					if bucket.Bucket.ID == item.BucketID {
+						m.manualSnapshot(bucket.Bucket)
+						break
+					}
+				}
 			}
 		}
 	case Keys:
@@ -106,6 +119,10 @@ func (m *Model) action(key string) tea.Cmd {
 
 func (m *Model) quickAddKey(selected row) {
 	client := m.client
+	if account, ok := selected.payload.(api.AccountUsageSummary); ok {
+		m.keyForm(account.AccountID, nil)
+		return
+	}
 	if len(m.data.accounts) > 0 {
 		accountID := m.data.accounts[0].ID
 		switch item := selected.payload.(type) {
@@ -115,6 +132,10 @@ func (m *Model) quickAddKey(selected row) {
 			accountID = item.AccountID
 		}
 		m.keyForm(accountID, nil)
+		return
+	}
+	if summaries := m.data.status.AccountSummaries; len(summaries) > 0 {
+		m.keyForm(summaries[0].AccountID, nil)
 		return
 	}
 	defaultBucket := "commercial_cloud"
@@ -604,64 +625,60 @@ func (m *Model) modelAction(key string, selected row) tea.Cmd {
 
 func (m *Model) integrationAction(key string, item api.IntegrationStatus) tea.Cmd {
 	client, ctx := m.client, m.ctx
+	fileBacked := integrations.FileBacked(item.ID)
+	snippet := integrations.Snippet(item.ID, m.data.status.InferencePort, "")
+	install := func(req ipc.IntegrationActionRequest) tea.Cmd {
+		return func() tea.Msg {
+			r, err := client.InstallIntegration(ctx, item.ID, req)
+			if err != nil {
+				return actionResult{err: err}
+			}
+			var detail string
+			if req.DryRun || strings.TrimSpace(r.Diff) != "" || strings.ContainsRune(r.Message, '\n') {
+				detail = strings.TrimSpace(r.Message + "\n" + r.Diff)
+			}
+			message, _, _ := strings.Cut(r.Message, "\n")
+			return actionResult{message: message, detail: detail}
+		}
+	}
 	switch key {
 	case "enter", "v":
+		if key == "enter" && !fileBacked {
+			return details(item.Name + "\n" + snippet)
+		}
 		return m.do(func() tea.Msg {
 			r, err := client.VerifyIntegration(ctx, item.ID)
 			if err != nil {
 				return actionResult{err: err}
 			}
-			return actionResult{detail: integrationDetails(r)}
+			detail := integrationDetails(r)
+			if !fileBacked {
+				detail += "\n\n" + snippet
+			}
+			return actionResult{detail: detail}
 		})
-	case "i":
-		if item.ID != "opencode" && item.ID != "continue" {
-			return details(integrations.Snippet(item.ID, m.data.status.InferencePort, ""))
+	case "i", "p":
+		if !fileBacked {
+			return details(item.Name + "\n" + snippet)
 		}
-		req := ipc.IntegrationActionRequest{SyncServiceEnv: item.ID == "opencode"}
-		return m.do(func() tea.Msg {
-			r, err := client.InstallIntegration(ctx, item.ID, req)
-			if err != nil {
-				return actionResult{err: err}
-			}
-			detail := ""
-			if strings.TrimSpace(r.Diff) != "" {
-				detail = strings.TrimSpace(r.Message + "\n" + r.Diff)
-			}
-			return actionResult{message: r.Message, detail: detail}
-		})
-	case "p":
-		if item.ID != "opencode" && item.ID != "continue" {
-			return details(integrations.Snippet(item.ID, m.data.status.InferencePort, ""))
-		}
-		return m.do(func() tea.Msg {
-			r, err := client.InstallIntegration(ctx, item.ID, ipc.IntegrationActionRequest{DryRun: true})
-			if err != nil {
-				return actionResult{err: err}
-			}
-			return actionResult{detail: strings.TrimSpace(r.Message + "\n" + r.Diff)}
-		})
+		req := ipc.IntegrationActionRequest{DryRun: key == "p", SyncServiceEnv: key == "i" && item.ID == "opencode"}
+		integrations.FillModelSelection(item.ID, &req, m.data.models)
+		return m.do(install(req))
 	case "c":
-		if item.ID != "opencode" && item.ID != "continue" {
-			return details(integrations.Snippet(item.ID, m.data.status.InferencePort, ""))
+		if !fileBacked {
+			return details(item.Name + "\n" + snippet)
 		}
 		m.form = &form{title: "Configure " + item.Name, fields: []field{{label: "Model ID (see Models view)"}},
 			submit: func(values []string) (tea.Cmd, error) {
 				if err := valueRequired(values[0], "Model ID"); err != nil {
 					return nil, err
 				}
-				return func() tea.Msg {
-					r, err := client.InstallIntegration(ctx, item.ID, ipc.IntegrationActionRequest{
-						ModelID:        values[0],
-						SyncServiceEnv: item.ID == "opencode",
-					})
-					detail := ""
-					if strings.TrimSpace(r.Diff) != "" {
-						detail = strings.TrimSpace(r.Message + "\n" + r.Diff)
-					}
-					return actionResult{message: r.Message, detail: detail, err: err}
-				}, nil
+				return install(ipc.IntegrationActionRequest{ModelID: values[0], SyncServiceEnv: item.ID == "opencode"}), nil
 			}}
 	case "d":
+		if !fileBacked {
+			return details("Remove the local connection in " + item.Name + " settings.")
+		}
 		m.confirm("Disconnect "+item.Name+"?", "TamuMux will remove configuration entries it installed.",
 			func() tea.Msg {
 				r, err := client.RemoveIntegration(ctx, item.ID, ipc.IntegrationActionRequest{})

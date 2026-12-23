@@ -86,6 +86,67 @@ func TestDashboardFitsMonochrome80x24(t *testing.T) {
 	}
 }
 
+func TestOverviewLiveUsageAndRowDetails(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	m := offlineModel(t)
+	m.offline = false
+	reset := time.Now().Add(90 * time.Minute)
+	remaining := int64(750000)
+	m.data.status = api.ServiceStatus{
+		InferenceURL: "http://127.0.0.1:4000/v1", AnthropicURL: "http://127.0.0.1:4000",
+		ActiveInFlight: 1, AccountsCount: 1, CredentialsCount: 2,
+		TodayRequests: 3, TodayInputTokens: 42, TodayOutputTokens: 8, TodayTotalTokens: 50, TodayCostMicroUSD: 250000,
+		Buckets: []api.BucketStatus{
+			{Bucket: api.BudgetBucket{ID: "cloud", Name: "Commercial Cloud", DailyLimitMicroUSD: 1000000},
+				LocalSpendWindowMicroUSD: 250000, ProjectedRemainingMicroUSD: &remaining, ResetAt: reset},
+			{Bucket: api.BudgetBucket{ID: "hosted", Name: "TAMUS Hosted", DailyLimitMicroUSD: 1000000}, ResetAt: reset},
+		},
+		AccountSummaries: []api.AccountUsageSummary{{
+			AccountID: "acct_a", AccountName: "Research", BucketID: "cloud", BucketName: "Commercial Cloud",
+			Enabled: false, KeysTotal: 2, KeysHealthy: 1, RequestsToday: 3, InputTokensToday: 42, OutputTokensToday: 8,
+			TotalTokensToday: 50, KnownCostTodayMicroUSD: 250000, DailyLimitMicroUSD: 1000000, ResetAt: reset,
+		}},
+	}
+	for _, want := range []string{
+		"OpenAI: http://127.0.0.1:4000/v1", "Anthropic: http://127.0.0.1:4000",
+		"1 in flight · 1 accounts · 2 keys", "Tokens today: 42 in · 8 out · 50 total",
+		"Cost: $0.25 · Requests: 3", "Commercial Cloud  [###-------]", "TAMUS Hosted",
+		"Projected remaining: $0.75", "[PAUSED] Research  1/2 keys", "3 req · 50 tokens · $0.25 / $1.00",
+	} {
+		if got := m.View(); !strings.Contains(got, want) {
+			t.Errorf("missing %q in dashboard:\n%s", want, got)
+		}
+	}
+	press(m, tea.KeyEnter)
+	if got := m.View(); !strings.Contains(got, "Budget window spend: $0.25 / $1.00") ||
+		!strings.Contains(got, "Today's requests: 3") || m.form != nil {
+		t.Fatal(got)
+	}
+	press(m, tea.KeyEsc)
+	textKey(m, "b")
+	if m.form == nil {
+		t.Fatal("budget snapshot shortcut stopped working")
+	}
+	press(m, tea.KeyEsc)
+	m.selection = 2
+	press(m, tea.KeyEnter)
+	if got := m.View(); !strings.Contains(got, "Account ID: acct_a") ||
+		!strings.Contains(got, "Tokens today: 42 in · 8 out · 50 total") || !strings.Contains(got, "Resets in") {
+		t.Fatal(got)
+	}
+	m.data.status.AccountSummaries[0].OutputTokensToday++
+	m.data.status.AccountSummaries[0].TotalTokensToday++
+	if got := m.View(); !strings.Contains(got, "Tokens today: 42 in · 9 out · 51 total") {
+		t.Fatal(got)
+	}
+	press(m, tea.KeyEsc)
+	m.data.status.AccountSummaries = nil
+	m.data.accounts = []api.Account{{ID: "legacy", Name: "Legacy account", Enabled: true, BudgetBucketID: "cloud"}}
+	if got := m.View(); !strings.Contains(got, "[ACTIVE] Legacy account") || !strings.Contains(got, "unavailable") {
+		t.Fatal(got)
+	}
+}
+
 func TestKeyboardNavigationSearchHelpQuit(t *testing.T) {
 	m := offlineModel(t)
 	m.offline = false
@@ -202,7 +263,9 @@ func TestIPCEventRefreshReadsNewStateWithoutRestart(t *testing.T) {
 	var state atomic.Int64
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /control/v1/status", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(api.ServiceStatus{Running: true, Profile: paths.Profile, AccountsCount: int(state.Load())})
+		count := state.Load()
+		_ = json.NewEncoder(w).Encode(api.ServiceStatus{Running: true, Profile: paths.Profile, AccountsCount: int(count),
+			TodayInputTokens: 16 * count, TodayOutputTokens: 4 * count, TodayTotalTokens: 20 * count})
 	})
 	mux.HandleFunc("GET /control/v1/events", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -250,7 +313,8 @@ func TestIPCEventRefreshReadsNewStateWithoutRestart(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("authenticated IPC event was not delivered")
 	}
-	if m.data.status.AccountsCount != 2 || !strings.Contains(m.View(), "2 accounts") {
+	if m.data.status.AccountsCount != 2 || !strings.Contains(m.View(), "2 accounts") ||
+		!strings.Contains(m.View(), "Tokens today: 32 in · 8 out · 40 total") {
 		t.Fatal("updated state did not appear in the existing model")
 	}
 	cancel()
@@ -429,5 +493,72 @@ func TestNumberKeysQuickAddOneClickAndModels(t *testing.T) {
 	_, _ = m.Update(cmd())
 	if gotPrice.ModelID != "gpt-4.1" || gotPrice.InputMicroUSDPerMTok != 1000000 || gotPrice.OutputMicroUSDPerMTok != 2000000 {
 		t.Fatalf("unexpected price saved: %+v", gotPrice)
+	}
+}
+
+func TestNewIntegrationKeyboardActions(t *testing.T) {
+	type call struct {
+		id, action string
+		req        ipc.IntegrationActionRequest
+	}
+	calls := make(chan call, 20)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /control/v1/integrations/{id}/{action}", func(w http.ResponseWriter, r *http.Request) {
+		id, action := r.PathValue("id"), r.PathValue("action")
+		var req ipc.IntegrationActionRequest
+		if action != "verify" {
+			_ = json.NewDecoder(r.Body).Decode(&req)
+		}
+		calls <- call{id, action, req}
+		state := api.IntegrationStatus{ID: id, Name: id, SelfTestPassed: true}
+		if action == "verify" {
+			_ = json.NewEncoder(w).Encode(state)
+		} else {
+			_ = json.NewEncoder(w).Encode(ipc.IntegrationActionResult{Status: state, Message: "Configured."})
+		}
+	})
+	paths := setupMockControl(t, mux)
+	m := New(context.Background(), ipc.NewClient(paths))
+	m.offline, m.view = false, Integrations
+	m.data.status.InferencePort = 4000
+	m.data.models = []api.ModelInfo{{ID: "test-model", SupportsChat: true, SupportsResponses: true}}
+	for _, id := range []string{"claude-code", "codex", "zed", "aider"} {
+		for _, key := range []string{"i", "p", "v", "d"} {
+			m.data.clients = []api.IntegrationStatus{{ID: id, Name: id, Supported: true}}
+			cmd := textKey(m, key)
+			if key == "d" {
+				if m.dialog == nil || cmd != nil {
+					t.Fatalf("disconnect %s did not show confirmation", id)
+				}
+				cmd = textKey(m, "y")
+			}
+			if cmd == nil {
+				t.Fatalf("%s did not run for %s", key, id)
+			}
+			result := cmd().(actionResult)
+			if result.err != nil {
+				t.Fatal(result.err)
+			}
+			want := "install"
+			if key == "v" {
+				want = "verify"
+			} else if key == "d" {
+				want = "remove"
+			}
+			select {
+			case c := <-calls:
+				if c.id != id || c.action != want || c.req.DryRun != (key == "p") {
+					t.Fatalf("%s for %s sent %+v", key, id, c)
+				}
+			default:
+				t.Fatalf("%s did not reach IPC for %s", key, id)
+			}
+			m.busy = false
+		}
+	}
+	m.data.clients = []api.IntegrationStatus{{ID: "roo-code", Name: "Roo Code / Kilo Code", Supported: true}}
+	cmd := press(m, tea.KeyEnter)
+	if cmd == nil || !strings.Contains(cmd().(actionResult).detail, "OpenAI Compatible") {
+		t.Fatal("Roo Code setup details are unavailable")
 	}
 }

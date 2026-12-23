@@ -1,8 +1,10 @@
 package store
 
 import (
+	"database/sql"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -140,6 +142,60 @@ func (s *Store) QueryUsage(q api.UsageQuery, now time.Time) (api.UsageReport, er
 		}
 		*g.dst = rows
 	}
+
+	// Build chronological daily trend series in the bucket's reset timezone.
+	loc, locErr := time.LoadLocation(clock.ResetTimezone)
+	if locErr != nil || loc == nil {
+		loc = time.UTC
+	}
+	dayRows, err := s.db.Query(`SELECT a.finished_at, COALESCE(NULLIF(a.request_id,''),a.id), a.status, a.input_tokens, a.output_tokens, COALESCE(a.cost,0)`+where.String(), args...)
+	if err != nil {
+		return rep, fmt.Errorf("usage daily breakdown: %w", err)
+	}
+	defer dayRows.Close()
+	type dayAccum struct {
+		row  api.UsageDailyRow
+		reqs map[string]struct{}
+	}
+	byDay := map[string]*dayAccum{}
+	for dayRows.Next() {
+		var finNS sql.NullInt64
+		var reqID, status string
+		var inTok, outTok, cost int64
+		if err := dayRows.Scan(&finNS, &reqID, &status, &inTok, &outTok, &cost); err != nil {
+			return rep, fmt.Errorf("usage daily scan: %w", err)
+		}
+		if !finNS.Valid || finNS.Int64 == 0 {
+			continue
+		}
+		day := time.Unix(0, finNS.Int64).In(loc).Format("2006-01-02")
+		acc := byDay[day]
+		if acc == nil {
+			acc = &dayAccum{
+				row:  api.UsageDailyRow{Date: day},
+				reqs: map[string]struct{}{},
+			}
+			byDay[day] = acc
+		}
+		if _, seen := acc.reqs[reqID]; !seen {
+			acc.reqs[reqID] = struct{}{}
+			acc.row.Requests++
+		}
+		if status == "failed" || status == "rejected" || status == "uncertain" {
+			acc.row.Failures++
+		}
+		acc.row.InputTokens += inTok
+		acc.row.OutputTokens += outTok
+		acc.row.KnownCostMicroUSD += cost
+	}
+	if err := dayRows.Err(); err != nil {
+		return rep, fmt.Errorf("usage daily rows: %w", err)
+	}
+	rep.ByDay = make([]api.UsageDailyRow, 0, len(byDay))
+	for _, acc := range byDay {
+		rep.ByDay = append(rep.ByDay, acc.row)
+	}
+	sort.Slice(rep.ByDay, func(i, j int) bool { return rep.ByDay[i].Date < rep.ByDay[j].Date })
 
 	buckets, err := s.ListBuckets()
 	if err != nil {

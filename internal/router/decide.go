@@ -858,7 +858,7 @@ func resolveModel(a api.Account, requested string) (model string, explicit, ok b
 
 func missingCapability(a api.Account, req RouteRequest) string {
 	switch strings.TrimPrefix(strings.TrimPrefix(req.Endpoint, "/"), "v1/") {
-	case "", "chat", "chat/completions":
+	case "", "chat", "chat/completions", "messages":
 	case "responses":
 		if !a.SupportsResponses {
 			return CodeUnsupportedResponses

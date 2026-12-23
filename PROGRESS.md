@@ -49,23 +49,25 @@
 | Upgrade, signature failure, interrupted download, failed migration rollback | **PASS** | `internal/updater` + `cmd/tamumux-updater` (28 tests) |
 | Privacy (canary secrets, prompt text, raw 422 inputs absent from logs/DB/WAL/exports/diagnostics) | **PASS** | `cmd/tamumuxd/daemon_test.go`, `internal/gateway/ledger_test.go`, `internal/integrations` diff redaction test |
 
-## 5. Remaining User-Authorized Verification Commands
+## 5. v2.2.0 Upgrade, Verification & Agent Contribution Record
 
-1. **Native macOS arm64 build, tests, `.dmg`/`.pkg`, and GUI screenshot (on `MacBook Pro` after pushing to remote or copying commit)**:
-   ```bash
-   git clone <repo-url> /tmp/tamumux-mac && cd /tmp/tamumux-mac
-   go test -race -count=1 ./internal/... ./cmd/...
-   (cd plugins/opencode-tamumux && npm run build && npm test)
-   (cd desktop/frontend && npm ci && npm run build && npm test)
-   VERSION=2.0.0-dev CHANNEL=dev bash packaging/macos/build-macos.sh
-   # Launch isolated profile & capture screenshot:
-   TAMUMUX_HOME=/tmp/tamumux-mac-qa TAMUMUX_VAULT=file open -n dist/macos-arm64/TamuMux.app --args --profile mac-gui
-   sleep 4 && screencapture -x /tmp/tamumux-mac-gui.png
-   ```
-2. **Native Linux Desktop GUI binary & AppImage (on Ubuntu with sudo/CI)**:
-   ```bash
-   sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
-   bash packaging/linux/build-linux.sh
-   ```
-3. **Production Signed Release**: Configure `RELEASE_ED25519_PRIVATE_KEY` and `UPDATE_PUBLIC_KEY_HEX` in the protected GitHub `release` environment (see `docs/RELEASE.md`), then push a signed tag `v2.0.0`.
-4. **Opt-in Live TAMU Smoke Test**: Follow `docs/QUICKSTART.md` (starts with read-only `GET /openai/models` discovery).
+### v2.2.0 Delegation Log (No Fast Mode, No Opus, TAMU-Only Scope)
+
+| Track | Provider / Model | Owned Scope | Verification Results |
+|---|---|---|---|
+| Lead | Antigravity (`Gemini Neon`) | Shared `api.ServiceStatus` / `UsageReport.ByDay` / `config.Settings` contracts, `cmd/tamumuxd`, `internal/widgets/` (AtollRPC Live Activity + summary), native macOS `NSStatusItem` menu bar (`desktop/tray_darwin.m` + `desktop/tray_darwin.go`), router `/v1/messages` fix + regression test, live updater & E2E verification, docs & release | 16/16 Go test packages `-race` PASS, native macOS `.app`/`.dmg`/`.pkg` built & `codesign --verify --deep --strict` PASS |
+| Track 1 (GUI Redesign) | Codex (`gpt-6.3-astra`, `reasoningEffort=high`) | `desktop/frontend/src/**` — dashboard-first fluid redesign, live token counters, account-by-account cards, SVG usage charts (`UsageCharts.tsx`), new connections UI, Menu Bar & Atoll toggles | `npm run build` clean, 28/28 Vitest tests PASS, 0 axe violations across all 6 views, dark & light themes, and 3 viewports |
+| Track 2 (Anthropic Gateway) | Cursor (`grok-4.7`, `fastMode=false`, `reasoning_effort=high`) | `internal/gateway/` — `POST /v1/messages`, `x-api-key` + Bearer auth, streaming/non-streaming translation, tool use/results, Anthropic error envelopes | `go test -race ./internal/gateway/...` PASS + live E2E streaming & non-streaming against `mocktamu` PASS |
+| Track 3 (Integrations & TUI) | Codex (`gpt-6.2-sol`, `reasoningEffort=high`) | `internal/integrations/`, `internal/tui/`, `internal/cli/` — one-click Claude Code, Codex CLI, Zed, Aider, Roo Code/Kilo Code + TUI live token counter & unified account dashboard | `go test -race ./internal/integrations/... ./internal/tui/... ./internal/cli/...` PASS + live CLI install/disconnect E2E PASS |
+| Track 4 (Distribution) | Cursor (`composer-2.5`, `fastMode=false`) | `packaging/**`, `.github/workflows/release.yml` — real Linux `.AppImage` via pinned `appimagetool 1.9.1`, Homebrew Cask (`packaging/homebrew/tamumux.rb`), WinGet 1.6 manifests (`packaging/winget/`) | `bash -n`, `ruby -c`, and YAML validation PASS |
+
+### v2.2.0 Live & Native Verification Evidence
+- **Real GitHub Release `v2.1.0` Ed25519 Signature Check**: Downloaded `release-manifest.json` from `v2.1.0` and verified via compiled `tamumux` + `tamumuxd` pinned to the production `UPDATE_PUBLIC_KEY_HEX` (`2.0.0 -> 2.1.0 TamuMux-2.1.0-macos-arm64-cli.tar.gz`). *(Note: unauthenticated GitHub Release fetches require the repository to be public; private repos return 404 to unauthenticated HTTP clients.)*
+- **Live E2E Binary Upgrade & Rollback**: Executed a full signed binary upgrade (`2.1.0` → `2.2.0`) with detached `tamumux-updater` swap, verified upgraded version `2.2.0`, then ran `tamumux update rollback --confirm-data-loss` and verified restoration to `2.1.0`.
+- **Live Anthropic `/v1/messages` + Dashboard + Integrations + Real OpenCode Demo**: Verified non-streaming and SSE streaming `/v1/messages` with `x-api-key`, live `today_total_tokens` & `account_summaries` in `tamumux status --json`, isolated `connect`/`disconnect` for `claude-code`, `codex`, `zed`, and `aider`, and `tamumux opencode demo --json` (`streamed=true, tool_round_trip=true, completion_requests=3`).
+- **Native macOS arm64 Build**: Built `dist/TamuMux-2.2.0-dev-macos-arm64.dmg` (16 MB), `.pkg` (14 MB), and CLI tarball with native Cocoa `NSStatusItem` menu bar (`codesign --verify --deep --strict` PASS).
+
+## 6. Remaining Optional Maintenance Notes
+
+1. **Public GitHub Visibility for Unauthenticated Auto-Updates**: While `Jeelo-byte/tamumux` is private, unauthenticated `https://github.com/Jeelo-byte/tamumux/releases/latest/download/release-manifest.json` requests return HTTP 404. Making the repository public enables direct GitHub Releases auto-updates and Homebrew/WinGet URL fetches immediately.
+2. **Code Signing (Out of Scope / Deferred)**: macOS builds remain ad-hoc signed (with `Applications` DMG symlink and one-time `xattr -dr com.apple.quarantine` guidance) and Windows builds remain unsigned per maintainer preference.

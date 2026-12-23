@@ -284,6 +284,39 @@ export interface UsageBreakdownRow {
   avg_latency_ms: number;
 }
 
+export interface UsageDailyRow {
+  date: string;
+  requests: number;
+  failures: number;
+  input_tokens: number;
+  output_tokens: number;
+  known_cost_microusd: number;
+}
+
+export interface AccountUsageSummary {
+  account_id: string;
+  account_name: string;
+  bucket_id: string;
+  bucket_name: string;
+  bucket_key: BucketKey;
+  enabled: boolean;
+  keys_total: number;
+  keys_healthy: number;
+  requests_today: number;
+  input_tokens_today: number;
+  output_tokens_today: number;
+  total_tokens_today: number;
+  known_cost_today_microusd: number;
+  unknown_cost_today_count: number;
+  daily_limit_microusd: number;
+  projected_remaining_microusd?: number | null;
+  remaining_fraction?: number | null;
+  reset_at: ISODate;
+  seconds_until_reset: number;
+  warning_triggered: boolean;
+  hard_stopped: boolean;
+}
+
 export interface UsageReport {
   range: string;
   from: ISODate;
@@ -305,6 +338,7 @@ export interface UsageReport {
   by_account?: UsageBreakdownRow[] | null;
   by_bucket?: UsageBreakdownRow[] | null;
   by_client?: UsageBreakdownRow[] | null;
+  by_day?: UsageDailyRow[] | null;
 }
 
 export interface ServiceStatus {
@@ -315,6 +349,7 @@ export interface ServiceStatus {
   version: string;
   profile: string;
   inference_url: string;
+  anthropic_url?: string;
   inference_port: number;
   control_endpoint: string;
   vault_backend: string;
@@ -331,6 +366,12 @@ export interface ServiceStatus {
   active_strategy: RoutingStrategy | "";
   fallback_consent: boolean;
   confirmed_client_seen?: Record<string, ISODate> | null;
+  today_requests?: number;
+  today_input_tokens?: number;
+  today_output_tokens?: number;
+  today_total_tokens?: number;
+  today_cost_microusd?: number;
+  account_summaries?: AccountUsageSummary[] | null;
 }
 
 export interface ControlEvent {
@@ -442,6 +483,8 @@ export interface Settings {
   connect_timeout_seconds: number;
   ttfb_timeout_seconds: number;
   idle_timeout_seconds: number;
+  menu_bar_enabled?: boolean;
+  atoll_widget_enabled?: boolean;
 }
 
 export interface VersionInfo {

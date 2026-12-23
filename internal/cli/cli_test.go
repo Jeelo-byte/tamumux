@@ -66,6 +66,32 @@ func TestCLIValidationAndOfflineJSON(t *testing.T) {
 	}
 }
 
+func TestNewConnectionCommands(t *testing.T) {
+	t.Setenv("TAMUMUX_HOME", t.TempDir())
+	for _, command := range []string{"connections", "connect", "disconnect"} {
+		code, out, stderr := invoke(t, "", command, "--help")
+		if code != api.ExitOK || stderr != "" {
+			t.Fatalf("%s: %d %s", command, code, stderr)
+		}
+		for _, id := range []string{"claude-code", "codex", "zed", "aider", "roo-code"} {
+			if !strings.Contains(out, id) {
+				t.Errorf("%s help omits %s", command, id)
+			}
+		}
+	}
+	code, out, stderr := invoke(t, "", "connections", "--json")
+	isJSONResult(t, code, out, stderr)
+	var list []api.IntegrationStatus
+	if err := json.Unmarshal([]byte(out), &list); err != nil || len(list) != 10 {
+		t.Fatalf("connections list: %q %v", out, err)
+	}
+	code, out, stderr = invoke(t, "", "connect", "roo-code", "--model", "test-model")
+	if code != api.ExitOK || stderr != "" || !strings.Contains(out, "OpenAI Compatible") ||
+		!strings.Contains(out, "127.0.0.1:4000/v1") || !strings.Contains(out, "test-model") {
+		t.Fatalf("Roo Code setup: %d %s %s", code, out, stderr)
+	}
+}
+
 func testControl(t *testing.T, handler http.Handler) {
 	t.Helper()
 	t.Setenv("TAMUMUX_HOME", t.TempDir())

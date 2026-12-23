@@ -3,13 +3,13 @@
 ## Option 1: Desktop GUI Setup (No Terminal Required)
 
 1. Install TamuMux using the native package for your OS:
-   - **Windows x64**: Run `TamuMux-Setup-<version>-windows-amd64.exe` (per-user install to `%LOCALAPPDATA%\Programs\TamuMux`, Start Menu shortcuts, optional user PATH and login startup).
-   - **macOS arm64**: Open `TamuMux-<version>-macos-arm64.dmg` (drag `TamuMux.app` to Applications) or run `TamuMux-<version>-macos-arm64.pkg`.
-   - **Linux x64**: Install `tamumux_<version>_amd64.deb` (`sudo apt install ./tamumux_*.deb`) or run the AppImage / CLI archive.
-2. Launch **TamuMux** from Start Menu / Applications. It starts the shared `tamumuxd` background service on demand.
+   - **Windows x64**: Run `TamuMux-Setup-<version>-windows-amd64.exe` (per-user install to `%LOCALAPPDATA%\Programs\TamuMux`, Start Menu shortcuts, optional user PATH and login startup), extract the portable `.zip`, or use the generated WinGet manifests in `packaging/winget/` / release assets.
+   - **macOS arm64**: Open `TamuMux-<version>-macos-arm64.dmg` (drag `TamuMux.app` to Applications), install via the generated Homebrew Cask (`tamumux.rb`), or run `TamuMux-<version>-macos-arm64.pkg`. For ad-hoc signed builds downloaded in a browser, run `xattr -dr com.apple.quarantine /Applications/TamuMux.app` once before opening.
+   - **Linux x64**: Install `tamumux_<version>_amd64.deb` (`sudo apt install ./tamumux_*.deb`), execute `TamuMux-<version>-linux-amd64.AppImage` (`chmod +x`), or extract the headless CLI archive.
+2. Launch **TamuMux** from Start Menu / Applications. It starts the shared `tamumuxd` background service on demand (and displays live usage & remaining budget in the macOS top menu bar; optionally enable **Atoll Dynamic Island Live Activity** under Settings if you run [Atoll](https://github.com/Ebullioscopic/Atoll)).
 3. Open **Accounts & Keys** (`2`), add your authorized TAMU account (`https://chat-api.tamu.ai`, prefix `/openai`) and paste your personal API key (saved exclusively to your OS credential vault). Click **Test** to verify via `GET /openai/models`.
-4. Open **Overview** (`1`) to copy the local URL (`http://127.0.0.1:4000/v1`) and local bearer key (separately, with confirmation warning).
-5. Open **Connections** (`5`), select **OpenCode** (or Continue / Cline / Generic), click **Connect**, and click **Verify**.
+4. Open **Overview** (`1`) to monitor live tokens, account-by-account usage & reset countdowns, and copy the OpenAI URL (`http://127.0.0.1:4000/v1`), Anthropic URL (`http://127.0.0.1:4000`), or local bearer key (with explicit confirmation).
+5. Open **Connections** (`5`), choose **OpenCode**, **Claude Code**, **Codex CLI**, **Zed**, **Aider**, **Continue**, **Cline**, **Roo Code**, or **Generic**, preview the redacted diff, click **Setup**, and click **Verify**.
 6. Closing the desktop window leaves `tamumuxd` running cleanly in the background.
 
 ---
@@ -40,11 +40,14 @@ tamumux limits snapshot commercial_cloud 14000000 --note "Your AI Usage check"
 # 6. Copy your stable local key (deliberate warning shown)
 tamumux keys local-copy
 
-# 7. Connect OpenCode (safe JSONC-preserving merge + read-only plugin)
-tamumux opencode install
-tamumux opencode status
+# 7. Connect your IDE / CLI (safe comment-preserving merges)
+tamumux opencode install       # OpenCode + read-only plugin
+tamumux connect claude-code    # Claude Code via Anthropic /v1/messages
+tamumux connect codex          # Codex CLI via ~/.codex/config.toml
+tamumux connect zed            # Zed via ~/.config/zed/settings.json
+tamumux connect aider          # Aider via ~/.aider.conf.yml
 
-# 8. Or open the interactive 7-view keyboard TUI at any time
+# 8. Or open the interactive 7-view keyboard TUI (with live token dashboard) at any time
 tamumux
 ```
 
@@ -72,13 +75,29 @@ export OPENAI_API_KEY="$(tamumux keys local-copy)"
 curl -sS "$OPENAI_BASE_URL/models" \
   -H "Authorization: Bearer $OPENAI_API_KEY"
 
-# Stream a chat completion
+# Stream a chat completion (OpenAI-compatible)
 curl -sS -N "$OPENAI_BASE_URL/chat/completions" \
   -H "Authorization: Bearer $OPENAI_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "protected.gpt-4.1",
     "stream": true,
+    "messages": [{"role": "user", "content": "Reply with one word: ready"}]
+  }'
+```
+
+## Anthropic Messages API Example (Claude Code & Anthropic SDKs)
+
+```bash
+export ANTHROPIC_BASE_URL="http://127.0.0.1:4000"
+export ANTHROPIC_AUTH_TOKEN="$(tamumux keys local-copy)"
+
+curl -sS "$ANTHROPIC_BASE_URL/v1/messages" \
+  -H "x-api-key: $ANTHROPIC_AUTH_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "claude-haiku-4-5",
+    "max_tokens": 64,
     "messages": [{"role": "user", "content": "Reply with one word: ready"}]
   }'
 ```

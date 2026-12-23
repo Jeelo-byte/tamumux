@@ -369,6 +369,52 @@ func (d *Daemon) buildStatus(ctx context.Context) api.ServiceStatus {
 	policy, _ := d.store.GetRoutingPolicy()
 	models, stale := d.gateway.CachedModels()
 	lastReason, lastModel, lastAlias := d.gateway.LastRoute()
+	today, _ := d.store.QueryUsage(api.UsageQuery{Range: "today", OwnerID: policy.ActiveOwnerID}, time.Now().UTC())
+
+	bucketByID := make(map[string]api.BucketStatus, len(buckets))
+	for _, b := range buckets {
+		bucketByID[b.Bucket.ID] = b
+	}
+	usageByAccount := make(map[string]api.UsageBreakdownRow, len(today.ByAccount))
+	for _, row := range today.ByAccount {
+		usageByAccount[row.Key] = row
+	}
+	keysTotal := map[string]int{}
+	keysHealthy := map[string]int{}
+	for _, c := range creds {
+		keysTotal[c.AccountID]++
+		if c.Enabled && c.HasSecret && c.State == api.CredStateActive {
+			keysHealthy[c.AccountID]++
+		}
+	}
+	summaries := make([]api.AccountUsageSummary, 0, len(accounts))
+	for _, acc := range accounts {
+		bs := bucketByID[acc.BudgetBucketID]
+		ur := usageByAccount[acc.ID]
+		summaries = append(summaries, api.AccountUsageSummary{
+			AccountID:                  acc.ID,
+			AccountName:                acc.Name,
+			BucketID:                   acc.BudgetBucketID,
+			BucketName:                 bs.Bucket.Name,
+			BucketKey:                  bs.Bucket.BucketKey,
+			Enabled:                    acc.Enabled,
+			KeysTotal:                  keysTotal[acc.ID],
+			KeysHealthy:                keysHealthy[acc.ID],
+			RequestsToday:              ur.Requests,
+			InputTokensToday:           ur.InputTokens,
+			OutputTokensToday:          ur.OutputTokens,
+			TotalTokensToday:           ur.InputTokens + ur.OutputTokens,
+			KnownCostTodayMicroUSD:     ur.KnownCostMicroUSD,
+			UnknownCostTodayCount:      ur.UnknownCostCount,
+			DailyLimitMicroUSD:         bs.Bucket.DailyLimitMicroUSD,
+			ProjectedRemainingMicroUSD: bs.ProjectedRemainingMicroUSD,
+			RemainingFraction:          bs.RemainingFraction,
+			ResetAt:                    bs.ResetAt,
+			SecondsUntilReset:          bs.SecondsUntilReset,
+			WarningTriggered:           bs.WarningTriggered,
+			HardStopped:                bs.HardStopped,
+		})
+	}
 
 	return api.ServiceStatus{
 		Running:             true,
@@ -378,6 +424,7 @@ func (d *Daemon) buildStatus(ctx context.Context) api.ServiceStatus {
 		Version:             version.Version,
 		Profile:             d.paths.Profile,
 		InferenceURL:        fmt.Sprintf("http://127.0.0.1:%d/v1", port),
+		AnthropicURL:        fmt.Sprintf("http://127.0.0.1:%d", port),
 		InferencePort:       port,
 		ControlEndpoint:     d.paths.ControlSocket,
 		VaultBackend:        d.vault.BackendName(),
@@ -394,6 +441,12 @@ func (d *Daemon) buildStatus(ctx context.Context) api.ServiceStatus {
 		ActiveStrategy:      policy.DefaultStrategy,
 		FallbackConsent:     policy.FallbackConsent,
 		ConfirmedClientSeen: d.gateway.ConfirmedClients(),
+		TodayRequests:       today.TotalRequests,
+		TodayInputTokens:    today.InputTokens,
+		TodayOutputTokens:   today.OutputTokens,
+		TodayTotalTokens:    today.InputTokens + today.OutputTokens,
+		TodayCostMicroUSD:   today.KnownCostMicroUSD,
+		AccountSummaries:    summaries,
 	}
 }
 

@@ -120,10 +120,20 @@ jobs:
         run: |
           (cd plugins/opencode-tamumux && npm run build)
           (cd desktop/frontend && npm ci && npm run build)
+      - name: Install appimagetool
+        run: |
+          set -euo pipefail
+          APPIMAGE_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
+          APPIMAGE_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+          curl -fsSL -o "${RUNNER_TEMP}/appimagetool-x86_64.AppImage" "$APPIMAGE_URL"
+          echo "${APPIMAGE_SHA256}  ${RUNNER_TEMP}/appimagetool-x86_64.AppImage" | sha256sum -c -
+          chmod +x "${RUNNER_TEMP}/appimagetool-x86_64.AppImage"
       - name: Build Linux artifacts
         env:
           UPDATE_REPO: ${{ github.repository }}
           UPDATE_PUBLIC_KEY_HEX: ${{ vars.UPDATE_PUBLIC_KEY_HEX }}
+          APPIMAGETOOL: ${{ runner.temp }}/appimagetool-x86_64.AppImage
+          APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           if [ -z "${UPDATE_REPO}" ]; then
@@ -132,6 +142,10 @@ jobs:
           fi
           chmod +x packaging/linux/build-linux.sh
           VERSION="$VERSION" CHANNEL=stable UPDATE_REPO="$UPDATE_REPO" UPDATE_PUBLIC_KEY_HEX="${UPDATE_PUBLIC_KEY_HEX:-}" packaging/linux/build-linux.sh
+          if [ ! -f "dist/TamuMux-${VERSION}-linux-amd64.AppImage" ]; then
+            echo "Expected AppImage was not produced" >&2
+            exit 1
+          fi
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -236,6 +250,23 @@ jobs:
           PY
           TAMUMUX_RELEASE_ED25519_PRIVATE_KEY="${RELEASE_ED25519_PRIVATE_KEY}" \
             "${RUNNER_TEMP}/tamumux-updater" --sign-manifest dist/release-manifest.json --out dist/release-manifest.json
+      - name: Generate Homebrew Cask and WinGet manifests
+        if: steps.gate.outputs.configured == 'true'
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          REPO="${{ github.repository }}"
+          DMG="dist/TamuMux-${VERSION}-macos-arm64.dmg"
+          SETUP="dist/TamuMux-Setup-${VERSION}-windows-amd64.exe"
+          if [ ! -f "$DMG" ]; then echo "missing $DMG" >&2; exit 1; fi
+          if [ ! -f "$SETUP" ]; then echo "missing $SETUP" >&2; exit 1; fi
+          DMG_SHA256="$(sha256sum "$DMG" | awk '{print $1}')"
+          SETUP_SHA256="$(sha256sum "$SETUP" | awk '{print $1}')"
+          chmod +x packaging/homebrew/generate-cask.sh packaging/winget/generate-manifests.sh
+          REPO="$REPO" OUT="dist/tamumux.rb" packaging/homebrew/generate-cask.sh "$VERSION" "$DMG_SHA256"
+          REPO="$REPO" OUT_DIR="${RUNNER_TEMP}/winget-manifests" packaging/winget/generate-manifests.sh "$VERSION" "$SETUP_SHA256"
+          cp "${RUNNER_TEMP}/winget-manifests-${VERSION}.tar.gz" "dist/"
+          ls -la dist/tamumux.rb "dist/winget-manifests-${VERSION}.tar.gz"
       - name: Generate SHA256SUMS.txt
         if: steps.gate.outputs.configured == 'true'
         run: |
@@ -252,21 +283,29 @@ jobs:
           cat > "${RUNNER_TEMP}/release-notes.md" <<EOF
           ## TamuMux ${VERSION}
 
-          Per-user local TAMU gateway, CLI, TUI, and desktop app for Windows (amd64), macOS (arm64), and Linux (amd64).
+          Per-user local Texas A&M (\`chat-api.tamu.ai\`) AI gateway, desktop app, keyboard TUI, and CLI for Windows (amd64), macOS (arm64), and Linux (amd64).
+
+          ### Highlights
+          - **Anthropic Messages API (\`/v1/messages\`)** alongside OpenAI (\`/v1/models\`, \`/v1/chat/completions\`, \`/v1/responses\`) with \`x-api-key\` / Bearer auth, streaming SSE, tool calls, and shared budget accounting.
+          - **Unified Dashboard & Fluid UI Redesign (GUI + TUI)**: Live token counts, overall daily spend, budget gauges with reset countdowns, **account-by-account usage & limit cards**, and accessible SVG daily trend charts.
+          - **One-Click IDE & CLI Connections**: OpenCode (+ read-only plugin), Claude Code, Codex CLI, Zed, Aider, Continue, Cline, Roo Code / Kilo Code, and Generic clients.
+          - **macOS Menu Bar & Atoll Dynamic Island**: Native macOS menu bar live usage indicator and optional AtollRPC (\`ws://127.0.0.1:9020\`) Live Activity integration.
+          - **Expanded Distribution**: Real Linux \`.AppImage\`, generated Homebrew Cask (\`tamumux.rb\`), and WinGet 1.6 manifests (\`winget-manifests-${VERSION#v}.tar.gz\`).
 
           ### Install
-          - **Windows (amd64):** Run \`TamuMux-Setup-${VERSION#v}-windows-amd64.exe\` (or extract the portable \`.zip\`). If Windows SmartScreen warns about an unrecognized publisher, click **More info → Run anyway**.
-          - **macOS (arm64):** Open \`TamuMux-${VERSION#v}-macos-arm64.dmg\` and drag **TamuMux** into **Applications** (or install the \`.pkg\`). Because macOS builds are currently ad-hoc signed rather than Apple-notarized, clear the browser quarantine flag before first launch:
+          - **Windows (amd64):** Run \`TamuMux-Setup-${VERSION#v}-windows-amd64.exe\` (or extract the portable \`.zip\`). If Windows SmartScreen warns about an unrecognized publisher, click **More info → Run anyway**. WinGet manifests are attached in \`winget-manifests-${VERSION#v}.tar.gz\`.
+          - **macOS (arm64):** Open \`TamuMux-${VERSION#v}-macos-arm64.dmg\` and drag **TamuMux** into **Applications** (or install the \`.pkg\` or attached Homebrew Cask \`tamumux.rb\`). Because macOS builds are ad-hoc signed rather than Apple-notarized, clear the browser quarantine flag once before first launch:
             \`\`\`bash
             xattr -dr com.apple.quarantine /Applications/TamuMux.app
             open /Applications/TamuMux.app
             \`\`\`
             *(Or open it once, then allow it under **System Settings → Privacy & Security → Open Anyway**.)*
-          - **Linux (amd64):** Install \`tamumux_${VERSION#v}_amd64.deb\`, or extract the AppDir / headless CLI \`.tar.gz\`.
+          - **Linux (amd64):** Install \`tamumux_${VERSION#v}_amd64.deb\`, run \`TamuMux-${VERSION#v}-linux-amd64.AppImage\` (\`chmod +x\` and execute), or use the headless CLI \`.tar.gz\`.
 
           ### Verification
           - Signed release manifest: \`release-manifest.json\`
           - Checksums: verify \`SHA256SUMS.txt\` before installing.
+          - Full changelog: \`CHANGELOG.md\`
           - Repository: ${GITHUB_REPOSITORY}
           EOF
           gh release create "$VERSION" dist/* \

@@ -11,7 +11,8 @@ import (
 const previewRedacted = `"[REDACTED]"`
 
 var (
-	previewToken = regexp.MustCompile(`(?i)(?:bearer[ \t]+|sk-|tmx_local_|tamu_|ghp_|gho_)[a-z0-9_.:+/=-]+`)
+	previewToken          = regexp.MustCompile(`(?i)(?:bearer[ \t]+|sk-|tmx_local_|tamu_|ghp_|gho_)[a-z0-9_.:+/=-]+`)
+	previewURLCredentials = regexp.MustCompile(`(?i)(https?://)[^@/\s"'<>]+@`)
 	// Catch inline assignments in comments and other text outside parsed fields.
 	previewAssignment = regexp.MustCompile(`(?i)\b["']?[a-z0-9_-]*(?:api[-_]?key|tokens?|secrets?|password|authorization|credentials?)["']?[ \t]*[:=][ \t]*`)
 	previewFieldName  = strings.NewReplacer("-", "", "_", "", " ", "")
@@ -27,6 +28,7 @@ const (
 	previewText previewFormat = iota
 	previewJSON
 	previewYAML
+	previewTOML
 )
 
 type previewSpan struct {
@@ -40,6 +42,8 @@ func previewLines(format previewFormat, source string) []previewLine {
 	}
 	var spans []previewSpan
 	switch format {
+	case previewTOML:
+		spans = tomlPreviewSpans(source)
 	case previewYAML:
 		spans = yamlPreviewSpans(source)
 	case previewJSON:
@@ -57,6 +61,26 @@ func previewLines(format previewFormat, source string) []previewLine {
 		lines[i] = previewLine{line, display[i]}
 	}
 	return lines
+}
+
+func tomlPreviewSpans(source string) []previewSpan {
+	doc, err := parseTOML(source)
+	if err != nil {
+		return []previewSpan{{0, len(source)}}
+	}
+	var spans []previewSpan
+	for _, s := range doc.statements {
+		if s.header {
+			continue
+		}
+		raw := source[s.valueStart:s.valueEnd]
+		value, _ := tomlString(raw)
+		if isPreviewSecret(s.path[len(s.path)-1], value) ||
+			strings.HasPrefix(raw, "[") || strings.HasPrefix(raw, "{") || strings.ContainsAny(raw, "\r\n") {
+			spans = append(spans, previewSpan{s.valueStart, s.valueEnd})
+		}
+	}
+	return spans
 }
 
 func isPreviewSecret(key string, value any) bool {
@@ -89,14 +113,15 @@ func jsonPreviewSpans(n *node, spans *[]previewSpan) {
 }
 
 func yamlPreviewSpans(source string) []previewSpan {
-	root, _, _, err := parseContinueYAML(source)
+	doc, _, err := parseYAMLMapping(source)
 	// Keep position calculations limited to LF and CRLF sources.
 	if err != nil || strings.ContainsAny(source, "\ufeff\u0085\u2028\u2029") || strings.Contains(strings.ReplaceAll(source, "\r\n", ""), "\r") {
 		return []previewSpan{{0, len(source)}}
 	}
-	if root == nil {
+	if doc == nil {
 		return nil
 	}
+	root := doc.Content[0]
 	// yaml.Node positions use rune columns. Record offsets once so even a large
 	// flow mapping can be walked in document order without rescanning lines.
 	lineStarts, runeOffsets := []int{0}, []int{}
@@ -187,7 +212,8 @@ func maskPreviewSpans(source string, spans []previewSpan) string {
 }
 
 func redactPreviewTokens(line string) string {
-	return previewToken.ReplaceAllString(line, "[REDACTED]")
+	line = previewToken.ReplaceAllString(line, "[REDACTED]")
+	return previewURLCredentials.ReplaceAllString(line, "${1}[REDACTED]@")
 }
 
 func redactPreviewLine(line string) string {

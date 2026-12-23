@@ -4,7 +4,7 @@
 
 # TamuMux
 
-**Cross-platform local AI gateway, desktop app, interactive TUI, and CLI for Texas A&M University (`chat-api.tamu.ai`) and local OpenAI-compatible IDEs.**
+**Cross-platform local AI gateway, desktop app, interactive TUI, and CLI for Texas A&M University (`chat-api.tamu.ai`) with OpenAI- and Anthropic-compatible loopback endpoints.**
 
 [![Go](https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go&logoColor=white)](go.mod)
 [![Desktop](https://img.shields.io/badge/Desktop-Wails%20v2%20%2B%20React-db2777)](desktop/)
@@ -17,12 +17,12 @@
 
 ## Why TamuMux?
 
-Point your IDE (OpenCode, Continue, Cline, or any local OpenAI-compatible client) at **one stable local URL** (`http://127.0.0.1:4000/v1`) and **one persistent local key**. TamuMux runs a single shared per-user background gateway (`tamumuxd`) that:
+Point your IDE or CLI (**OpenCode, Claude Code, Codex CLI, Zed, Aider, Roo Code, Continue, Cline**, or any local OpenAI/Anthropic-compatible client) at **one stable local URL** (`http://127.0.0.1:4000/v1` for OpenAI, `http://127.0.0.1:4000` for Anthropic `/v1/messages`) and **one persistent local key**. TamuMux runs a single shared per-user background gateway (`tamumuxd`) strictly scoped to Texas A&M (`chat-api.tamu.ai`) that:
 
 - **Keeps secrets strictly in your OS vault** — Windows Credential Manager, macOS Keychain, or Linux Secret Service (with an AES-256-GCM encrypted fallback for headless servers). Upstream keys, prompts, and model outputs never touch SQLite, logs, diagnostics, exports, or IDE config files.
-- **Gives full GUI, TUI, and CLI parity** — Manage accounts, keys, routing rules, daily budgets, IDE connections, activity logs, and signed updates from the native desktop window (`tamumux-desktop`), the 80×24 keyboard TUI (`tamumux`), or scriptable `--json` CLI commands. Every interface shares live state over authenticated user-only IPC (Windows Named Pipes / Unix domain sockets + SSE).
-- **Respects TAMU's real allowance structure** — Tracks Commercial Cloud (`$20/day`) and TAMUS Hosted (`$100/day`) budgets separately with DST-aware `00:00 America/Chicago` resets, manual balance reconciliation snapshots, exact integer-microdollar pricing (missing prices stay `unknown`, never `$0`), and strict single-owner TAMU isolation.
-- **Streams transparently without silent retries** — Byte-transparent SSE streaming with backpressure, cancellation, tool call deltas, `/v1/responses` continuation pinning, zero replay after output, and honest error reporting.
+- **Gives full GUI, TUI, and CLI parity** — Manage accounts, keys, routing rules, daily budgets, IDE connections, activity logs, and signed updates from the redesigned native desktop window (`tamumux-desktop`), the 80×24 keyboard TUI (`tamumux`), or scriptable `--json` CLI commands. Every interface shares live state over authenticated user-only IPC (Windows Named Pipes / Unix domain sockets + SSE).
+- **Unified Dashboard, macOS Menu Bar & Atoll Dynamic Island** — Track live token counts (`input / output / total`), overall spend, Commercial Cloud (`$20/day`) and TAMUS Hosted (`$100/day`) budgets, and account-by-account usage/reset breakdowns in the GUI dashboard, TUI dashboard, native macOS menu bar item, and optional **Atoll** Dynamic Island Live Activity (`ws://127.0.0.1:9020`).
+- **Speaks both OpenAI and Anthropic locally** — Supports `/v1/models`, `/v1/chat/completions`, `/v1/responses`, and native Anthropic `/v1/messages` (with `x-api-key` or Bearer auth, streaming SSE, and tool calls) so Claude Code and OpenAI tools share the exact same TAMU ledger, failover, and budget controls.
 - **Survives closing any UI** — Closing the desktop app or TUI leaves `tamumuxd` serving your IDE cleanly in the background.
 
 ---
@@ -58,21 +58,23 @@ flowchart LR
 
 | Area | Desktop GUI (`tamumux-desktop`) | Interactive TUI (`tamumux`) | Scriptable CLI (`tamumux <cmd> --json`) |
 |---|---|---|---|
-| **Overview** | Start/stop service, port, copy URL & local key (with warning), live request feed, active route & reason, Commercial ($20) & TAMUS Hosted ($100) budget bars with provenance & reset countdowns | 80×24 monochrome-safe dashboard, live SSE refresh, reset clocks | `tamumux start`, `stop`, `status`, `doctor`, `keys local-copy` |
-| **Accounts & Keys** | Group by owner/bucket, add/rename/test/replace/enable/pause/reorder/remove, masked secret input (never reveals saved secrets), local-removal vs upstream-revocation confirmation | Full keyboard CRUD (`a`, `t`, `e`/`p`, `d`), masked secret entry, confirmations | `tamumux accounts ...`, `tamumux keys add --key-stdin`, `test`, `replace`, `remove` |
+| **Unified Dashboard** | Live token counter, overall spend, OpenAI + Anthropic URLs, confirmed local key copy, Commercial ($20) & TAMUS Hosted ($100) budget gauges, **account-by-account usage & reset cards**, live route feed, macOS menu bar & Atoll Live Activity | 80×24 monochrome-safe live dashboard with live token totals, ASCII budget bars, account-by-account breakdown & detail modal | `tamumux start`, `stop`, `status`, `doctor`, `keys local-copy` |
+| **Accounts & Keys** | Group by owner/bucket, quick API key setup, add/rename/test/replace/enable/pause/reorder/remove, masked secret input (never reveals saved secrets), local-removal vs upstream-revocation confirmation | Full keyboard CRUD (`a`, `n`, `t`, `x`, `e`, `p`, `d`), masked secret entry, confirmations | `tamumux accounts ...`, `tamumux keys add --key-stdin`, `test`, `replace`, `remove` |
 | **Routing & Limits** | Usage-aware / priority / weighted round-robin strategies, weights, concurrency caps, opt-in hard caps, allowlists, fallback consent, interactive **Dry-Run Route Simulator** | Policy editor, model list, route simulation | `tamumux routes show/set/simulate`, `tamumux limits show/set/snapshot`, `tamumux models list/refresh/price-set` |
-| **Usage & Reconciliation** | Today / Month / 30d / Custom date breakdowns by model, alias, account, bucket & client; manual balance reconciliation; sanitized CSV/JSON export | Usage summaries + manual snapshot entry (`s`) | `tamumux usage show/reconcile/export` |
-| **IDE Connections** | Auto-detect OpenCode, Continue, Cline, Generic & Cursor notice; safe merge, verify self-test vs confirmed client traffic, repair & disconnect | Integration status & quick actions | `tamumux opencode install/status/remove/demo`, `tamumux connect/disconnect` |
-| **Activity & Updates** | Live redacted decision stream, search, retention, login startup toggle, Doctor diagnostics, Ed25519 signed updates & rollback | Live redacted event log (`/` search), update check/apply/rollback | `tamumux events list/follow`, `tamumux update check/apply/rollback` |
+| **Usage & Analytics** | Today / Month / 30d / Custom date breakdowns + **SVG daily trend & share charts**, manual balance reconciliation, sanitized CSV/JSON export | Usage summaries + manual snapshot entry (`b`) | `tamumux usage show/reconcile/export` |
+| **IDE & CLI Connections** | One-click setup & diff preview for **OpenCode (+ plugin), Claude Code, Codex CLI, Zed, Aider, Continue**; setup & verify for **Cline, Roo Code/Kilo Code, Generic**; Cursor localhost notice | Integration status, one-click install (`i`), preview (`p`), verify (`v`), disconnect (`d`) | `tamumux opencode install/status/remove/demo`, `tamumux connect/disconnect <client>` |
+| **Activity & Settings** | Live redacted decision stream, search, retention, login startup toggle, macOS Menu Bar & Atoll Dynamic Island toggles, Doctor diagnostics, Ed25519 signed updates & rollback | Live redacted event log (`/` search), update check/apply/rollback | `tamumux events list/follow`, `tamumux update check/apply/rollback` |
 
 ---
 
 ## Quick Start
 
 ### 1. Install
-- **Windows x64**: Run `TamuMux-Setup-<version>-windows-amd64.exe` (per-user install to `%LOCALAPPDATA%\Programs\TamuMux`, Start Menu shortcuts, optional PATH & login startup) or extract the portable `.zip`.
-- **macOS arm64**: Open `TamuMux-<version>-macos-arm64.dmg` (drag `TamuMux.app` to `Applications`), run `.pkg`, or extract the CLI `.tar.gz`. For ad-hoc-signed (unnotarized) builds downloaded via a browser, clear quarantine once before opening: `xattr -dr com.apple.quarantine /Applications/TamuMux.app` (or allow in **System Settings → Privacy & Security → Open Anyway**).
-- **Linux x64**: Install `tamumux_<version>_amd64.deb`, use the AppDir/AppImage bundle, or extract the headless CLI `.tar.gz`.
+- **Windows x64**: Run `TamuMux-Setup-<version>-windows-amd64.exe` (per-user install to `%LOCALAPPDATA%\Programs\TamuMux`, Start Menu shortcuts, optional PATH & login startup), extract the portable `.zip`, or use the WinGet manifests (`winget-manifests-<version>.tar.gz` from GitHub Releases / `packaging/winget/`).
+- **macOS arm64**:
+  - Open `TamuMux-<version>-macos-arm64.dmg` and drag `TamuMux.app` into the `Applications` folder shortcut, install `.pkg`, extract the CLI `.tar.gz`, or install via the generated Homebrew Cask (`tamumux.rb` in GitHub Releases / `packaging/homebrew/tamumux.rb`).
+  - Because macOS releases are ad-hoc signed (not Apple-notarized), clear the browser quarantine attribute once before first launch: `xattr -dr com.apple.quarantine /Applications/TamuMux.app` (or allow in **System Settings → Privacy & Security → Open Anyway**).
+- **Linux x64**: Install `tamumux_<version>_amd64.deb`, make `TamuMux-<version>-linux-amd64.AppImage` executable (`chmod +x` and run), or extract the headless CLI `.tar.gz`.
 
 ### 2. Configure & Connect OpenCode (Terminal-Only Example)
 
@@ -107,7 +109,7 @@ export TAMUMUX_LOCAL_API_KEY="$(tamumux keys local-copy)"
 
 ## Security & Privacy Guarantees
 
-- **Strict loopback binding**: The OpenAI-compatible listener binds exclusively to `127.0.0.1:<port>` with constant-time bearer auth, strict `Host` validation, browser `Origin` restrictions, no redirects, and an explicit 3-endpoint allowlist (`/v1/models`, `/v1/chat/completions`, `/v1/responses`).
+- **Strict loopback binding**: The inference listener binds exclusively to `127.0.0.1:<port>` with constant-time bearer/`x-api-key` auth, strict `Host` validation, browser `Origin` restrictions, no redirects, and an explicit 4-endpoint allowlist (`/v1/models`, `/v1/chat/completions`, `/v1/responses`, `/v1/messages`).
 - **Separated control plane**: Management operations are never exposed on HTTP or LAN — only over user-restricted IPC (Windows Named Pipe with current-user SDDL DACL; Unix domain socket with verified `0700`/`0600` non-symlink ownership checks) plus a per-daemon control token.
 - **Zero prompt or secret persistence**: Prompts, outputs, raw upstream 422 inputs, and API keys are never written to SQLite, WAL, audit logs, diagnostics, or CSV/JSON exports.
 - **TAMU allowance isolation**: Individual TAMU profiles are isolated per owner and vault namespace. Multiple keys pointing to the same bucket share one budget without inflating weight or allowance.
@@ -133,15 +135,17 @@ export TAMUMUX_LOCAL_API_KEY="$(tamumux keys local-copy)"
 | [internal/ipc/](internal/ipc/) | Named Pipes / Unix domain sockets, single-instance locking, control auth & SSE bus |
 | [internal/integrations/](internal/integrations/) | JSONC/YAML comment-preserving OpenCode, Continue, Cline, Generic & Cursor handlers |
 | [internal/updater/](internal/updater/) | Ed25519 release verifier, staging, stream drain, WAL-aware snapshots & rollback |
+| [internal/widgets/](internal/widgets/) | Shared live usage formatters & Atoll Dynamic Island JSON-RPC client (`ws://127.0.0.1:9020`) |
 | [plugins/opencode-tamumux/](plugins/opencode-tamumux/) | Companion TypeScript OpenCode v2 plugin + `/tamumux-status` slash command |
-| [packaging/](packaging/) | Windows Inno Setup, macOS `.app`/`.dmg`/`.pkg`, Linux `.deb`/AppDir build scripts |
+| [packaging/](packaging/) | Windows Inno Setup + WinGet manifests, macOS `.app`/`.dmg`/`.pkg` + Homebrew Cask, Linux `.deb`/`.AppImage` build scripts |
 | [.github/workflows/](.github/workflows/) | SHA-pinned PR CI and gated tagged Release workflows |
 
 ---
 
 ## Documentation
 
-- **[Quick Start & Terminal-Only Setup](docs/QUICKSTART.md)** — GUI onboarding, headless CLI setup, generic IDE snippet, offline mock demo, and opt-in live smoke test
+- **[Changelog](CHANGELOG.md)** — Release history (`v2.2.0`, `v2.1.0`, `v2.0.0`)
+- **[Quick Start & Terminal-Only Setup](docs/QUICKSTART.md)** — GUI onboarding, headless CLI setup, Claude Code / Codex / Zed / Aider / OpenCode setup, Anthropic & OpenAI curl examples, offline mock demo, and opt-in live smoke test
 - **[Keyboard Reference](docs/KEYBOARD.md)** — Complete shortcuts for both the Bubble Tea TUI and Desktop GUI
 - **[Troubleshooting & Recovery](docs/TROUBLESHOOTING.md)** — Port collisions, OS vaults, DST clocks, Cursor localhost limitation, OpenCode recovery, and update rollback
 - **[Maintainer Release & Signing Guide](docs/RELEASE.md)** — Ed25519 manifest trust setup, macOS Developer ID signing & notarization, Windows Authenticode, and Linux package verification

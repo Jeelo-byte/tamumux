@@ -668,10 +668,22 @@ func (d *Daemon) controlMux() http.Handler {
 		list := d.integrations.List(r.Context())
 		seen := d.gateway.ConfirmedClients()
 		for i := range list {
-			if ts, ok := seen[list[i].ID]; ok {
-				list[i].ClientTrafficSeen = true
-				t := ts
-				list[i].LastClientTrafficAt = &t
+			for label, ts := range seen {
+				l := strings.ToLower(strings.TrimSpace(label))
+				matched := l == list[i].ID || l == list[i].ID+"-tamumux"
+				switch list[i].ID {
+				case "claude-code":
+					matched = matched || l == "claude" || l == "anthropic"
+				case "roo-code":
+					matched = matched || l == "kilo-code"
+				case "generic":
+					matched = matched || l == "openai-python" || l == "openai-node" || l == "curl"
+				}
+				if matched && (!list[i].ClientTrafficSeen || ts.After(*list[i].LastClientTrafficAt)) {
+					list[i].ClientTrafficSeen = true
+					t := ts
+					list[i].LastClientTrafficAt = &t
+				}
 			}
 		}
 		writeJSON(w, http.StatusOK, list)
@@ -695,7 +707,7 @@ func (d *Daemon) controlMux() http.Handler {
 			var req ipc.IntegrationActionRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			if !req.DryRun {
-				if id == "opencode" && req.ModelID == "" && len(req.ModelIDs) == 0 {
+				if (id == "opencode" || id == "zed") && req.ModelID == "" && len(req.ModelIDs) == 0 {
 					models, _ := d.gateway.CachedModels()
 					if len(models) == 0 {
 						rctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -709,7 +721,7 @@ func (d *Daemon) controlMux() http.Handler {
 							req.ModelIDs = append(req.ModelIDs, m.ID)
 						}
 					}
-				} else if id == "continue" && req.ModelID == "" {
+				} else if (id == "continue" || id == "claude-code" || id == "codex" || id == "aider") && req.ModelID == "" {
 					models, _ := d.gateway.CachedModels()
 					if len(models) == 0 {
 						rctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -719,9 +731,15 @@ func (d *Daemon) controlMux() http.Handler {
 						cancel()
 					}
 					for _, m := range models {
-						if m.SupportsChat {
+						if !m.SupportsChat {
+							continue
+						}
+						if id == "claude-code" && strings.Contains(strings.ToLower(m.ID), "claude") {
 							req.ModelID = m.ID
 							break
+						}
+						if req.ModelID == "" {
+							req.ModelID = m.ID
 						}
 					}
 				}

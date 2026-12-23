@@ -393,6 +393,39 @@ type UsageBreakdownRow struct {
 	AvgLatencyMs      int64  `json:"avg_latency_ms"`
 }
 
+type UsageDailyRow struct {
+	Date              string `json:"date"` // YYYY-MM-DD in reset timezone
+	Requests          int64  `json:"requests"`
+	Failures          int64  `json:"failures"`
+	InputTokens       int64  `json:"input_tokens"`
+	OutputTokens      int64  `json:"output_tokens"`
+	KnownCostMicroUSD int64  `json:"known_cost_microusd"`
+}
+
+type AccountUsageSummary struct {
+	AccountID                  string    `json:"account_id"`
+	AccountName                string    `json:"account_name"`
+	BucketID                   string    `json:"bucket_id"`
+	BucketName                 string    `json:"bucket_name"`
+	BucketKey                  BucketKey `json:"bucket_key"`
+	Enabled                    bool      `json:"enabled"`
+	KeysTotal                  int       `json:"keys_total"`
+	KeysHealthy                int       `json:"keys_healthy"`
+	RequestsToday              int64     `json:"requests_today"`
+	InputTokensToday           int64     `json:"input_tokens_today"`
+	OutputTokensToday          int64     `json:"output_tokens_today"`
+	TotalTokensToday           int64     `json:"total_tokens_today"`
+	KnownCostTodayMicroUSD     int64     `json:"known_cost_today_microusd"`
+	UnknownCostTodayCount      int64     `json:"unknown_cost_today_count"`
+	DailyLimitMicroUSD         int64     `json:"daily_limit_microusd"`
+	ProjectedRemainingMicroUSD *int64    `json:"projected_remaining_microusd,omitempty"`
+	RemainingFraction          *float64  `json:"remaining_fraction,omitempty"`
+	ResetAt                    time.Time `json:"reset_at"`
+	SecondsUntilReset          int64     `json:"seconds_until_reset"`
+	WarningTriggered           bool      `json:"warning_triggered"`
+	HardStopped                bool      `json:"hard_stopped"`
+}
+
 type UsageReport struct {
 	Range             string              `json:"range"`
 	From              time.Time           `json:"from"`
@@ -414,32 +447,40 @@ type UsageReport struct {
 	ByAccount         []UsageBreakdownRow `json:"by_account"`
 	ByBucket          []UsageBreakdownRow `json:"by_bucket"`
 	ByClient          []UsageBreakdownRow `json:"by_client"`
+	ByDay             []UsageDailyRow     `json:"by_day,omitempty"`
 }
 
 type ServiceStatus struct {
-	Running             bool                 `json:"running"`
-	PID                 int                  `json:"pid"`
-	StartedAt           time.Time            `json:"started_at"`
-	UptimeSeconds       int64                `json:"uptime_seconds"`
-	Version             string               `json:"version"`
-	Profile             string               `json:"profile"`
-	InferenceURL        string               `json:"inference_url"`
-	InferencePort       int                  `json:"inference_port"`
-	ControlEndpoint     string               `json:"control_endpoint"`
-	VaultBackend        string               `json:"vault_backend"`
-	ActiveInFlight      int                  `json:"active_in_flight"`
-	LastRouteReason     string               `json:"last_route_reason,omitempty"`
-	LastRouteModel      string               `json:"last_route_model,omitempty"`
-	LastRouteAlias      string               `json:"last_route_alias,omitempty"`
-	ModelsCachedCount   int                  `json:"models_cached_count"`
-	ModelsStale         bool                 `json:"models_stale"`
-	Buckets             []BucketStatus       `json:"buckets"`
-	AccountsCount       int                  `json:"accounts_count"`
-	CredentialsCount    int                  `json:"credentials_count"`
-	ActiveOwnerID       string               `json:"active_owner_id"`
-	ActiveStrategy      RoutingStrategy      `json:"active_strategy"`
-	FallbackConsent     bool                 `json:"fallback_consent"`
-	ConfirmedClientSeen map[string]time.Time `json:"confirmed_client_seen,omitempty"`
+	Running             bool                  `json:"running"`
+	PID                 int                   `json:"pid"`
+	StartedAt           time.Time             `json:"started_at"`
+	UptimeSeconds       int64                 `json:"uptime_seconds"`
+	Version             string                `json:"version"`
+	Profile             string                `json:"profile"`
+	InferenceURL        string                `json:"inference_url"`
+	AnthropicURL        string                `json:"anthropic_url,omitempty"`
+	InferencePort       int                   `json:"inference_port"`
+	ControlEndpoint     string                `json:"control_endpoint"`
+	VaultBackend        string                `json:"vault_backend"`
+	ActiveInFlight      int                   `json:"active_in_flight"`
+	LastRouteReason     string                `json:"last_route_reason,omitempty"`
+	LastRouteModel      string                `json:"last_route_model,omitempty"`
+	LastRouteAlias      string                `json:"last_route_alias,omitempty"`
+	ModelsCachedCount   int                   `json:"models_cached_count"`
+	ModelsStale         bool                  `json:"models_stale"`
+	Buckets             []BucketStatus        `json:"buckets"`
+	AccountsCount       int                   `json:"accounts_count"`
+	CredentialsCount    int                   `json:"credentials_count"`
+	ActiveOwnerID       string                `json:"active_owner_id"`
+	ActiveStrategy      RoutingStrategy       `json:"active_strategy"`
+	FallbackConsent     bool                  `json:"fallback_consent"`
+	ConfirmedClientSeen map[string]time.Time  `json:"confirmed_client_seen,omitempty"`
+	TodayRequests       int64                 `json:"today_requests"`
+	TodayInputTokens    int64                 `json:"today_input_tokens"`
+	TodayOutputTokens   int64                 `json:"today_output_tokens"`
+	TodayTotalTokens    int64                 `json:"today_total_tokens"`
+	TodayCostMicroUSD   int64                 `json:"today_cost_microusd"`
+	AccountSummaries    []AccountUsageSummary `json:"account_summaries,omitempty"`
 }
 
 // ControlEvent is pushed over the control SSE stream to keep GUI, TUI, and CLI live-synced.

@@ -101,18 +101,26 @@ func (f input) body(raw []byte, model string) []byte {
 func (s *Server) generate(w http.ResponseWriter, r *http.Request, id, client string) {
 	raw, err := readLimited(r.Body, maxBody)
 	if err != nil {
-		problem(w, 413, "body_too_large", "Request exceeds the input limit or could not be read.")
+		writeProblem(w, r, 413, "body_too_large", "Request exceeds the input limit or could not be read.")
 		return
+	}
+	anthropic := messagesPath(r)
+	if anthropic {
+		raw, err = anthropicToChat(raw)
+		if err != nil {
+			writeProblem(w, r, 400, "invalid_request", "Supply a JSON object with a valid model and request fields.")
+			return
+		}
 	}
 	form, err := parseInput(raw)
 	responses := r.URL.Path == "/v1/responses"
 	if err != nil || (!responses && form.Previous != "") {
-		problem(w, 400, "invalid_request", "Supply a JSON object with a valid model and request fields.")
+		writeProblem(w, r, 400, "invalid_request", "Supply a JSON object with a valid model and request fields.")
 		return
 	}
 	policy, err := s.opts.Store.GetRoutingPolicy()
 	if err != nil || s.opts.Router == nil {
-		noRoute.send(w)
+		noRoute.write(w, anthropic)
 		return
 	}
 	var pinAccount, pinCred, pinModel string
@@ -120,14 +128,14 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request, id, client str
 		var ok bool
 		pinAccount, pinCred, pinModel, ok, err = s.opts.Store.GetSessionPin(form.Previous)
 		if err != nil || !ok {
-			problem(w, 400, "unknown_previous_response", "Unknown previous response. Start a new conversation.")
+			writeProblem(w, r, 400, "unknown_previous_response", "Unknown previous response. Start a new conversation.")
 			return
 		}
 	}
 	now := s.opts.Now()
 	record := api.RequestRecord{ID: id, LocalRequestID: id, ClientName: client, Endpoint: r.URL.Path, RequestedModel: form.Model, OwnerID: policy.ActiveOwnerID, CreatedAt: now, Status: "pending"}
 	if err := s.opts.Store.CreateRequest(record); err != nil {
-		problem(w, 503, "ledger_unavailable", "Unable to record this request. Check local storage.")
+		writeProblem(w, r, 503, "ledger_unavailable", "Unable to record this request. Check local storage.")
 		return
 	}
 	defer func() {
@@ -197,7 +205,7 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request, id, client str
 			s.mu.Unlock()
 			w.Header().Set("X-TamuMux-Actual-Model", res.ResolvedModel)
 			w.Header().Set("X-TamuMux-Route-Reason", api.RedactSecrets(res.RouteReason))
-			last, retry, abort = s.dispatch(w, r, res, form.body(raw, res.ResolvedModel), responses, form.Stream, in, partial, &out)
+			last, retry, abort = s.dispatch(w, r, res, form.body(raw, res.ResolvedModel), responses, form.Stream, in, partial, &out, anthropic)
 		}
 		if last.code != "" {
 			out.ReasonCode = last.code
@@ -224,16 +232,16 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request, id, client str
 			q.ExcludeCredentialIDs[res.Credential.ID] = true
 		case "daily_quota_exhausted":
 			if !q.AllowFallback || res.Bucket.BucketKey != api.BucketCommercialCloud || res.FallbackUsed {
-				last.send(w)
+				last.write(w, anthropic)
 				return
 			}
 			q.ExcludeBucketIDs[res.Bucket.ID] = true
 		}
 	}
-	last.send(w)
+	last.write(w, anthropic)
 }
 
-func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, res *Reservation, body []byte, responses, stream bool, in int64, partial bool, out *AttemptOutcome) (failure, bool, bool) {
+func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, res *Reservation, body []byte, responses, stream bool, in int64, partial bool, out *AttemptOutcome, anthropic bool) (failure, bool, bool) {
 	path := "/chat/completions"
 	if responses {
 		path = "/responses"
@@ -266,7 +274,11 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, res *Reservati
 			out.Status = api.AttemptUncertain
 			return uncertain, false, false
 		}
-		out.Status, abort = s.relay(r.Context(), w, resp.Body, obs)
+		if anthropic {
+			out.Status, abort = s.relayMessages(r.Context(), w, resp.Body, obs, res.ResolvedModel, in)
+		} else {
+			out.Status, abort = s.relay(r.Context(), w, resp.Body, obs)
+		}
 	} else {
 		data, err = readLimited(resp.Body, maxBody)
 		if err != nil || !obs.nonStream(data) {
@@ -297,8 +309,18 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, res *Reservati
 		}
 	}
 	if !stream {
+		payload := data
+		if anthropic {
+			translated, err := chatToAnthropic(data, res.ResolvedModel, out)
+			if err != nil {
+				out.Status = api.AttemptUncertain
+				out.ReasonCode = "upstream_interrupted"
+				return uncertain, false, false
+			}
+			payload = translated
+		}
 		w.Header().Set("Content-Type", "application/json")
-		if _, err = w.Write(data); err != nil {
+		if _, err = w.Write(payload); err != nil {
 			out.ReasonCode = "client_disconnected"
 		}
 	}

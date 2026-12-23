@@ -17,6 +17,7 @@ import (
 
 	"github.com/jeelo-byte/tamumux/internal/api"
 	"github.com/jeelo-byte/tamumux/internal/config"
+	"github.com/jeelo-byte/tamumux/internal/integrations"
 	"github.com/jeelo-byte/tamumux/internal/ipc"
 	"github.com/jeelo-byte/tamumux/internal/tui"
 	"github.com/jeelo-byte/tamumux/internal/version"
@@ -180,6 +181,8 @@ func (a *app) dispatch(args []string) error {
 		return a.usage(args)
 	case "connect", "disconnect", "opencode":
 		return a.integration(name, args)
+	case "connections":
+		return a.connections(args)
 	case "events", "logs":
 		return a.events(args)
 	case "update":
@@ -340,27 +343,28 @@ Open the terminal dashboard by running tamumux in an interactive terminal.
 
   init, start, stop, status, doctor, version
   accounts, keys, models, routes, limits, usage
-  connect, disconnect, opencode, events, logs, update
+  connections, connect, disconnect, opencode, events, logs, update
 
 Use tamumux COMMAND --help for command help.`,
-	"accounts":   "accounts list | add NAME --bucket ID [--owner ID] | rename ID NAME | enable ID | pause ID | priority ID NUMBER | remove ID --yes",
-	"keys":       "keys list | add ACCOUNT ALIAS [--key-stdin] | test ID | replace ID [--key-stdin] | prioritize ID NUMBER | disable ID | enable ID | remove ID --yes | local-copy | rotate-local --yes",
-	"models":     "models list | refresh | price-set MODEL --input MICROUSD --output MICROUSD [--bucket KEY] [--source LABEL]",
-	"routes":     "routes show | set [--strategy STRATEGY] [--unknown POLICY] [--fallback-consent] | simulate MODEL [--endpoint PATH] [--stream] [--tools]",
-	"limits":     "limits show | set BUCKET [--daily-microusd AMOUNT] [--hard] | snapshot BUCKET MICROUSD [--at RFC3339] [--note NOTE]",
-	"usage":      "usage show [--range today|month|30d|custom] [--from RFC3339 --to RFC3339] | reconcile BUCKET MICROUSD [--at RFC3339] | export [--format csv|json]",
-	"connect":    "connect <opencode|continue|cline|generic|cursor> [--config PATH] [--model ID] [--preview] [--verify]",
-	"disconnect": "disconnect <opencode|continue|cline|generic|cursor> [--config PATH] [--preview]",
-	"opencode":   "opencode install [--config PATH] [--model ID] [--preview] | status [--verify] | remove [--config PATH] [--preview] | demo",
-	"events":     "events list [--limit NUMBER] [--search TEXT] | follow",
-	"logs":       "logs list [--limit NUMBER] [--search TEXT] | follow",
-	"update":     "update check | apply [--version-tag VERSION] [--force] | rollback [--backup DIR] --confirm-data-loss",
-	"init":       "init prepares the selected TamuMux profile.",
-	"start":      "start launches tamumuxd for the selected profile.",
-	"stop":       "stop [--drain=false] requests service shutdown.",
-	"status":     "status prints service status and budget metadata.",
-	"doctor":     "doctor runs service diagnostics.",
-	"version":    "version prints build and platform information.",
+	"accounts":    "accounts list | add NAME --bucket ID [--owner ID] | rename ID NAME | enable ID | pause ID | priority ID NUMBER | remove ID --yes",
+	"keys":        "keys list | add ACCOUNT ALIAS [--key-stdin] | test ID | replace ID [--key-stdin] | prioritize ID NUMBER | disable ID | enable ID | remove ID --yes | local-copy | rotate-local --yes",
+	"models":      "models list | refresh | price-set MODEL --input MICROUSD --output MICROUSD [--bucket KEY] [--source LABEL]",
+	"routes":      "routes show | set [--strategy STRATEGY] [--unknown POLICY] [--fallback-consent] | simulate MODEL [--endpoint PATH] [--stream] [--tools]",
+	"limits":      "limits show | set BUCKET [--daily-microusd AMOUNT] [--hard] | snapshot BUCKET MICROUSD [--at RFC3339] [--note NOTE]",
+	"usage":       "usage show [--range today|month|30d|custom] [--from RFC3339 --to RFC3339] | reconcile BUCKET MICROUSD [--at RFC3339] | export [--format csv|json]",
+	"connections": "connections [list] shows local integrations for " + strings.Join(integrations.ClientIDs(), ", "),
+	"connect":     "connect <" + strings.Join(integrations.ClientIDs(), "|") + "> [--config PATH] [--model ID] [--preview] [--verify]",
+	"disconnect":  "disconnect <" + strings.Join(integrations.ClientIDs(), "|") + "> [--config PATH] [--preview]",
+	"opencode":    "opencode install [--config PATH] [--model ID] [--preview] | status [--verify] | remove [--config PATH] [--preview] | demo",
+	"events":      "events list [--limit NUMBER] [--search TEXT] | follow",
+	"logs":        "logs list [--limit NUMBER] [--search TEXT] | follow",
+	"update":      "update check | apply [--version-tag VERSION] [--force] | rollback [--backup DIR] --confirm-data-loss",
+	"init":        "init prepares the selected TamuMux profile.",
+	"start":       "start launches tamumuxd for the selected profile.",
+	"stop":        "stop [--drain=false] requests service shutdown.",
+	"status":      "status prints service status and budget metadata.",
+	"doctor":      "doctor runs service diagnostics.",
+	"version":     "version prints build and platform information.",
 }
 
 func (a *app) help(args []string) error {

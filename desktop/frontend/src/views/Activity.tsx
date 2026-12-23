@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { Bridge } from "../lib/bridge";
 import { toError } from "../lib/bridge";
 import { formatDateTime, matchesQuery } from "../lib/format";
@@ -11,7 +11,6 @@ export function ActivityView({
   settings,
   version,
   query,
-  liveTick,
   onToast,
   onRefresh,
 }: {
@@ -20,20 +19,16 @@ export function ActivityView({
   settings: Settings | null;
   version: VersionInfo | null;
   query: string;
-  liveTick: number;
   onToast: (level: string, message: string) => void;
   onRefresh: () => Promise<void>;
 }) {
   const [filter, setFilter] = useState("");
-  const [draft, setDraft] = useState<Settings | null>(settings);
+  const [edits, setEdits] = useState<Partial<Settings>>({});
+  const draft = settings && { ...settings, ...edits };
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
   const [update, setUpdate] = useState<UpdateCheckResult | null>(null);
   const [confirmRollback, setConfirmRollback] = useState(false);
   const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    setDraft(settings);
-  }, [settings, liveTick]);
 
   const needle = filter || query;
   const rows = audit.filter((a) => matchesQuery(needle, a.message_redacted, a.category, a.level, a.credential_alias, a.model, a.reason_code, a.local_request_id));
@@ -45,6 +40,7 @@ export function ActivityView({
       await bridge.UpdateSettings({ ...draft, telemetry_enabled: false });
       onToast("success", "Settings saved");
       await onRefresh();
+      setEdits({});
     } catch (e) {
       onToast("error", toError(e).message);
     } finally {
@@ -64,7 +60,7 @@ export function ActivityView({
         {rows.length === 0 ? (
           <Empty>No matching audit events.</Empty>
         ) : (
-          <div className="table-wrap">
+          <div className="table-wrap log" tabIndex={0}>
             <table>
               <thead>
                 <tr>
@@ -100,29 +96,42 @@ export function ActivityView({
       {draft ? (
         <section className="card">
           <h3>Settings</h3>
+          <div className="grid two switches">
+            <label className="switch">
+              <span>Menu Bar Live Usage<small>Show today’s usage in the menu bar.</small></span>
+              <input type="checkbox" role="switch" aria-label="Menu Bar Live Usage" checked={!!draft.menu_bar_enabled}
+                onChange={(e) => setEdits({ ...edits, menu_bar_enabled: e.target.checked })} />
+            </label>
+            <label className="switch">
+              <span>Atoll Dynamic Island Live Activity<small>Show live usage in Atoll on macOS.</small></span>
+              <input type="checkbox" role="switch" aria-label="Atoll Dynamic Island Live Activity" checked={!!draft.atoll_widget_enabled}
+                disabled={version?.os !== "darwin"}
+                onChange={(e) => setEdits({ ...edits, atoll_widget_enabled: e.target.checked })} />
+            </label>
+          </div>
           <div className="grid three">
             <label>
               Inference port
-              <input type="number" value={draft.inference_port} onChange={(e) => setDraft({ ...draft, inference_port: Number(e.target.value) })} />
+              <input type="number" value={draft.inference_port} onChange={(e) => setEdits({ ...edits, inference_port: Number(e.target.value) })} />
             </label>
             <label>
               Reset timezone
-              <input value={draft.default_reset_timezone} onChange={(e) => setDraft({ ...draft, default_reset_timezone: e.target.value })} />
+              <input value={draft.default_reset_timezone} onChange={(e) => setEdits({ ...edits, default_reset_timezone: e.target.value })} />
             </label>
             <label>
               Log retention days
-              <input type="number" value={draft.log_retention_days} onChange={(e) => setDraft({ ...draft, log_retention_days: Number(e.target.value) })} />
+              <input type="number" value={draft.log_retention_days} onChange={(e) => setEdits({ ...edits, log_retention_days: Number(e.target.value) })} />
             </label>
             <label>
               Log max rows
-              <input type="number" value={draft.log_max_rows} onChange={(e) => setDraft({ ...draft, log_max_rows: Number(e.target.value) })} />
+              <input type="number" value={draft.log_max_rows} onChange={(e) => setEdits({ ...edits, log_max_rows: Number(e.target.value) })} />
             </label>
             <label className="inline">
-              <input type="checkbox" checked={draft.start_at_login} onChange={(e) => setDraft({ ...draft, start_at_login: e.target.checked })} />
+              <input type="checkbox" checked={draft.start_at_login} onChange={(e) => setEdits({ ...edits, start_at_login: e.target.checked })} />
               Start at login
             </label>
             <label className="inline">
-              <input type="checkbox" checked={draft.auto_check_updates} onChange={(e) => setDraft({ ...draft, auto_check_updates: e.target.checked })} />
+              <input type="checkbox" checked={draft.auto_check_updates} onChange={(e) => setEdits({ ...edits, auto_check_updates: e.target.checked })} />
               Auto-check updates
             </label>
           </div>

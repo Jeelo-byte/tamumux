@@ -170,11 +170,34 @@ fi
 APPIMAGE="$OUT/TamuMux-${VERSION}-linux-amd64.AppImage"
 APPIMAGE_DIR_TAR="$OUT/TamuMux-${VERSION}-linux-amd64.AppDir.tar.gz"
 tar -C "$DIST" -czf "$APPIMAGE_DIR_TAR" TamuMux.AppDir
-if command -v appimagetool >/dev/null 2>&1; then
-  ARCH=x86_64 appimagetool "$APPDIR" "$APPIMAGE"
-else
+
+run_appimagetool() {
+  local tool="$1"
+  local extract_run="${APPIMAGE_EXTRACT_AND_RUN:-}"
+  if [[ "$tool" == *.AppImage ]]; then
+    chmod +x "$tool"
+    if [[ -n "$extract_run" && "$extract_run" != "0" ]]; then
+      APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "$tool" "$APPDIR" "$APPIMAGE"
+    else
+      ARCH=x86_64 "$tool" "$APPDIR" "$APPIMAGE"
+    fi
+  else
+    ARCH=x86_64 "$tool" "$APPDIR" "$APPIMAGE"
+  fi
+}
+
+APPIMAGE_BUILT=0
+if [[ -n "${APPIMAGETOOL:-}" && -f "$APPIMAGETOOL" ]]; then
+  run_appimagetool "$APPIMAGETOOL"
+  APPIMAGE_BUILT=1
+elif command -v appimagetool >/dev/null 2>&1; then
+  run_appimagetool appimagetool
+  APPIMAGE_BUILT=1
+fi
+
+if [[ "$APPIMAGE_BUILT" -eq 0 ]]; then
   echo "appimagetool not found; wrote AppDir bundle $APPIMAGE_DIR_TAR"
-  # Keep a clearly named directory copy for native inspection.
+  echo "Set APPIMAGETOOL to appimagetool-x86_64.AppImage (with APPIMAGE_EXTRACT_AND_RUN=1 on headless CI) to produce ${APPIMAGE}"
   rm -rf "$OUT/TamuMux.AppDir"
   cp -R "$APPDIR" "$OUT/TamuMux.AppDir"
 fi

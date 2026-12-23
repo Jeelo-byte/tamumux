@@ -150,3 +150,19 @@ export function matchesQuery(q: string, ...fields: (string | number | null | und
   if (!needle) return true;
   return fields.some((f) => f !== null && f !== undefined && String(f).toLowerCase().includes(needle));
 }
+
+export function todayTokens(status: { today_total_tokens?: number; today_input_tokens?: number; today_output_tokens?: number } | null) {
+  if (status?.today_total_tokens != null) return status.today_total_tokens;
+  if (status?.today_input_tokens == null && status?.today_output_tokens == null) return undefined;
+  return (status.today_input_tokens ?? 0) + (status.today_output_tokens ?? 0);
+}
+
+export function anthropicURL(status: { anthropic_url?: string; inference_url?: string; inference_port?: number } | null) {
+  return status?.anthropic_url || status?.inference_url?.replace(/\/v1\/?$/, "") || `http://127.0.0.1:${status?.inference_port || 4000}`;
+}
+
+export function formatReset(resetAt: string | undefined, now: number) {
+  if (!resetAt || isZeroTime(resetAt)) return "—";
+  const reset = Date.parse(resetAt);
+  return Number.isFinite(reset) ? formatCountdown(Math.ceil((reset - now) / 1000)) : "—";
+}

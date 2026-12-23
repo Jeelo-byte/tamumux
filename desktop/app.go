@@ -15,6 +15,7 @@ import (
 	"github.com/jeelo-byte/tamumux/internal/config"
 	"github.com/jeelo-byte/tamumux/internal/ipc"
 	"github.com/jeelo-byte/tamumux/internal/version"
+	"github.com/jeelo-byte/tamumux/internal/widgets"
 )
 
 // Event names emitted to the React frontend.
@@ -38,12 +39,16 @@ type App struct {
 	cancel context.CancelFunc
 	paths  config.Paths
 	client *ipc.Client
+	tray   *nativeTray
+	atoll  *widgets.AtollClient
 
-	mu        sync.RWMutex
-	connected bool
-	lastErr   string
-	lastEvent time.Time
-	eventsSeq int64
+	mu            sync.RWMutex
+	connected     bool
+	lastErr       string
+	lastEvent     time.Time
+	eventsSeq     int64
+	atollRetryAt  time.Time
+	widgetTrigger chan struct{}
 }
 
 // ConnectionState describes the live IPC event stream health.
@@ -81,7 +86,14 @@ type ExportResult struct {
 }
 
 func NewApp(paths config.Paths) *App {
-	return &App{paths: paths, client: ipc.NewClient(paths)}
+	app := &App{
+		paths:         paths,
+		client:        ipc.NewClient(paths),
+		atoll:         widgets.NewAtollClient("", ""),
+		widgetTrigger: make(chan struct{}, 1),
+	}
+	app.tray = newNativeTray(app)
+	return app
 }
 
 // --- Wails lifecycle (unexported so they are not bound to JS) ---
@@ -91,6 +103,7 @@ func (a *App) startup(ctx context.Context) {
 	evCtx, cancel := context.WithCancel(ctx)
 	a.cancel = cancel
 	go a.runEventLoop(evCtx)
+	go a.runWidgetLoop(evCtx)
 }
 
 func (a *App) beforeClose(ctx context.Context) bool {
@@ -102,6 +115,14 @@ func (a *App) beforeClose(ctx context.Context) bool {
 func (a *App) shutdown(ctx context.Context) {
 	if a.cancel != nil {
 		a.cancel()
+	}
+	if a.tray != nil {
+		a.tray.Close()
+	}
+	if a.atoll != nil {
+		dctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = a.atoll.Dismiss(dctx)
+		cancel()
 	}
 }
 
@@ -146,12 +167,14 @@ func (a *App) runEventLoop(ctx context.Context) {
 		// Tell the UI to resync everything after (re)connecting so nothing is missed
 		// while the daemon was down or restarting.
 		a.emit(EventControl, api.ControlEvent{Type: "resync", Timestamp: time.Now().UTC(), Summary: "event stream connected"})
+		a.syncWidgets()
 		err = a.client.SubscribeEvents(ctx, func(ev api.ControlEvent) {
 			a.mu.Lock()
 			a.lastEvent = time.Now().UTC()
 			a.eventsSeq = ev.Sequence
 			a.mu.Unlock()
 			a.emit(EventControl, ev)
+			a.syncWidgets()
 		})
 		if ctx.Err() != nil {
 			return
@@ -181,6 +204,71 @@ func (a *App) setConnected(ok bool, err error) {
 	a.mu.Unlock()
 	if changed {
 		a.emit(EventConnection, a.GetConnectionState())
+		a.syncWidgets()
+	}
+}
+
+func (a *App) syncWidgets() {
+	if a.widgetTrigger == nil {
+		return
+	}
+	select {
+	case a.widgetTrigger <- struct{}{}:
+	default:
+	}
+}
+
+func (a *App) runWidgetLoop(ctx context.Context) {
+	a.refreshWidgets(ctx)
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-a.widgetTrigger:
+			a.refreshWidgets(ctx)
+		case <-ticker.C:
+			a.refreshWidgets(ctx)
+		}
+	}
+}
+
+func (a *App) refreshWidgets(ctx context.Context) {
+	st, _ := a.GetStatus()
+	sett, err := config.LoadSettings(a.paths)
+	if err != nil {
+		sett = config.DefaultSettings()
+	}
+	if st.Running {
+		if s, err := a.GetSettings(); err == nil {
+			sett = s
+		}
+	}
+	if a.tray != nil {
+		a.tray.Update(st, sett.MenuBarEnabled)
+	}
+	if a.atoll != nil {
+		if !sett.AtollWidgetEnabled {
+			dctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			_ = a.atoll.Dismiss(dctx)
+			cancel()
+			return
+		}
+		a.mu.RLock()
+		retryAt := a.atollRetryAt
+		a.mu.RUnlock()
+		if time.Now().Before(retryAt) {
+			return
+		}
+		sctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		err := a.atoll.Sync(sctx, st)
+		cancel()
+		if err != nil {
+			a.mu.Lock()
+			a.atollRetryAt = time.Now().Add(30 * time.Second)
+			a.mu.Unlock()
+		}
 	}
 }
 
@@ -380,6 +468,12 @@ func (a *App) UpdateSettings(s config.Settings) (config.Settings, error) {
 	ctx, cancel := a.call(defaultCallTimeout)
 	defer cancel()
 	out, err := a.client.UpdateSettings(ctx, s)
+	if err == nil {
+		a.mu.Lock()
+		a.atollRetryAt = time.Time{}
+		a.mu.Unlock()
+		a.syncWidgets()
+	}
 	return out, classifyErr(err)
 }
 
@@ -433,6 +527,24 @@ func (a *App) CopyEndpointURL() (string, error) {
 		url = st.InferenceURL
 	} else if s, err := config.LoadSettings(a.paths); err == nil {
 		url = fmt.Sprintf("http://127.0.0.1:%d/v1", s.InferencePort)
+	}
+	if a.ctx != nil {
+		if err := wailsruntime.ClipboardSetText(a.ctx, url); err != nil {
+			return url, err
+		}
+	}
+	return url, nil
+}
+
+// CopyAnthropicURL copies the Anthropic Messages base URL (without /v1) to the clipboard.
+func (a *App) CopyAnthropicURL() (string, error) {
+	url := fmt.Sprintf("http://127.0.0.1:%d", config.DefaultInferencePort)
+	ctx, cancel := a.call(5 * time.Second)
+	defer cancel()
+	if st, err := a.client.Status(ctx); err == nil && st.AnthropicURL != "" {
+		url = st.AnthropicURL
+	} else if s, err := config.LoadSettings(a.paths); err == nil {
+		url = fmt.Sprintf("http://127.0.0.1:%d", s.InferencePort)
 	}
 	if a.ctx != nil {
 		if err := wailsruntime.ClipboardSetText(a.ctx, url); err != nil {

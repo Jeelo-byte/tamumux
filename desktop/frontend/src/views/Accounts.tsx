@@ -2,12 +2,11 @@ import { useMemo, useState } from "react";
 import type { Bridge } from "../lib/bridge";
 import { toError } from "../lib/bridge";
 import { bucketLabel, formatDateTime, matchesQuery, relativeTime } from "../lib/format";
-import type { Account, BucketStatus, Credential, Owner, ProviderType, ServiceStatus } from "../lib/types";
-import { Badge, ConfirmDialog, Empty, healthTone } from "../ui";
+import type { Account, BucketStatus, Credential, Owner, ServiceStatus } from "../lib/types";
+import { Badge, ConfirmDialog, Empty, healthTone, Icon } from "../ui";
 
 const PRESET_COMMERCIAL = "__new_tamu_commercial__";
 const PRESET_HOSTED = "__new_tamu_hosted__";
-const PRESET_OPENAI = "__new_openai_compat__";
 
 const emptyAccount = (ownerId: string, bucketId: string): Account => ({
   id: "",
@@ -31,6 +30,8 @@ const emptyAccount = (ownerId: string, bucketId: string): Account => ({
 export function AccountsView({
   bridge,
   status,
+  quickAdd,
+  onCopyKey,
   owners,
   buckets,
   accounts,
@@ -40,6 +41,8 @@ export function AccountsView({
   onRefresh,
 }: {
   bridge: Bridge;
+  quickAdd?: boolean;
+  onCopyKey: () => void;
   status: ServiceStatus | null;
   owners: Owner[];
   buckets: BucketStatus[];
@@ -55,15 +58,12 @@ export function AccountsView({
   const [secretFor, setSecretFor] = useState<{ accountId: string; cred?: Credential } | null>(null);
   const [secret, setSecret] = useState("");
   const [alias, setAlias] = useState("");
-  const [quickOpen, setQuickOpen] = useState(false);
-  const [quickTarget, setQuickTarget] = useState("");
-  const [quickAlias, setQuickAlias] = useState("tamu-primary");
+  const [quickOpen, setQuickOpen] = useState(!!quickAdd);
+  const [quickTarget, setQuickTarget] = useState(accounts[0]?.id ?? PRESET_COMMERCIAL);
+  const [quickAlias, setQuickAlias] = useState(credentials.length ? `key-${credentials.length + 1}` : "tamu-primary");
   const [quickSecret, setQuickSecret] = useState("");
-  const [quickBaseURL, setQuickBaseURL] = useState("https://api.openai.com");
-  const [quickPrefix, setQuickPrefix] = useState("/v1");
   const [quickName, setQuickName] = useState("");
   const [quickTestAfter, setQuickTestAfter] = useState(true);
-  const [confirmLocalCopy, setConfirmLocalCopy] = useState(false);
   const [confirmLocalRotate, setConfirmLocalRotate] = useState(false);
   const [remove, setRemove] = useState<{ kind: "account" | "credential"; id: string; name: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -78,13 +78,13 @@ export function AccountsView({
             bucket: bs.bucket,
             accounts: accounts
               .filter((a) => a.owner_id === owner.id && a.budget_bucket_id === bs.bucket.id)
-              .filter((a) => matchesQuery(query, a.name, a.base_url, owner.name, bs.bucket.name))
+              .filter((a) => matchesQuery(query, a.name, a.base_url, owner.name, bs.bucket.name, ...credentials.filter((c) => c.account_id === a.id).map((c) => c.alias)))
               .sort((a, b) => a.priority - b.priority),
           })),
         };
       })
       .filter((g) => g.buckets.some((b) => b.accounts.length) || matchesQuery(query, g.owner.name));
-  }, [owners, buckets, accounts, query]);
+  }, [owners, buckets, accounts, credentials, query]);
 
   const run = async (fn: () => Promise<void>, ok?: string) => {
     setBusy(true);
@@ -125,8 +125,6 @@ export function AccountsView({
     setQuickTarget(accounts[0]?.id ?? PRESET_COMMERCIAL);
     setQuickAlias(credentials.length === 0 ? "tamu-primary" : `key-${credentials.length + 1}`);
     setQuickSecret("");
-    setQuickBaseURL("https://api.openai.com");
-    setQuickPrefix("/v1");
     setQuickName("");
     setQuickTestAfter(true);
     setQuickOpen(true);
@@ -139,35 +137,21 @@ export function AccountsView({
       return;
     }
     const trimmedAlias = quickAlias.trim() || "tamu-primary";
-    const owner = owners[0];
+    const owner = owners.find((o) => o.id === status?.active_owner_id) ?? owners[0];
     if (!owner) {
       onToast("error", "Create an owner before adding an API key.");
       return;
     }
     void run(async () => {
       let accountId = quickTarget;
-      if (quickTarget === PRESET_COMMERCIAL || quickTarget === PRESET_HOSTED || quickTarget === PRESET_OPENAI) {
+      if (quickTarget === PRESET_COMMERCIAL || quickTarget === PRESET_HOSTED) {
         const ownerBuckets = buckets.filter((b) => b.bucket.owner_id === owner.id).map((b) => b.bucket);
-        let bucket =
-          quickTarget === PRESET_COMMERCIAL
-            ? ownerBuckets.find((b) => b.bucket_key === "commercial_cloud")
-            : quickTarget === PRESET_HOSTED
-              ? ownerBuckets.find((b) => b.bucket_key === "tamus_hosted")
-              : ownerBuckets.find((b) => b.bucket_key === "custom") ?? ownerBuckets.find((b) => b.bucket_key === "unknown") ?? ownerBuckets[0];
-        if (!bucket) bucket = ownerBuckets[0];
-        if (!bucket) throw new Error("No budget bucket available for the selected owner.");
-        const isOpenAI = quickTarget === PRESET_OPENAI;
+        const commercial = quickTarget === PRESET_COMMERCIAL;
+        const bucket = ownerBuckets.find((b) => b.bucket_key === (commercial ? "commercial_cloud" : "tamus_hosted"));
+        if (!bucket) throw new Error("This owner has no matching TAMU budget bucket.");
         const created = await bridge.UpsertAccount({
           ...emptyAccount(owner.id, bucket.id),
-          provider_type: isOpenAI ? "openai_compatible" : "tamu",
-          name:
-            quickName.trim() ||
-            (quickTarget === PRESET_COMMERCIAL ? "TAMU Commercial" : quickTarget === PRESET_HOSTED ? "TAMU Hosted" : "OpenAI-Compatible Provider"),
-          base_url: isOpenAI ? quickBaseURL.trim() || "https://api.openai.com" : "https://chat-api.tamu.ai",
-          upstream_prefix: isOpenAI ? quickPrefix.trim() || "/v1" : "/openai",
-          supports_tools: true,
-          supports_responses: true,
-          supports_streaming: true,
+          name: quickName.trim() || (commercial ? "TAMU Commercial" : "TAMU Hosted"),
         });
         accountId = created.id;
       }
@@ -248,12 +232,12 @@ export function AccountsView({
       </div>
       <div className="row">
         <button type="button" className="primary" onClick={openQuickAdd}>
-          Add API Key
+          <Icon name="plus" size={15} />Add API Key
         </button>
         <button
           type="button"
           onClick={() => {
-            const owner = owners[0];
+            const owner = owners.find((o) => o.id === status?.active_owner_id) ?? owners[0];
             const bucket = buckets.find((b) => b.bucket.owner_id === owner?.id)?.bucket;
             if (!owner || !bucket) {
               onToast("error", "Create an owner and budget bucket before adding an account.");
@@ -286,22 +270,22 @@ export function AccountsView({
       {grouped.length === 0 ? <Empty>No accounts match this search.</Empty> : null}
 
       {grouped.map(({ owner, buckets: ownerBuckets }) => (
-        <section key={owner.id} className="card">
+        <section key={owner.id} className="owner">
           <div className="row">
             <h3>{owner.name}</h3>
             <Badge>{owner.kind === "org_pool" ? "Org pool" : "Individual"}</Badge>
             {owner.institutional_approval_ref ? <Badge tone="info">{owner.institutional_approval_ref}</Badge> : null}
           </div>
           {ownerBuckets.map(({ bucket, accounts: accts }) => (
-            <div key={bucket.id} className="stack" style={{ marginTop: 12 }}>
+            <div key={bucket.id} className="stack owner-group">
               <h4>
-                {bucketLabel(bucket.bucket_key)} · {bucket.name}
+                {bucket.name || bucketLabel(bucket.bucket_key)}
               </h4>
               {accts.length === 0 ? <p className="muted">No accounts in this budget.</p> : null}
               {accts.map((acct) => {
                 const keys = credentials.filter((c) => c.account_id === acct.id).sort((a, b) => a.priority - b.priority);
                 return (
-                  <article key={acct.id} className="card">
+                  <article key={acct.id} className="card keys">
                     <div className="row">
                       <strong>{acct.name}</strong>
                       <Badge tone={acct.enabled ? "ok" : "default"}>{acct.enabled ? "enabled" : "paused"}</Badge>
@@ -412,7 +396,7 @@ export function AccountsView({
           key (never your upstream TAMU key) when connecting IDEs.
         </p>
         <div className="row">
-          <button type="button" onClick={() => setConfirmLocalCopy(true)}>
+          <button type="button" onClick={onCopyKey}>
             Copy Local Key
           </button>
           <button type="button" onClick={() => setConfirmLocalRotate(true)}>
@@ -442,36 +426,17 @@ export function AccountsView({
               ))}
               <option value={PRESET_COMMERCIAL}>+ New TAMU Commercial Cloud ($20/day)</option>
               <option value={PRESET_HOSTED}>+ New TAMU Hosted ($100/day)</option>
-              <option value={PRESET_OPENAI}>+ New OpenAI-compatible provider</option>
             </select>
           </label>
-          {quickTarget === PRESET_COMMERCIAL || quickTarget === PRESET_HOSTED || quickTarget === PRESET_OPENAI ? (
+          {quickTarget === PRESET_COMMERCIAL || quickTarget === PRESET_HOSTED ? (
             <label>
               Account name
               <input
                 value={quickName}
                 onChange={(e) => setQuickName(e.target.value)}
-                placeholder={
-                  quickTarget === PRESET_COMMERCIAL
-                    ? "TAMU Commercial"
-                    : quickTarget === PRESET_HOSTED
-                      ? "TAMU Hosted"
-                      : "OpenAI-Compatible Provider"
-                }
+                placeholder={quickTarget === PRESET_COMMERCIAL ? "TAMU Commercial" : "TAMU Hosted"}
               />
             </label>
-          ) : null}
-          {quickTarget === PRESET_OPENAI ? (
-            <div className="grid two">
-              <label>
-                Base URL
-                <input value={quickBaseURL} onChange={(e) => setQuickBaseURL(e.target.value)} placeholder="https://api.openai.com" />
-              </label>
-              <label>
-                Upstream prefix
-                <input value={quickPrefix} onChange={(e) => setQuickPrefix(e.target.value)} placeholder="/v1" />
-              </label>
-            </div>
           ) : null}
           <label>
             Key alias
@@ -509,33 +474,12 @@ export function AccountsView({
             Name
             <input value={editing.name} onChange={(e) => setEditing({ ...editing, name: e.target.value })} />
           </label>
-          <div className="grid two">
-            <label>
-              Provider type
-              <select
-                value={editing.provider_type}
-                onChange={(e) => {
-                  const pt = e.target.value as ProviderType;
-                  setEditing({
-                    ...editing,
-                    provider_type: pt,
-                    base_url: pt === "tamu" ? "https://chat-api.tamu.ai" : editing.base_url,
-                    upstream_prefix: pt === "tamu" ? "/openai" : "/v1",
-                  });
-                }}
-              >
-                <option value="tamu">TAMU</option>
-                <option value="openai_compatible">OpenAI-compatible</option>
-              </select>
-            </label>
-            <label>
-              Upstream prefix
-              <input value={editing.upstream_prefix} onChange={(e) => setEditing({ ...editing, upstream_prefix: e.target.value })} />
-            </label>
-          </div>
           <label>
             Owner
-            <select value={editing.owner_id} onChange={(e) => setEditing({ ...editing, owner_id: e.target.value })}>
+            <select value={editing.owner_id} onChange={(e) => setEditing({
+              ...editing, owner_id: e.target.value,
+              budget_bucket_id: buckets.find((b) => b.bucket.owner_id === e.target.value)?.bucket.id ?? "",
+            })}>
               {owners.map((o) => (
                 <option key={o.id} value={o.id}>
                   {o.name}
@@ -557,7 +501,7 @@ export function AccountsView({
           </label>
           <label>
             Base URL
-            <input value={editing.base_url} onChange={(e) => setEditing({ ...editing, base_url: e.target.value })} />
+            <input value={editing.base_url} readOnly />
           </label>
           <div className="grid three">
             <label>
@@ -646,23 +590,6 @@ export function AccountsView({
               </label>
             </div>
           ) : null}
-        </ConfirmDialog>
-      ) : null}
-
-      {confirmLocalCopy ? (
-        <ConfirmDialog
-          title="Copy local key?"
-          confirmLabel="Copy key to clipboard"
-          onCancel={() => setConfirmLocalCopy(false)}
-          onConfirm={() => {
-            setConfirmLocalCopy(false);
-            void run(async () => {
-              const res = await bridge.GetLocalKey(true);
-              onToast("success", `Local key copied (${res.masked}). It is not shown in this window.`);
-            });
-          }}
-        >
-          <p>The full local bearer key is placed on your clipboard and never rendered in this window.</p>
         </ConfirmDialog>
       ) : null}
 

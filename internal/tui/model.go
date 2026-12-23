@@ -13,6 +13,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/jeelo-byte/tamumux/internal/api"
+	"github.com/jeelo-byte/tamumux/internal/integrations"
 	"github.com/jeelo-byte/tamumux/internal/ipc"
 )
 
@@ -101,6 +102,7 @@ type Model struct {
 	form                                      *form
 	detail                                    string
 	detailOffset                              int
+	overviewDetail                            string
 	feedback                                  string
 	update                                    *api.UpdateCheckResult
 	live                                      []api.ControlEvent
@@ -199,6 +201,9 @@ func (m *Model) refresh() tea.Cmd {
 			d.events, msg.err = client.ListAuditEvents(ctx, 100, "")
 		case Integrations:
 			d.clients, msg.err = client.ListIntegrations(ctx)
+			for i := range d.clients {
+				integrations.ObserveTraffic(&d.clients[i], d.status.ConfirmedClientSeen)
+			}
 			d.models, _ = client.ListModels(ctx, false)
 		}
 		return msg
@@ -251,6 +256,7 @@ func (m *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			m.feedback = api.RedactSecrets(msg.err.Error())
 		} else {
 			m.feedback, m.detail, m.detailOffset = msg.message, msg.detail, 0
+			m.overviewDetail = ""
 			if msg.update != nil {
 				m.update = msg.update
 			}
@@ -297,6 +303,7 @@ func (m *Model) key(msg tea.KeyMsg) tea.Cmd {
 		switch value {
 		case "esc", "enter", "?":
 			m.showHelp, m.detail = false, ""
+			m.overviewDetail = ""
 		case "j", "down":
 			m.detailOffset = min(m.detailOffset+1, max(0, strings.Count(m.detail, "\n")))
 		case "k", "up":

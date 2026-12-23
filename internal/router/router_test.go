@@ -948,3 +948,17 @@ func TestFallbackReservationUsesTheFallbackPrice(t *testing.T) {
 		t.Fatalf("%+v", res)
 	}
 }
+
+func TestAnthropicMessagesEndpointIsRouted(t *testing.T) {
+	h := newHarness(t)
+	h.account("a", store.DefaultOwnerID, store.DefaultCommercialBucketID, 1, nil)
+	sim := h.simulate(api.SimulateRouteRequest{Model: "m", Endpoint: "/v1/messages", Stream: true, NeedsTools: true})
+	if sim.Selected == nil || sim.Selected.AccountID != "a" {
+		t.Fatalf("expected /v1/messages to route to account a, got %+v", sim)
+	}
+	res := h.reserve(RouteRequest{Model: "m", Endpoint: "/v1/messages", Stream: true, NeedsTools: true})
+	if res == nil || res.Account.ID != "a" {
+		t.Fatalf("expected reservation on /v1/messages, got %+v", res)
+	}
+	h.settle(res, 100)
+}

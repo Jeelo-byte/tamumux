@@ -1,57 +1,207 @@
 import { useEffect, useState } from "react";
-import type { Bridge } from "../lib/bridge";
-import { toError } from "../lib/bridge";
+import type { Destination, ViewId } from "../App";
+import { toError, type Bridge } from "../lib/bridge";
 import {
+  anthropicURL,
   bucketLabel,
-  formatCountdown,
   formatDateTime,
   formatDuration,
+  formatInt,
   formatMicroUSD,
+  formatReset,
+  formatTokens,
   matchesQuery,
   pct,
   resetClockLabel,
   strategyLabel,
+  todayTokens,
 } from "../lib/format";
-import type { Account, BucketStatus, Credential, IntegrationStatus, ModelInfo, RequestRecord, ServiceStatus } from "../lib/types";
-import { Badge, ConfirmDialog, Empty, provenanceBadge } from "../ui";
+import type {
+  Account,
+  AccountUsageSummary,
+  BucketStatus,
+  Credential,
+  IntegrationStatus,
+  ModelInfo,
+  RequestRecord,
+  ServiceStatus,
+} from "../lib/types";
+import { Badge, ConfirmDialog, Empty, Icon, provenanceBadge } from "../ui";
+
+type Navigate = (view: ViewId, target?: Destination) => void;
+
+function Meter({ name, used, warning, stopped }: { name: string; used: number; warning: boolean; stopped: boolean }) {
+  const value = Math.min(100, Math.max(0, used * 100));
+  return (
+    <div
+      className={`budget-bar ${stopped ? "stop" : warning ? "warn" : ""}`}
+      role="meter"
+      aria-label={name}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={Math.round(value)}
+    >
+      <span style={{ width: `${value}%` }} />
+    </div>
+  );
+}
 
 function BudgetCard({ status, now }: { status: BucketStatus; now: number }) {
   const b = status.bucket;
-  const resetAt = Date.parse(status.reset_at);
-  const seconds = Number.isFinite(resetAt) ? Math.max(0, Math.round((resetAt - now) / 1000)) : status.seconds_until_reset;
-  const usedFrac =
+  const name = bucketLabel(b.bucket_key);
+  const remaining = status.projected_remaining_microusd;
+  const local = status.local_spend_window_microusd;
+  const limit = b.daily_limit_microusd;
+  const used =
     status.remaining_fraction != null
       ? 1 - status.remaining_fraction
-      : b.daily_limit_microusd > 0
-        ? Math.min(1, status.local_spend_window_microusd / b.daily_limit_microusd)
+      : limit > 0
+        ? (remaining == null ? local : limit - remaining) / limit
         : 0;
-  const barClass = status.hard_stopped ? "stop" : status.warning_triggered ? "warn" : "";
-  const badge = provenanceBadge(status.evidence_label, status.has_unknown_costs, status.projected_remaining_microusd);
+  const evidence = provenanceBadge(status.evidence_label, status.has_unknown_costs, remaining);
   return (
-    <article className="card" data-testid={`budget-${b.bucket_key}`}>
+    <article className="card budget stack" data-testid={`budget-${b.bucket_key}`}>
       <div className="row">
-        <h3>{bucketLabel(b.bucket_key)}</h3>
+        <Icon name={b.bucket_key === "commercial_cloud" ? "cloud" : "server"} size={19} />
+        <h4>{name}</h4>
         <span className="spacer" />
-        <Badge tone={badge === "Unknown/partial" ? "warn" : "info"}>{badge}</Badge>
-        {status.has_unknown_costs && badge !== "Unknown/partial" ? <Badge tone="warn">Unknown/partial</Badge> : null}
+        <Badge tone={evidence === "Unknown/partial" ? "warn" : "info"}>{evidence}</Badge>
+        {status.has_unknown_costs && evidence !== "Unknown/partial" && <Badge tone="warn">Unknown/partial</Badge>}
       </div>
-      <p className="muted">
-        Daily limit {formatMicroUSD(b.daily_limit_microusd)} · reset {resetClockLabel(b.reset_hour, b.reset_minute, b.reset_timezone)}
-      </p>
-      <div className={`budget-bar ${barClass}`} role="meter" aria-label={`${bucketLabel(b.bucket_key)} remaining`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round((status.remaining_fraction ?? 0) * 100)}>
-        <span style={{ width: `${Math.max(0, Math.min(100, usedFrac * 100))}%` }} />
+      <div className="row baseline">
+        <strong className="amount">{formatMicroUSD(remaining ?? local)}</strong>
+        <span className="muted">{remaining == null ? "observed" : "projected left"}</span>
+        <span className="spacer" />
+        <strong>{formatMicroUSD(limit)}/day</strong>
       </div>
-      <div className="row" style={{ marginTop: 8 }}>
-        <strong>{formatMicroUSD(status.projected_remaining_microusd)}</strong>
-        <span className="muted">projected remaining · {pct(status.remaining_fraction)}</span>
+      {limit > 0 && (
+        <Meter name={name + " budget used"} used={used} warning={status.warning_triggered} stopped={status.hard_stopped} />
+      )}
+      <div className="row small">
+        <span>{remaining == null ? "Remaining unknown" : `${formatMicroUSD(local)} observed`}</span>
+        <span className="spacer" />
+        {status.hard_stopped && <Badge tone="danger">Hard stop</Badge>}
+        {limit > 0 && (
+          <strong>
+            {pct(used)} {remaining == null ? "observed" : "used"}
+          </strong>
+        )}
       </div>
-      <p className="muted">
-        Local spend {formatMicroUSD(status.local_spend_window_microusd)} · {status.coverage_label}
-      </p>
-      <p>
-        Resets in <span className="countdown" data-testid={`countdown-${b.bucket_key}`}>{formatCountdown(seconds)}</span>
-        <span className="muted"> · {resetClockLabel(b.reset_hour, b.reset_minute, b.reset_timezone || "America/Chicago")}</span>
-      </p>
+      <div className="row small muted ruled">
+        <Icon name="clock" size={14} />
+        Resets in
+        <strong className="countdown" data-testid={`countdown-${b.bucket_key}`}>
+          {formatReset(status.reset_at, now)}
+        </strong>
+        <span className="spacer" />
+        {resetClockLabel(b.reset_hour, b.reset_minute, b.reset_timezone)}
+      </div>
+    </article>
+  );
+}
+
+// Older daemons lack account-level usage. Never attribute a shared bucket's spend to each account.
+function fallbackSummary(account: Account, credentials: Credential[], buckets: BucketStatus[]) {
+  const keys = credentials.filter((c) => c.account_id === account.id);
+  const b = buckets.find((bs) => bs.bucket.id === account.budget_bucket_id);
+  return {
+    account_id: account.id,
+    account_name: account.name,
+    enabled: account.enabled,
+    bucket_id: account.budget_bucket_id,
+    bucket_name: b?.bucket.name ?? "Unknown",
+    keys_healthy: keys.filter((c) => c.enabled && c.has_secret && c.state === "active").length,
+    keys_total: keys.length,
+    daily_limit_microusd: b?.bucket.daily_limit_microusd,
+    projected_remaining_microusd: b?.projected_remaining_microusd,
+    remaining_fraction: b?.remaining_fraction,
+    reset_at: b?.reset_at,
+    warning_triggered: b?.warning_triggered ?? false,
+    hard_stopped: b?.hard_stopped ?? false,
+  };
+}
+
+function AccountCard({
+  account,
+  now,
+  navigate,
+}: {
+  account: AccountUsageSummary | ReturnType<typeof fallbackSummary>;
+  now: number;
+  navigate: Navigate;
+}) {
+  const a = account;
+  const usage = "requests_today" in a ? a : undefined;
+  const limit = a.daily_limit_microusd;
+  const cost = usage?.known_cost_today_microusd;
+  const share = limit && cost != null ? cost / limit : null;
+  return (
+    <article className="card account stack" data-testid={`account-${a.account_id}`} aria-label={a.account_name}>
+      <div className="row">
+        <h4>{a.account_name}</h4>
+        <span className="spacer" />
+        <Badge tone={a.enabled ? "ok" : "default"}>{a.enabled ? "Enabled" : "Paused"}</Badge>
+      </div>
+      <div className="row small">
+        <Badge>{a.bucket_name || "Unknown"}</Badge>
+        <span className={a.keys_healthy ? "muted" : "warning"}>
+          {a.keys_healthy}/{a.keys_total} healthy keys
+        </span>
+      </div>
+      <dl className="stats">
+        <div>
+          <dt>Requests</dt>
+          <dd>{formatInt(usage?.requests_today)}</dd>
+        </div>
+        <div>
+          <dt>Tokens</dt>
+          <dd>{formatInt(usage?.total_tokens_today)}</dd>
+        </div>
+        <div>
+          <dt>Spend</dt>
+          <dd>{formatMicroUSD(cost)}</dd>
+        </div>
+      </dl>
+      <div className="row small">
+        <span>{share != null ? `${pct(share)} of ${formatMicroUSD(limit)}` : "Account usage unavailable"}</span>
+        <span className="spacer" />
+        {a.hard_stopped ? (
+          <Badge tone="danger">Hard stop</Badge>
+        ) : usage?.unknown_cost_today_count ? (
+          <Badge tone="warn">Partial</Badge>
+        ) : null}
+      </div>
+      {share != null && (
+        <Meter
+          name={a.account_name + " share of daily limit"}
+          used={share}
+          warning={a.warning_triggered}
+          stopped={a.hard_stopped}
+        />
+      )}
+      <div className="row small muted">
+        <span>
+          {a.projected_remaining_microusd == null
+            ? "Bucket balance unknown"
+            : `${formatMicroUSD(a.projected_remaining_microusd)} projected left`}
+        </span>
+        <span className="spacer" />
+        <span>Reset in {formatReset(a.reset_at, now)}</span>
+      </div>
+      <div className="row ruled">
+        <button type="button" className="link" onClick={() => navigate("accounts", { search: a.account_name })}>
+          Manage keys
+        </button>
+        <span className="spacer" />
+        <button
+          type="button"
+          className="link"
+          disabled={!a.bucket_id}
+          onClick={() => navigate("usage", { bucketId: a.bucket_id })}
+        >
+          Record snapshot
+        </button>
+      </div>
     </article>
   );
 }
@@ -62,43 +212,51 @@ export function OverviewView({
   requests,
   accounts,
   credentials,
+  buckets,
   models,
   integrations,
   query,
   onToast,
   onRefresh,
   onNavigate,
+  onCopyKey,
 }: {
   bridge: Bridge;
   status: ServiceStatus | null;
   requests: RequestRecord[];
   accounts: Account[];
   credentials: Credential[];
+  buckets: BucketStatus[];
   models: ModelInfo[];
   integrations: IntegrationStatus[];
   query: string;
   onToast: (level: string, message: string) => void;
   onRefresh: () => Promise<void>;
-  onNavigate: (view: "overview" | "accounts" | "routing" | "usage" | "connections" | "activity") => void;
+  onNavigate: Navigate;
+  onCopyKey: () => void;
 }) {
-  const [now, setNow] = useState(Date.now());
+  const [now, setNow] = useState(Date.now);
   const [busy, setBusy] = useState(false);
-  const [confirmKey, setConfirmKey] = useState(false);
   const [confirmStop, setConfirmStop] = useState(false);
-
   useEffect(() => {
-    const t = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(t);
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
   }, []);
 
-  const buckets = (status?.buckets ?? []).filter((b) => b.bucket.bucket_key === "commercial_cloud" || b.bucket.bucket_key === "tamus_hosted");
-  const feed = requests.filter((r) => matchesQuery(query, r.local_request_id, r.client_name, r.requested_model, r.selected_model, r.status, r.route_reason));
+  const allBuckets = status?.buckets?.length ? status.buckets : buckets;
+  const budgets = allBuckets.filter(
+    ({ bucket }) => bucket.bucket_key === "commercial_cloud" || bucket.bucket_key === "tamus_hosted",
+  );
+  const summaries = status?.account_summaries?.length
+    ? status.account_summaries
+    : accounts.map((a) => fallbackSummary(a, credentials, allBuckets));
+  const visible = summaries.filter((a) => matchesQuery(query, a.account_name, a.bucket_name, a.enabled ? "enabled" : "paused"));
+  const feed = requests.filter((r) =>
+    matchesQuery(query, r.local_request_id, r.client_name, r.requested_model, r.selected_model, r.status, r.route_reason),
+  );
   const opencode = integrations.find((i) => i.id === "opencode");
   const chatModelIds = models.filter((m) => m.supports_chat).map((m) => m.id);
-  const activeCreds = credentials.filter((c) => c.enabled && c.has_secret && c.state === "active").length;
-  const setupStep1Done = credentials.length > 0;
-  const setupStep2Done = models.length > 0;
-  const setupStep3Done = !!(opencode?.configured && opencode?.plugin_installed);
+  const anthropic = anthropicURL(status);
 
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -112,157 +270,214 @@ export function OverviewView({
     }
   };
 
+  if (!status?.running) return <Empty>Start the local service to see usage, budgets and routing activity.</Empty>;
+
   return (
-    <div className="stack">
-      <section className="card">
-        <div className="row">
-          <h3>Service</h3>
-          <Badge tone={status?.running ? "ok" : "warn"}>{status?.running ? "Running" : "Stopped"}</Badge>
-          <span className="spacer" />
-          {status?.running ? (
-            <button type="button" disabled={busy} onClick={() => setConfirmStop(true)}>
-              Stop service
-            </button>
-          ) : (
-            <button type="button" className="primary" disabled={busy} onClick={() => run(async () => { await bridge.StartService(); onToast("success", "Service started"); })}>
-              Start Service
-            </button>
-          )}
+    <div className="stack dashboard">
+      <section className="metrics" aria-label="Today’s usage">
+        <div className="card metric featured">
+          <div>
+            <Icon name="tokens" />
+            Total tokens today
+          </div>
+          <strong>{formatInt(todayTokens(status))}</strong>
+          <span>
+            {formatTokens(status.today_input_tokens)} in · {formatTokens(status.today_output_tokens)} out
+          </span>
         </div>
-        <p>
-          Inference port <strong>{status?.inference_port || 4000}</strong>
-          {" · "}
-          <span className="muted">{status?.inference_url || "http://127.0.0.1:4000/v1"}</span>
-        </p>
-        <p className="muted">
-          Uptime {formatDuration(status?.uptime_seconds)} · in flight {status?.active_in_flight ?? 0} · vault {status?.vault_backend || "—"}
-        </p>
-        <div className="row">
-          <button
-            type="button"
-            onClick={() =>
-              run(async () => {
-                const url = await bridge.CopyEndpointURL();
-                onToast("success", `Endpoint URL copied: ${url}`);
-              })
-            }
-          >
-            Copy URL
-          </button>
-          <button type="button" onClick={() => setConfirmKey(true)}>
-            Copy Local Key
-          </button>
+        <div className="card metric">
+          <div>
+            <Icon name="pulse" />
+            Requests today
+          </div>
+          <strong>{formatInt(status.today_requests)}</strong>
+          <span>{status.active_in_flight} active now</span>
+        </div>
+        <div className="card metric">
+          <div>
+            <Icon name="cost" />
+            Estimated spend today
+          </div>
+          <strong>{formatMicroUSD(status.today_cost_microusd)}</strong>
+          <span>Priced usage · active owner</span>
+        </div>
+        <div className="card metric">
+          <div>
+            <Icon name="accounts" />
+            Connected accounts
+          </div>
+          <strong>{status.accounts_count}</strong>
+          <span>
+            {status.accounts_count} accounts · {status.credentials_count} keys
+          </span>
         </div>
       </section>
 
-      {status?.running ? (
-        <section className="card" data-testid="quick-setup">
-          <div className="row">
-            <h3>Quick Setup</h3>
-            <span className="spacer" />
-            <span className="muted">
-              {accounts.length} account(s) · {activeCreds} active key(s)
-            </span>
+      <section className="card stack gateway">
+        <div className="row">
+          <h3>Local gateway</h3>
+          <Badge tone="ok">Running</Badge>
+          <span className="muted small">
+            Up {formatDuration(status.uptime_seconds)} · {status.vault_backend || "OS vault"}
+          </span>
+          <span className="spacer" />
+          <button type="button" onClick={onCopyKey}>
+            <Icon name="key" size={15} />
+            Copy Local Key
+          </button>
+          <button type="button" disabled={busy} onClick={() => setConfirmStop(true)}>
+            Stop service
+          </button>
+        </div>
+        <div className="grid two">
+          <div className="endpoint">
+            <span>OpenAI</span>
+            <code>{status.inference_url || `http://127.0.0.1:${status.inference_port || 4000}/v1`}</code>
+            <button
+              type="button"
+              className="icon-button"
+              title="Copy OpenAI URL"
+              aria-label="Copy URL"
+              onClick={() =>
+                void bridge
+                  .CopyEndpointURL()
+                  .then(() => onToast("success", "OpenAI URL copied"))
+                  .catch((e) => onToast("error", toError(e).message))
+              }
+            >
+              <Icon name="copy" size={15} />
+            </button>
           </div>
-          <div className="grid three">
-            <div className="card">
-              <div className="row">
-                <strong>1. API Keys</strong>
-                <span className="spacer" />
-                <Badge tone={setupStep1Done ? "ok" : "warn"}>{setupStep1Done ? "Configured" : "Action needed"}</Badge>
-              </div>
-              <p className="muted" style={{ marginBottom: 10 }}>
-                {credentials.length > 0 ? `${credentials.length} key(s) stored in OS vault.` : "Add your TAMU or OpenAI-compatible key."}
-              </p>
-              <button type="button" onClick={() => onNavigate("accounts")}>
-                Manage API Keys
-              </button>
-            </div>
-            <div className="card">
-              <div className="row">
-                <strong>2. Models</strong>
-                <span className="spacer" />
-                <Badge tone={setupStep2Done ? "ok" : "warn"}>{setupStep2Done ? `${models.length} discovered` : "Not refreshed"}</Badge>
-              </div>
-              <p className="muted" style={{ marginBottom: 10 }}>
-                Discover available chat models from your active keys.
-              </p>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() =>
-                  run(async () => {
-                    const list = await bridge.ListModels(true);
-                    onToast("success", `Discovered ${list.length} model(s)`);
-                  })
+          <div className="endpoint">
+            <span>Anthropic · Claude Code</span>
+            <code>{anthropic}</code>
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="Copy Anthropic URL"
+              title="Copy Anthropic URL"
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(anthropic);
+                  onToast("success", "Anthropic URL copied");
+                } catch {
+                  onToast("warning", "Clipboard unavailable. Select and copy the Anthropic URL.");
                 }
-              >
-                Refresh Models
-              </button>
-            </div>
-            <div className="card">
-              <div className="row">
-                <strong>3. OpenCode &amp; Plugins</strong>
-                <span className="spacer" />
-                <Badge tone={setupStep3Done ? "ok" : opencode?.supported === false ? "danger" : "info"}>
-                  {setupStep3Done ? "Connected" : opencode?.supported === false ? "Unsupported" : "Ready"}
-                </Badge>
-              </div>
-              <p className="muted" style={{ marginBottom: 10 }}>
-                Install the bundled plugin, sync models, and configure OpenCode in one click.
-              </p>
-              <div className="row">
-                <button
-                  type="button"
-                  className="primary"
-                  disabled={busy || !opencode?.supported}
-                  onClick={() =>
-                    run(async () => {
-                      const res = await bridge.InstallIntegration("opencode", {
-                        dry_run: false,
-                        config_path: opencode?.config_path,
-                        model_ids: chatModelIds.length ? chatModelIds : undefined,
-                        sync_service_env: true,
-                      });
-                      onToast("success", res.message || "OpenCode configured with plugin");
-                    })
-                  }
-                >
-                  One-Click OpenCode Setup
-                </button>
-                <button type="button" onClick={() => onNavigate("connections")}>
-                  All Clients
-                </button>
-              </div>
-            </div>
+              }}
+            >
+              <Icon name="copy" size={15} />
+            </button>
           </div>
-        </section>
-      ) : null}
+        </div>
+      </section>
 
-      <section className="card">
-        <h3>Active route</h3>
-        {status?.last_route_model ? (
-          <p>
-            <strong>{status.last_route_model}</strong>
-            {status.last_route_alias ? ` via ${status.last_route_alias}` : ""}{" "}
-            <Badge tone="accent">{status.last_route_reason || "no reason recorded"}</Badge>
-            <span className="muted"> · strategy {strategyLabel(status.active_strategy || "")}</span>
-          </p>
+      <section className="stack">
+        <div className="row">
+          <h3>Budget buckets</h3>
+          <span className="spacer" />
+          <button type="button" className="link" onClick={() => onNavigate("usage")}>
+            View usage <Icon name="arrow" size={15} />
+          </button>
+        </div>
+        {budgets.length ? (
+          <div className="grid two">
+            {budgets.map((b) => (
+              <BudgetCard key={b.bucket.id} status={b} now={now} />
+            ))}
+          </div>
         ) : (
-          <Empty>No requests routed yet.</Empty>
+          <Empty>No daily budgets available.</Empty>
         )}
       </section>
 
-      <div className="grid two">
-        {buckets.length ? buckets.map((b) => <BudgetCard key={b.bucket.id} status={b} now={now} />) : <Empty>Budget windows appear after the service starts.</Empty>}
-      </div>
+      <section className="stack">
+        <div className="row">
+          <h3>Accounts today</h3>
+          <span className="spacer" />
+          <button type="button" className="link" onClick={() => onNavigate("accounts")}>
+            Accounts &amp; Keys <Icon name="arrow" size={15} />
+          </button>
+        </div>
+        {visible.length ? (
+          <div className="grid account-grid">
+            {visible.map((a) => (
+              <AccountCard key={a.account_id} account={a} now={now} navigate={onNavigate} />
+            ))}
+          </div>
+        ) : (
+          <Empty>{query ? "No matching accounts." : "Add a TAMU API key to connect your first account."}</Empty>
+        )}
+      </section>
 
-      <section className="card">
-        <h3>Live request feed</h3>
-        {feed.length === 0 ? (
+      <section className="card row quick" data-testid="quick-setup">
+        <h3>Quick setup</h3>
+        <span className="spacer" />
+        <button type="button" className="primary" onClick={() => onNavigate("accounts", { quickAdd: true })}>
+          <Icon name="plus" size={15} />
+          Quick Add Key
+        </button>
+        <button type="button" onClick={() => onNavigate("accounts")}>
+          Manage API Keys
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() =>
+            run(async () => {
+              const list = await bridge.ListModels(true);
+              onToast("success", `Discovered ${list.length} model(s)`);
+            })
+          }
+        >
+          Refresh Models
+        </button>
+        {opencode?.supported && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() =>
+              run(async () => {
+                const res = await bridge.InstallIntegration("opencode", {
+                  dry_run: false,
+                  config_path: opencode.config_path,
+                  model_ids: chatModelIds.length ? chatModelIds : undefined,
+                  sync_service_env: true,
+                });
+                onToast("success", res.message || "OpenCode configured with plugin");
+              })
+            }
+          >
+            One-Click OpenCode Setup
+          </button>
+        )}
+        <button type="button" onClick={() => onNavigate("connections")}>
+          All Connections
+        </button>
+      </section>
+
+      <section className="card stack">
+        <div className="row">
+          <h3>Active route</h3>
+          <Badge tone="accent">{strategyLabel(status.active_strategy)}</Badge>
+          <span className="spacer" />
+          <button type="button" className="link" onClick={() => onNavigate("routing")}>
+            Routing &amp; Limits <Icon name="arrow" size={15} />
+          </button>
+        </div>
+        {status.last_route_model ? (
+          <div className="row">
+            <strong>{status.last_route_model}</strong>
+            {status.last_route_alias && `via ${status.last_route_alias}`}
+            <span className="muted">{status.last_route_reason}</span>
+          </div>
+        ) : (
+          <Empty>No requests routed yet.</Empty>
+        )}
+        <h4>Recent requests</h4>
+        {!feed.length ? (
           <Empty>No matching requests.</Empty>
         ) : (
-          <div className="table-wrap">
+          <div className="table-wrap" tabIndex={0}>
             <table>
               <thead>
                 <tr>
@@ -281,7 +496,7 @@ export function OverviewView({
                     <td>{r.client_name || "—"}</td>
                     <td>{r.selected_model || r.requested_model}</td>
                     <td>
-                      <Badge tone={r.status === "completed" ? "ok" : "danger"}>{r.status}</Badge>
+                      <Badge tone={r.status === "completed" ? "ok" : r.status === "failed" ? "danger" : "info"}>{r.status}</Badge>
                     </td>
                     <td>{r.route_reason || "—"}</td>
                     <td>{r.latency_ms} ms</td>
@@ -293,27 +508,7 @@ export function OverviewView({
         )}
       </section>
 
-      {confirmKey ? (
-        <ConfirmDialog
-          title="Copy local key?"
-          confirmLabel="Copy key to clipboard"
-          onCancel={() => setConfirmKey(false)}
-          onConfirm={() => {
-            setConfirmKey(false);
-            void run(async () => {
-              const res = await bridge.GetLocalKey(true);
-              onToast("success", `Local key copied (${res.masked}). It is not shown in this window.`);
-            });
-          }}
-        >
-          <p>
-            This copies the stable local bearer key to the OS clipboard so an IDE can authenticate to TamuMux. Anyone with the key can send
-            requests through this machine&apos;s gateway. The full key is never displayed in the GUI.
-          </p>
-        </ConfirmDialog>
-      ) : null}
-
-      {confirmStop ? (
+      {confirmStop && (
         <ConfirmDialog
           title="Stop TamuMux service?"
           confirmLabel="Stop service"
@@ -323,13 +518,13 @@ export function OverviewView({
             setConfirmStop(false);
             void run(async () => {
               await bridge.StopService(true);
-              onToast("warning", "Service stopped. IDE clients on 127.0.0.1 will fail until it starts again.");
+              onToast("warning", "Service stopped. IDE clients cannot connect until it starts again.");
             });
           }}
         >
           <p>Active streams will drain, then tamumuxd will exit. The desktop window stays open.</p>
         </ConfirmDialog>
-      ) : null}
+      )}
     </div>
   );
 }

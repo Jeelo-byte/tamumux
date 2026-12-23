@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +26,18 @@ import (
 
 const LocalKeyEnv = "TAMUMUX_LOCAL_API_KEY"
 
+var clientIDs = []string{"opencode", "continue", "cline", "generic", "cursor", "claude-code", "codex", "zed", "aider", "roo-code"}
+
+func ClientIDs() []string { return slices.Clone(clientIDs) }
+
+func FileBacked(id string) bool {
+	switch id {
+	case "opencode", "continue", "claude-code", "codex", "zed", "aider":
+		return true
+	}
+	return false
+}
+
 type Manager struct {
 	paths        config.Paths
 	mu           sync.Mutex
@@ -36,8 +49,8 @@ func NewManager(paths config.Paths) *Manager {
 }
 
 func (m *Manager) List(ctx context.Context) []api.IntegrationStatus {
-	result := make([]api.IntegrationStatus, 0, 5)
-	for _, id := range []string{"opencode", "continue", "cline", "generic", "cursor"} {
+	result := make([]api.IntegrationStatus, 0, len(clientIDs))
+	for _, id := range clientIDs {
 		status, err := m.Status(ctx, id, "")
 		if err != nil {
 			status.Notes = err.Error()
@@ -89,10 +102,12 @@ func (m *Manager) describe(ctx context.Context, id, configPath string) (api.Inte
 	case "cursor":
 		s.Name = "Cursor"
 		s.Limitation = "Cursor's custom-provider requests can go through Cursor's remote proxy. A remote proxy cannot reach this machine's localhost. TamuMux only listens on local loopback."
+	case "claude-code", "codex", "zed", "aider", "roo-code":
+		describeNewClient(&s)
 	default:
-		return s, fmt.Errorf("unknown integration %q (choose opencode, continue, cline, generic or cursor)", id)
+		return s, fmt.Errorf("unknown integration %q (choose %s)", id, strings.Join(clientIDs, ", "))
 	}
-	if s.ID != "opencode" && s.ID != "continue" {
+	if !FileBacked(s.ID) {
 		return s, nil
 	}
 	path, err := m.configPath(s.ID, configPath)
@@ -114,19 +129,18 @@ func (m *Manager) configPath(id, explicit string) (string, error) {
 	if explicit != "" {
 		return filepath.Abs(explicit)
 	}
+	if (m.paths.Profile != "" && m.paths.Profile != config.DefaultProfile) || os.Getenv("TAMUMUX_HOME") != "" {
+		if m.paths.RootDir == "" {
+			return "", errors.New("an isolated profile requires a root directory")
+		}
+		return chooseConfig(filepath.Join(m.paths.RootDir, "clients", id), id), nil
+	}
 	root, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	switch {
-	case m.paths.Profile != "" && m.paths.Profile != config.DefaultProfile,
-		os.Getenv("TAMUMUX_HOME") != "":
-		if m.paths.RootDir == "" {
-			return "", errors.New("an isolated profile requires a root directory")
-		}
-		root = filepath.Join(m.paths.RootDir, "clients")
-		return chooseConfig(filepath.Join(root, id), id), nil
-	case id == "opencode":
+	switch id {
+	case "opencode":
 		if path := os.Getenv("OPENCODE_CONFIG"); path != "" {
 			return filepath.Abs(path)
 		}
@@ -137,15 +151,34 @@ func (m *Manager) configPath(id, explicit string) (string, error) {
 			return filepath.Abs(chooseConfig(filepath.Join(dir, "opencode"), id))
 		}
 		return chooseConfig(filepath.Join(root, ".config", "opencode"), id), nil
-	default:
+	case "continue":
 		return chooseConfig(filepath.Join(root, ".continue"), id), nil
+	case "claude-code":
+		return chooseConfig(filepath.Join(root, ".claude"), id), nil
+	case "codex":
+		return chooseConfig(filepath.Join(root, ".codex"), id), nil
+	case "zed":
+		dir := os.Getenv("XDG_CONFIG_HOME")
+		if dir == "" {
+			dir = filepath.Join(root, ".config")
+		}
+		return filepath.Abs(chooseConfig(filepath.Join(dir, "zed"), id))
+	default: // aider
+		return chooseConfig(root, id), nil
 	}
 }
 
 func chooseConfig(dir, id string) string {
 	names := []string{"opencode.jsonc", "opencode.json"}
-	if id == "continue" {
+	switch id {
+	case "continue":
 		names = []string{"config.yaml", "config.yml", "config.json"}
+	case "claude-code", "zed":
+		names = []string{"settings.json"}
+	case "codex":
+		names = []string{"config.toml"}
+	case "aider":
+		names = []string{".aider.conf.yml"}
 	}
 	for _, name := range names {
 		path := filepath.Join(dir, name)
@@ -163,7 +196,15 @@ type VerifyOptions struct {
 }
 
 func (m *Manager) Verify(ctx context.Context, id string, options ...VerifyOptions) (api.IntegrationStatus, error) {
-	status, err := m.Status(ctx, id, "")
+	return m.verify(ctx, id, "", options...)
+}
+
+func (m *Manager) VerifyConfig(ctx context.Context, id, configPath string) (api.IntegrationStatus, error) {
+	return m.verify(ctx, id, configPath)
+}
+
+func (m *Manager) verify(ctx context.Context, id, configPath string, options ...VerifyOptions) (api.IntegrationStatus, error) {
+	status, err := m.Status(ctx, id, configPath)
 	if err != nil {
 		return status, err
 	}
@@ -182,21 +223,29 @@ func (m *Manager) Verify(ctx context.Context, id string, options ...VerifyOption
 		}
 		opts.InferencePort, opts.ClientTraffic = current.InferencePort, current.ConfirmedClientSeen
 	}
-	for name, observed := range opts.ClientTraffic {
+	ObserveTraffic(&status, opts.ClientTraffic)
+	err = verifyModels(ctx, opts.InferencePort, opts.LocalKey)
+	status.SelfTestPassed = err == nil
+	return status, err
+}
+
+func ObserveTraffic(status *api.IntegrationStatus, traffic map[string]time.Time) {
+	for name, observed := range traffic {
 		label := strings.ToLower(strings.TrimSpace(name))
 		clientMatches := label == status.ID || label == status.ID+"-tamumux"
-		if status.ID == "generic" && (label == "openai-python" || label == "openai-node" || label == "curl") {
-			clientMatches = true
+		switch status.ID {
+		case "claude-code":
+			clientMatches = clientMatches || label == "claude" || label == "anthropic"
+		case "roo-code":
+			clientMatches = clientMatches || label == "roo" || label == "kilo-code" || label == "kilo"
+		case "generic":
+			clientMatches = clientMatches || label == "openai-python" || label == "openai-node" || label == "curl"
 		}
-		if clientMatches &&
-			(!status.ClientTrafficSeen || observed.After(*status.LastClientTrafficAt)) {
+		if clientMatches && (status.LastClientTrafficAt == nil || observed.After(*status.LastClientTrafficAt)) {
 			status.ClientTrafficSeen = true
 			status.LastClientTrafficAt = &observed
 		}
 	}
-	err = verifyModels(ctx, opts.InferencePort, opts.LocalKey)
-	status.SelfTestPassed = err == nil
-	return status, err
 }
 
 func verifyModels(ctx context.Context, port int, localKey string) error {
@@ -230,7 +279,11 @@ func verifyModels(ctx context.Context, port int, localKey string) error {
 }
 
 func inferenceURL(port int) string {
-	return fmt.Sprintf("http://127.0.0.1:%d/v1", port)
+	return loopbackURL(port) + "/v1"
+}
+
+func loopbackURL(port int) string {
+	return fmt.Sprintf("http://127.0.0.1:%d", port)
 }
 
 func Snippet(id string, port int, model string) string {
@@ -248,6 +301,18 @@ func Snippet(id string, port int, model string) string {
 		return "Provider: openai\nAPI Base: " + url + "\nAPI Key: ${{ secrets." + LocalKeyEnv + " }}\nSet " + LocalKeyEnv + " in Continue's private .env for the IDE.\n" + modelHint
 	case "opencode":
 		return "Base URL: " + url + "\nSet " + LocalKeyEnv + " for the process that runs the OpenCode server.\nSelect a model under the tamumux provider."
+	case "claude-code":
+		return "Anthropic base URL: " + loopbackURL(port) + "\n" + keyExport("ANTHROPIC_AUTH_TOKEN") +
+			"\nLaunch Claude Code from that shell.\nClear conflicting auth values in Claude Code settings.\n" + modelHint
+	case "codex":
+		return "Responses API base URL: " + url + "\n" + keyExport(LocalKeyEnv) + "\nLaunch with: codex -c 'model_provider=\"tamumux\"' -m MODEL_ID\n" + modelHint
+	case "zed":
+		return "OpenAI Compatible API URL: " + url + "\n" + keyExport("TAMUMUX_API_KEY") +
+			"\nLaunch Zed from that shell or set the local API key for the tamumux\nprovider in Zed's AI settings.\n" + modelHint
+	case "aider":
+		return "OpenAI API base: " + url + "\n" + keyExport("OPENAI_API_KEY") + "\nLaunch with: aider --model openai/MODEL_ID\n" + modelHint
+	case "roo-code":
+		return "API Provider: OpenAI Compatible\nBase URL: " + url + "\nAPI Key: local bearer key from tamumux keys local-copy\nStreaming and tools are supported when the selected model supports them.\n" + modelHint
 	default:
 		return "OpenAI base URL: " + url + "\nAuthorization: Bearer <local key from tamumux keys local-copy>\nGET " + url + "/models\n" + modelHint
 	}

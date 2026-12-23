@@ -34,8 +34,9 @@ func main() {
 	defer stop()
 
 	d, err := StartDaemon(ctx, DaemonOptions{
-		Profile:      profile,
-		PortOverride: port,
+		Profile:           profile,
+		PortOverride:      port,
+		UpdateManifestURL: os.Getenv("TAMUMUX_UPDATE_MANIFEST_URL"),
 	})
 	if err != nil {
 		if errors.Is(err, ipc.ErrAlreadyRunning) {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Bridge } from "../lib/bridge";
 import { toError } from "../lib/bridge";
 import {
@@ -9,9 +9,11 @@ import {
   formatMicroUSD,
   formatTokens,
   fromLocalInputValue,
+  matchesQuery,
   toLocalInputValue,
 } from "../lib/format";
 import type { BucketStatus, UsageBreakdownRow, UsageQuery, UsageRange, UsageReport } from "../lib/types";
+import { UsageCharts } from "./UsageCharts";
 import { Badge, Empty } from "../ui";
 
 function Breakdown({ title, rows }: { title: string; rows: UsageBreakdownRow[] | null | undefined }) {
@@ -21,7 +23,7 @@ function Breakdown({ title, rows }: { title: string; rows: UsageBreakdownRow[] |
       {!rows?.length ? (
         <Empty>No rows in this range.</Empty>
       ) : (
-        <div className="table-wrap">
+        <div className="table-wrap" tabIndex={0}>
           <table>
             <thead>
               <tr>
@@ -61,11 +63,15 @@ function Breakdown({ title, rows }: { title: string; rows: UsageBreakdownRow[] |
 }
 
 export function UsageView({
+  search,
+  initialBucketId,
   bridge,
   buckets,
   onToast,
   onRefresh,
 }: {
+  search: string;
+  initialBucketId?: string;
   bridge: Bridge;
   buckets: BucketStatus[];
   onToast: (level: string, message: string) => void;
@@ -75,8 +81,13 @@ export function UsageView({
   const [from, setFrom] = useState(toLocalInputValue(new Date(Date.now() - 7 * 86400_000)));
   const [to, setTo] = useState(toLocalInputValue(new Date()));
   const [report, setReport] = useState<UsageReport | null>(null);
-  const [bucketId, setBucketId] = useState(buckets.find((b) => b.bucket.bucket_key === "commercial_cloud")?.bucket.id ?? buckets[0]?.bucket.id ?? "");
-  const [balance, setBalance] = useState("14.00");
+  const [selectedBucket, setBucketId] = useState(initialBucketId);
+  const bucketId = selectedBucket ?? buckets.find((b) => b.bucket.bucket_key === "commercial_cloud")?.bucket.id ?? buckets[0]?.bucket.id ?? "";
+  const [balance, setBalance] = useState("");
+  const amountRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (initialBucketId) amountRef.current?.focus();
+  }, [initialBucketId]);
   const [captured, setCaptured] = useState(toLocalInputValue(new Date()));
   const [busy, setBusy] = useState(false);
 
@@ -86,18 +97,22 @@ export function UsageView({
     to: range === "custom" ? fromLocalInputValue(to) : undefined,
   });
 
+  const requestId = useRef(0);
   const load = async () => {
+    const id = ++requestId.current;
     setBusy(true);
     try {
-      setReport(await bridge.UsageReport(query()));
+      const result = await bridge.UsageReport(query());
+      if (id === requestId.current) setReport(result);
     } catch (e) {
-      onToast("error", toError(e).message);
+      if (id === requestId.current) onToast("error", toError(e).message);
     } finally {
-      setBusy(false);
+      if (id === requestId.current) setBusy(false);
     }
   };
 
   useEffect(() => {
+    setReport(null);
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [range]);
@@ -106,7 +121,7 @@ export function UsageView({
     setBusy(true);
     try {
       const micro = dollarsToMicro(balance);
-      if (!Number.isFinite(micro) || micro < 0) throw new Error("Enter a valid official remaining balance.");
+      if (!/\d/.test(balance) || !Number.isSafeInteger(micro) || micro < 0) throw new Error("Enter a valid official remaining balance.");
       await bridge.RecordSnapshot({
         id: "",
         bucket_id: bucketId,
@@ -141,7 +156,7 @@ export function UsageView({
           <h3>Usage range</h3>
           <span className="spacer" />
           {(["today", "month", "30d", "custom"] as UsageRange[]).map((r) => (
-            <button key={r} type="button" className={range === r ? "primary" : ""} onClick={() => setRange(r)}>
+            <button key={r} type="button" aria-pressed={range === r} className={range === r ? "primary" : ""} onClick={() => setRange(r)}>
               {r === "30d" ? "30d" : r[0].toUpperCase() + r.slice(1)}
             </button>
           ))}
@@ -162,7 +177,7 @@ export function UsageView({
           </div>
         ) : null}
         {report ? (
-          <div className="grid four" style={{ marginTop: 12 }}>
+          <div className="grid four report-summary">
             <div>
               <div className="muted">Requests</div>
               <strong>{formatInt(report.total_requests)}</strong>
@@ -193,11 +208,7 @@ export function UsageView({
         </div>
       </section>
 
-      <Breakdown title="By model" rows={report?.by_model} />
-      <Breakdown title="By credential alias" rows={report?.by_alias} />
-      <Breakdown title="By account" rows={report?.by_account} />
-      <Breakdown title="By bucket" rows={report?.by_bucket} />
-      <Breakdown title="By client" rows={report?.by_client} />
+      {report && <UsageCharts key={report.from + report.to} report={report} />}
 
       <section className="card" data-testid="reconcile-form">
         <h3>Manual balance reconciliation</h3>
@@ -208,17 +219,17 @@ export function UsageView({
         <div className="grid three">
           <label>
             Budget bucket
-            <select value={bucketId} onChange={(e) => setBucketId(e.target.value)}>
+            <select value={bucketId} onChange={(e) => { setBucketId(e.target.value); setBalance(""); }}>
               {buckets.map((b) => (
                 <option key={b.bucket.id} value={b.bucket.id}>
-                  {bucketLabel(b.bucket.bucket_key)} · {b.bucket.name}
+                  {b.bucket.name || bucketLabel(b.bucket.bucket_key)}
                 </option>
               ))}
             </select>
           </label>
           <label>
             Official remaining $
-            <input value={balance} onChange={(e) => setBalance(e.target.value)} />
+            <input ref={amountRef} inputMode="decimal" placeholder="0.00" value={balance} onChange={(e) => setBalance(e.target.value)} />
           </label>
           <label>
             Snapshot timestamp
@@ -226,7 +237,7 @@ export function UsageView({
           </label>
         </div>
         <div className="row" style={{ marginTop: 8 }}>
-          <button type="button" className="primary" disabled={busy} onClick={() => void reconcile()}>
+          <button type="button" className="primary" disabled={busy || !bucketId || !balance.trim() || !captured} onClick={() => void reconcile()}>
             Record snapshot
           </button>
         </div>
@@ -239,6 +250,13 @@ export function UsageView({
             </p>
           ))}
       </section>
+
+      <Breakdown title="By model" rows={report?.by_model?.filter((r) => matchesQuery(search, r.label, r.key))} />
+      <Breakdown title="By credential alias" rows={report?.by_alias?.filter((r) => matchesQuery(search, r.label, r.key))} />
+      <Breakdown title="By account" rows={report?.by_account?.filter((r) => matchesQuery(search, r.label, r.key))} />
+      <Breakdown title="By bucket" rows={report?.by_bucket?.filter((r) => matchesQuery(search, r.label, r.key))} />
+      <Breakdown title="By client" rows={report?.by_client?.filter((r) => matchesQuery(search, r.label, r.key))} />
+
     </div>
   );
 }

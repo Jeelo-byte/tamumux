@@ -18,7 +18,7 @@ func portableArchive(filename string) bool {
 
 func managedExternally(pm string) bool {
 	switch strings.ToLower(strings.TrimSpace(pm)) {
-	case "deb", "homebrew", "brew":
+	case "deb", "homebrew", "brew", "winget":
 		return true
 	default:
 		return false
@@ -30,7 +30,9 @@ func packageManagerUpgradeCommand(pm string) string {
 	case "deb":
 		return "sudo apt-get update && sudo apt-get install --only-upgrade tamumux"
 	case "homebrew", "brew":
-		return "brew upgrade tamumux"
+		return "brew upgrade --cask tamumux"
+	case "winget":
+		return "winget upgrade Jeelo-byte.TamuMux"
 	default:
 		return ""
 	}
@@ -38,18 +40,16 @@ func packageManagerUpgradeCommand(pm string) string {
 
 func defaultPackageType(pm, goos string) string {
 	switch strings.ToLower(strings.TrimSpace(pm)) {
-	case "inno":
+	case "inno", "winget":
 		return "inno"
 	case "deb":
 		return "deb"
 	case "appimage":
 		return "appimage"
-	case "dmg":
+	case "dmg", "homebrew", "brew":
 		return "dmg"
 	case "pkg":
 		return "pkg"
-	case "homebrew", "brew":
-		return "homebrew"
 	}
 	switch goos {
 	case "windows":

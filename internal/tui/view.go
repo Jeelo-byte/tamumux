@@ -15,6 +15,8 @@ import (
 
 type row struct {
 	text, detail string
+	secondary    string
+	id           string
 	payload      any
 }
 
@@ -40,9 +42,7 @@ func (m *Model) rows() []row {
 	var rows []row
 	switch m.view {
 	case Overview:
-		for _, bucket := range m.data.status.Buckets {
-			rows = append(rows, budgetRow(bucket))
-		}
+		return m.overviewRows()
 	case Keys:
 		for _, account := range m.data.accounts {
 			state := "PAUSED"
@@ -183,7 +183,7 @@ func budgetRow(status api.BucketStatus) row {
 }
 
 var footer = [...]string{
-	"a add key · m models · o opencode · b snap · l key · r rotate · s stop",
+	"Enter detail · a add · m models · o setup · b snap · l key · r rot · s stop",
 	"a add key · n acct · t test · x replace · e edit · p pause · d del · r rot",
 	"r refresh · Enter simulate · p set price · s strategy",
 	"t today · m month · d 30 days · b snapshot",
@@ -278,7 +278,16 @@ func (m *Model) body(height int) []string {
 			"F5               Refresh the current view", "?                Toggle help", "q / Ctrl+C       Quit", "",
 			footer[m.view]}
 	case m.detail != "":
-		lines := strings.Split(m.detail, "\n")
+		detail := m.detail
+		if m.overviewDetail != "" {
+			for _, item := range m.overviewRows() {
+				if item.id == m.overviewDetail {
+					detail = item.detail
+					break
+				}
+			}
+		}
+		lines := strings.Split(detail, "\n")
 		return lines[min(m.detailOffset, len(lines)-1):]
 	case m.offline:
 		return []string{"Local service is stopped or unavailable.", "", "Press Enter or s to start tamumuxd."}
@@ -287,13 +296,8 @@ func (m *Model) body(height int) []string {
 	empty := "No entries available."
 	switch m.view {
 	case Overview:
-		header = []string{m.data.status.InferenceURL,
-			fmt.Sprintf("%d active • %d accounts • %d keys • %d models", m.data.status.ActiveInFlight,
-				m.data.status.AccountsCount, m.data.status.CredentialsCount, m.data.status.ModelsCachedCount)}
-		if m.data.status.LastRouteModel != "" {
-			header = append(header, "Last route: "+m.data.status.LastRouteModel+"  "+m.data.status.LastRouteReason)
-		}
-		empty = "No budget buckets available."
+		header = m.overviewHeader()
+		empty = "No budget buckets or accounts available."
 	case Keys:
 		header = []string{"Accounts and keys"}
 		empty = "No accounts yet. Press a to quick-add an API key or n to add an account."
@@ -338,6 +342,9 @@ func (m *Model) body(height int) []string {
 		return append(header, "", empty)
 	}
 	room := max(1, height-len(header)-1)
+	if m.view == Overview {
+		room = max(1, room/2)
+	}
 	start := max(0, m.selection-room+1)
 	lines := append(header, "")
 	for i := start; i < len(rows) && i < start+room; i++ {
@@ -346,6 +353,9 @@ func (m *Model) body(height int) []string {
 			marker = "› "
 		}
 		lines = append(lines, marker+rows[i].text)
+		if rows[i].secondary != "" {
+			lines = append(lines, "    "+rows[i].secondary)
+		}
 	}
 	return lines
 }

@@ -1,11 +1,12 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { Bridge } from "../lib/bridge";
 import { toError } from "../lib/bridge";
-import { bucketLabel, dollarsToMicro, formatMicroUSD, microToDollarsInput, strategyLabel } from "../lib/format";
+import { bucketLabel, dollarsToMicro, matchesQuery, microToDollarsInput, strategyLabel } from "../lib/format";
 import type { Account, BucketStatus, ModelInfo, RoutingPolicy, SimulateRouteResponse } from "../lib/types";
 import { Badge, Empty } from "../ui";
 
 export function RoutingView({
+  query,
   bridge,
   policy,
   accounts,
@@ -14,6 +15,7 @@ export function RoutingView({
   onToast,
   onRefresh,
 }: {
+  query: string;
   bridge: Bridge;
   policy: RoutingPolicy | null;
   accounts: Account[];
@@ -22,7 +24,7 @@ export function RoutingView({
   onToast: (level: string, message: string) => void;
   onRefresh: () => Promise<void>;
 }) {
-  const [draft, setDraft] = useState<RoutingPolicy | null>(policy);
+  const [draft, setDraft] = useState<RoutingPolicy | null>(null);
   const [simModel, setSimModel] = useState(models[0]?.id ?? "gpt-5.5");
   const [endpoint, setEndpoint] = useState("/v1/chat/completions");
   const [stream, setStream] = useState(true);
@@ -30,18 +32,14 @@ export function RoutingView({
   const [sim, setSim] = useState<SimulateRouteResponse | null>(null);
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    setDraft(policy);
-  }, [policy]);
-
   const p = draft ?? policy;
   if (!p) return <Empty>Routing policy is unavailable while the service is stopped.</Empty>;
 
   const savePolicy = async () => {
     setBusy(true);
     try {
-      const saved = await bridge.UpdateRoutingPolicy(p);
-      setDraft(saved);
+      await bridge.UpdateRoutingPolicy(p);
+      setDraft(null);
       onToast("success", "Routing policy saved");
       await onRefresh();
     } catch (e) {
@@ -151,7 +149,7 @@ export function RoutingView({
       </section>
 
       <section className="card">
-        <h3>Account weights, priority, concurrency, allowlists</h3>
+        <h3>Account routing</h3>
         <div className="table-wrap">
           <table>
             <thead>
@@ -164,7 +162,7 @@ export function RoutingView({
               </tr>
             </thead>
             <tbody>
-              {accounts.map((a) => (
+              {accounts.filter((a) => matchesQuery(query, a.name, ...(a.allowed_models ?? []))).map((a) => (
                 <tr key={a.id}>
                   <td>{a.name}</td>
                   <td>
@@ -201,10 +199,10 @@ export function RoutingView({
       <section className="card">
         <h3>Bucket caps and alert thresholds</h3>
         <p className="muted">Soft warnings are the default. Hard local caps are opt-in and stop routing when projected remaining hits zero.</p>
-        {buckets.map((bs) => (
-          <div key={bs.bucket.id} className="grid four" style={{ marginBottom: 10 }}>
+        {buckets.filter((b) => matchesQuery(query, b.bucket.name, bucketLabel(b.bucket.bucket_key))).map((bs) => (
+          <div key={bs.bucket.id} className="grid four setting-line">
             <strong>
-              {bucketLabel(bs.bucket.bucket_key)} · {bs.bucket.name}
+              {bs.bucket.name || bucketLabel(bs.bucket.bucket_key)}
             </strong>
             <label>
               Warn at %
@@ -231,10 +229,10 @@ export function RoutingView({
 
       <section className="card">
         <h3>Per-model caps</h3>
-        {models.map((m) => {
+        {models.filter((m) => matchesQuery(query, m.id, bucketLabel(m.bucket_key))).map((m) => {
           const cap = caps[m.id] ?? { model_id: m.id, hard_cap_enabled: false };
           return (
-            <div key={m.id} className="grid four" style={{ marginBottom: 8 }}>
+            <div key={m.id} className="grid four setting-line">
               <span>
                 {m.id} <Badge>{bucketLabel(m.bucket_key)}</Badge>
               </span>
@@ -273,7 +271,7 @@ export function RoutingView({
             </div>
           );
         })}
-        <p className="muted">Save the routing policy after editing model caps. Current gpt-5.5 cap: {formatMicroUSD(caps["gpt-5.5"]?.daily_cap_microusd)}</p>
+        <button type="button" className="primary" disabled={busy} onClick={() => void savePolicy()}>Save model caps and policy</button>
       </section>
 
       <section className="card" data-testid="route-simulator">

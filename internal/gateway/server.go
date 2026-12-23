@@ -124,6 +124,39 @@ func problem(w http.ResponseWriter, status int, code, msg string) {
 	respond(w, status, api.OpenAIErrorResponse{Error: api.OpenAIError{Message: msg, Type: kind, Code: code}})
 }
 
+func messagesPath(r *http.Request) bool {
+	return r.URL.EscapedPath() == "/v1/messages"
+}
+
+func anthropicProblem(w http.ResponseWriter, status int, msg string) {
+	kind := "invalid_request_error"
+	switch {
+	case status == 401:
+		kind = "authentication_error"
+	case status == 403:
+		kind = "permission_error"
+	case status == 404:
+		kind = "not_found_error"
+	case status == 413:
+		kind = "request_too_large"
+	case status == 429:
+		kind = "rate_limit_error"
+	case status == 503:
+		kind = "overloaded_error"
+	case status >= 500:
+		kind = "api_error"
+	}
+	respond(w, status, map[string]any{"type": "error", "error": map[string]string{"type": kind, "message": msg}})
+}
+
+func writeProblem(w http.ResponseWriter, r *http.Request, status int, code, msg string) {
+	if messagesPath(r) {
+		anthropicProblem(w, status, msg)
+		return
+	}
+	problem(w, status, code, msg)
+}
+
 func (s *Server) allowed(r *http.Request) bool {
 	port := ":" + strconv.Itoa(s.opts.Settings.InferencePort)
 	if r.Host != "127.0.0.1"+port && r.Host != "localhost"+port && r.Host != "[::1]"+port {
@@ -136,16 +169,29 @@ func (s *Server) allowed(r *http.Request) bool {
 	return origin == "" || (origin != "*" && origin != "null" && !strings.ContainsAny(origin, " ,\t") && slices.Contains(s.opts.Settings.AllowedOrigins, origin))
 }
 func (s *Server) authorized(r *http.Request) bool {
-	if s.opts.Vault == nil || len(r.Header.Values("Authorization")) != 1 {
+	if s.opts.Vault == nil {
+		return false
+	}
+	auths, keys := r.Header.Values("Authorization"), r.Header.Values("X-Api-Key")
+	if len(auths) > 1 || len(keys) > 1 || (len(auths) == 0 && len(keys) == 0) {
 		return false
 	}
 	key, err := s.opts.Vault.Get(s.opts.LocalKeyRef)
 	if err != nil || key == "" {
 		return false
 	}
-	want := sha256.Sum256([]byte("Bearer " + key))
-	got := sha256.Sum256([]byte(r.Header.Get("Authorization")))
-	return subtle.ConstantTimeCompare(want[:], got[:]) == 1
+	ok := true
+	if len(auths) == 1 {
+		want := sha256.Sum256([]byte("Bearer " + key))
+		got := sha256.Sum256([]byte(auths[0]))
+		ok = subtle.ConstantTimeCompare(want[:], got[:]) == 1 && ok
+	}
+	if len(keys) == 1 {
+		want := sha256.Sum256([]byte(key))
+		got := sha256.Sum256([]byte(keys[0]))
+		ok = subtle.ConstantTimeCompare(want[:], got[:]) == 1 && ok
+	}
+	return ok
 }
 
 // Only canonical client labels are retained. User-supplied header values can
@@ -156,7 +202,7 @@ func identify(r *http.Request) string {
 		if strings.Contains(v, "tamumux") {
 			return ""
 		}
-		for _, name := range []string{"opencode", "continue", "cline", "cursor", "aider", "codex", "openai-python", "openai-node", "curl", "generic"} {
+		for _, name := range []string{"opencode", "continue", "cline", "cursor", "aider", "codex", "openai-python", "openai-node", "claude-code", "kilo-code", "roo-code", "anthropic", "claude", "zed", "curl", "generic"} {
 			if strings.Contains(v, name) {
 				return name
 			}
@@ -169,7 +215,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if !s.allowed(r) {
-		problem(w, 403, "forbidden", "Use the configured loopback URL and an allowed origin.")
+		writeProblem(w, r, 403, "forbidden", "Use the configured loopback URL and an allowed origin.")
 		return
 	}
 	if origin := r.Header.Get("Origin"); origin != "" {
@@ -180,18 +226,18 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	case "GET /healthz":
 		respond(w, 200, map[string]string{"status": "ok", "service": "tamumux", "version": version.Version})
 		return
-	case "GET /v1/models", "POST /v1/chat/completions", "POST /v1/responses":
+	case "GET /v1/models", "POST /v1/chat/completions", "POST /v1/responses", "POST /v1/messages":
 	default:
-		problem(w, 404, "not_found", "Unknown inference endpoint.")
+		writeProblem(w, r, 404, "not_found", "Unknown inference endpoint.")
 		return
 	}
 	if !s.authorized(r) {
-		problem(w, 401, "invalid_local_key", "Supply the current TamuMux local bearer key.")
+		writeProblem(w, r, 401, "invalid_local_key", "Supply the current TamuMux local bearer key.")
 		return
 	}
 	id := make([]byte, 16)
 	if _, err := rand.Read(id); err != nil {
-		problem(w, 500, "request_id", "Unable to create request.")
+		writeProblem(w, r, 500, "request_id", "Unable to create request.")
 		return
 	}
 	rid := hex.EncodeToString(id)
@@ -203,7 +249,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 	}
 	if s.opts.Store == nil {
-		problem(w, 503, "unavailable", "Inference storage is unavailable.")
+		writeProblem(w, r, 503, "unavailable", "Inference storage is unavailable.")
 		return
 	}
 	if r.Method == "GET" {

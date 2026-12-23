@@ -122,6 +122,9 @@ type ownership struct {
 	Continue             []string
 	ContinueEnv          bool
 	ContinueEnvContainer bool
+	Settings             map[string]managedValue
+	JSONContainers       map[string]bool
+	CodexTable           bool
 }
 
 func loadOwnership(path string) (ownership, error) {
@@ -164,6 +167,9 @@ func (m *Manager) change(ctx context.Context, id string, req ipc.IntegrationActi
 		result.Message = strings.TrimSpace(status.Notes + " " + status.Limitation)
 		return result, nil
 	}
+	if !remove && status.ID == "zed" {
+		m.zedModels(ctx, &req)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -189,6 +195,12 @@ func (m *Manager) change(ctx context.Context, id string, req ipc.IntegrationActi
 	owned, err := loadOwnership(statePath)
 	if err != nil {
 		return result, fmt.Errorf("load integration ownership: %w", err)
+	}
+	if owned.Settings == nil {
+		owned.Settings = make(map[string]managedValue)
+	}
+	if owned.JSONContainers == nil {
+		owned.JSONContainers = make(map[string]bool)
 	}
 	src, err := readConfigFile(path)
 	if err != nil {
@@ -226,11 +238,26 @@ func (m *Manager) change(ctx context.Context, id string, req ipc.IntegrationActi
 			return result, errors.New("Continue requires --model with an exact model ID from tamumux models list")
 		}
 		configEdit.after.data, warnings, err = editContinue(src, path, &owned, settings.InferencePort, req.ModelID, remove)
+	case "claude-code", "zed":
+		configEdit.after.data, warnings, err = editClientJSON(status.ID, src, &owned, settings.InferencePort, req, remove)
+	case "codex":
+		configEdit.format = previewTOML
+		configEdit.after.data, warnings, err = editCodex(src.data, &owned, settings.InferencePort, req.ModelID, remove)
+	case "aider":
+		configEdit.format = previewYAML
+		configEdit.after.data, warnings, err = editAider(src.data, &owned, settings.InferencePort, req.ModelID, remove)
 	}
 	if err != nil {
 		return result, err
 	}
 	configEdit.after.exists = src.exists || (!remove && configEdit.after.data != "")
+	if configEdit.after.exists {
+		result.Status.Configured, result.Status.PluginInstalled, result.Status.PluginPath, err =
+			inspectConfig(status.ID, configEdit.after.data, path)
+		if err != nil {
+			return result, err
+		}
+	}
 	edits := []editPlan{commandEdit, configEdit}
 	for _, edit := range edits {
 		if edit.changed() {
@@ -247,6 +274,11 @@ func (m *Manager) change(ctx context.Context, id string, req ipc.IntegrationActi
 	}
 	if len(warnings) > 0 {
 		result.Message += " " + strings.Join(warnings, " ")
+	}
+	if !remove && !req.DryRun {
+		if setup := newClientSetup(status.ID, path, m.paths.Profile, req.ConfigPath != "", settings.InferencePort, req.ModelID); setup != "" {
+			result.Message += "\n" + setup
+		}
 	}
 	if !req.DryRun && result.Changed {
 		// Persist the ownership intent first so an interrupted install can be resumed.
@@ -268,17 +300,13 @@ func (m *Manager) change(ctx context.Context, id string, req ipc.IntegrationActi
 				return result, fmt.Errorf("edit %s: %w", edit.path, err)
 			}
 		}
-		if remove {
-			if err := os.Remove(statePath); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return result, err
-			}
+	}
+	if remove && !req.DryRun {
+		if err := os.Remove(statePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return result, err
 		}
 	}
-	if configEdit.after.exists {
-		result.Status.Configured, result.Status.PluginInstalled, result.Status.PluginPath, err =
-			inspectConfig(status.ID, configEdit.after.data, path)
-	}
-	return result, err
+	return result, nil
 }
 
 func planCommand(configPath string, owned *ownership, remove bool) (editPlan, error) {
@@ -534,6 +562,17 @@ func addOwned(list []string, value string) []string {
 }
 
 func inspectConfig(id, source, path string) (bool, bool, string, error) {
+	switch id {
+	case "claude-code", "zed":
+		configured, err := clientJSONConfigured(id, source)
+		return configured, false, "", err
+	case "codex":
+		configured, err := codexConfigured(source)
+		return configured, false, "", err
+	case "aider":
+		configured, err := aiderConfigured(source)
+		return configured, false, "", err
+	}
 	if id == "continue" {
 		models, err := continueModels(source, path)
 		if err != nil {
