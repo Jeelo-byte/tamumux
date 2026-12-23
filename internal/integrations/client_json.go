@@ -9,9 +9,11 @@ import (
 )
 
 var (
-	claudeBasePath  = []string{"env", "ANTHROPIC_BASE_URL"}
-	claudeTokenPath = []string{"env", "ANTHROPIC_AUTH_TOKEN"}
-	zedProviderPath = []string{"language_models", "openai_compatible", "tamumux"}
+	claudeBasePath        = []string{"env", "ANTHROPIC_BASE_URL"}
+	claudeTokenPath       = []string{"env", "ANTHROPIC_AUTH_TOKEN"}
+	claudeDiscoveryPath   = []string{"env", "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"}
+	claudeModelPickerPath = []string{"modelPicker"}
+	zedProviderPath       = []string{"language_models", "openai_compatible", "tamumux"}
 )
 
 func editClientJSON(id string, src fileContents, owned *ownership, port int, req ipc.IntegrationActionRequest, localKey string, remove bool) (string, []string, error) {
@@ -34,14 +36,46 @@ func editClientJSON(id string, src fileContents, owned *ownership, port int, req
 		if localKey != "" || remove {
 			paths, values = append(paths, claudeTokenPath), append(values, localKey)
 		}
-		if !remove {
-			root, err := parseObject(source, false)
-			if err != nil {
-				return "", nil, err
+		// Claude Code's /model picker otherwise shows only its built-in rows:
+		// gateway discovery is off unless CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY
+		// is set, and even then it keeps only model IDs containing "claude" or
+		// "anthropic", which drops most TAMU models (gpt-*, gemini-*, llama-*).
+		// The modelPicker setting (Claude Code v2.1.242+) lists arbitrary gateway
+		// IDs verbatim, so write every discovered model there; the discovery flag
+		// still helps older versions at least surface the Claude models.
+		modelIDs := []string{}
+		for _, model := range append([]string{req.ModelID}, req.ModelIDs...) {
+			if model = strings.TrimSpace(model); model != "" {
+				modelIDs = addOwned(modelIDs, model)
 			}
-			if jsonField(root, "env", "ANTHROPIC_API_KEY") != nil {
-				warnings = append(warnings, "If Claude Code reports an authentication conflict, clear ANTHROPIC_API_KEY from its settings or environment.")
+		}
+		picker := claudeModelPicker(modelIDs)
+		if remove {
+			if picker == nil {
+				picker = map[string]any{}
 			}
+			paths, values = append(paths, claudeDiscoveryPath, claudeModelPickerPath), append(values, "1", picker)
+			break
+		}
+		root, err := parseObject(source, false)
+		if err != nil {
+			return "", nil, err
+		}
+		if jsonField(root, "env", "ANTHROPIC_API_KEY") != nil {
+			warnings = append(warnings, "If Claude Code reports an authentication conflict, clear ANTHROPIC_API_KEY from its settings or environment.")
+		}
+		if claudeSettingManaged(root, owned, claudeDiscoveryPath, "1") {
+			paths, values = append(paths, claudeDiscoveryPath), append(values, "1")
+		} else {
+			warnings = append(warnings, "Preserved your existing CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY setting; Claude Code gateway model discovery was left as you configured it.")
+		}
+		switch {
+		case picker == nil:
+			warnings = append(warnings, "No discovered models were available, so the Claude Code model picker was left unchanged; rerun setup once TamuMux has loaded models to list them in /model.")
+		case claudeSettingManaged(root, owned, claudeModelPickerPath, picker):
+			paths, values = append(paths, claudeModelPickerPath), append(values, picker)
+		default:
+			warnings = append(warnings, "Preserved your existing modelPicker setting; TamuMux models were not added to Claude Code's /model picker. Remove modelPicker from Claude Code settings and rerun setup to have TamuMux manage it.")
 		}
 	case "zed":
 		modelIDs := []string{}
@@ -87,6 +121,41 @@ func editClientJSON(id string, src fileContents, owned *ownership, port int, req
 		}
 	}
 	return source, warnings, nil
+}
+
+// claudeModelPicker builds the Claude Code modelPicker setting listing every
+// discovered gateway model. replaceBuiltInOptions hides the built-in and
+// gateway-discovered rows so the picker shows exactly the TAMU models instead
+// of duplicates plus Anthropic names this gateway may not serve. It returns
+// nil when no models are known: an empty picker with replaceBuiltInOptions
+// would leave /model with nothing to select.
+func claudeModelPicker(modelIDs []string) map[string]any {
+	if len(modelIDs) == 0 {
+		return nil
+	}
+	options := make([]any, 0, len(modelIDs))
+	for _, id := range modelIDs {
+		options = append(options, map[string]any{
+			"model": id, "label": id, "description": "TamuMux (TAMU)",
+		})
+	}
+	return map[string]any{"options": options, "replaceBuiltInOptions": true}
+}
+
+// claudeSettingManaged reports whether TamuMux may write a Claude Code setting:
+// it is absent, already holds the desired value, or still holds a value an
+// earlier TamuMux setup wrote. A value the user wrote or customized is theirs
+// and must not be overwritten (unlike the base URL/token, which setup owns).
+func claudeSettingManaged(root *node, owned *ownership, path []string, desired any) bool {
+	field := jsonField(root, path...)
+	if field == nil {
+		return true
+	}
+	current := canonical(field.value)
+	if current == canonical(desired) {
+		return true
+	}
+	return slices.Contains(owned.Settings[strings.Join(path, ".")].Written, current)
 }
 
 func editJSONField(source string, jsonc bool, path []string, value any, owned *ownership, remove bool) (string, string, error) {

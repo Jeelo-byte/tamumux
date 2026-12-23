@@ -394,6 +394,7 @@ func Snippet(id string, port int, model string) string {
 		return "Base URL: " + url + "\nSet " + LocalKeyEnv + " for the process that runs the OpenCode server.\nSelect a model under the tamumux provider."
 	case "claude-code":
 		return "Anthropic base URL: " + loopbackURL(port) + "\n" + keyExport("ANTHROPIC_AUTH_TOKEN") +
+			"\nexport CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1" +
 			"\nLaunch Claude Code from that shell.\nClear conflicting auth values in Claude Code settings.\n" + modelHint
 	case "codex":
 		return "Responses API base URL: " + url + "\n" + keyExport(LocalKeyEnv) + "\nLaunch with: codex -c 'model_provider=\"tamumux\"' -m MODEL_ID\n" + modelHint

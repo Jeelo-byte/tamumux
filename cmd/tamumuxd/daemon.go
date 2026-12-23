@@ -132,6 +132,9 @@ func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
 
 	// Recover any attempts left dangling from an unclean crash without double-charging.
 	_, _ = st.RecoverInterrupted()
+	// Price completed attempts that settled before a rate was known (e.g.
+	// before the built-in catalog) so historical spend does not stay $0/unknown.
+	_, _ = st.BackfillUnknownCosts()
 
 	bus := ipc.NewEventBus()
 	eng := router.New(st, time.Now)

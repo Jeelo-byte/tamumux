@@ -245,8 +245,12 @@ type BucketStatus struct {
 	ActiveInFlight                  int              `json:"active_in_flight"`
 }
 
+// ModelInfo is one discovered gateway model. DisplayName mirrors the
+// Anthropic models-list field Claude Code's gateway discovery reads for
+// picker labels; it is the model ID itself.
 type ModelInfo struct {
 	ID                string    `json:"id"`
+	DisplayName       string    `json:"display_name,omitempty"`
 	Object            string    `json:"object"`
 	Created           int64     `json:"created,omitempty"`
 	OwnedBy           string    `json:"owned_by,omitempty"`

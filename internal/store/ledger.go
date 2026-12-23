@@ -331,6 +331,57 @@ func (s *Store) RecoverInterrupted() (int64, error) {
 	return n, err
 }
 
+// BackfillUnknownCosts prices completed attempts that settled with unknown
+// cost (for example before the built-in reference catalog existed, or before a
+// manual rate was saved) from their recorded token counts, using the same
+// user-rate-then-catalog lookup as live settlement. Attempts whose model is
+// still unpriced, and non-completed or partial-token attempts, stay unknown.
+// It is idempotent: only NULL-cost rows are touched.
+func (s *Store) BackfillUnknownCosts() (int64, error) {
+	attempts, err := queryAll(s.db, scanAttempt, `SELECT `+attemptCols+` FROM attempts
+		WHERE finalized=1 AND cost IS NULL AND status=? AND token_provenance IN (?,?)`,
+		api.AttemptCompleted, api.TokenMeasured, api.TokenEstimated)
+	if err != nil {
+		return 0, err
+	}
+	type priced struct {
+		id   string
+		cost int64
+		prov api.CostProvenance
+	}
+	var updates []priced
+	for _, a := range attempts {
+		price, err := s.FindEffectivePriceForBucket(a.UpstreamModel, a.BucketKey, a.StartedAt)
+		if err != nil {
+			return 0, err
+		}
+		if price == nil {
+			price = accounting.LookupDefaultPrice(a.UpstreamModel, a.BucketKey)
+		}
+		cost, prov := accounting.ComputeCost(a.InputTokens, a.OutputTokens, a.CachedTokens, a.ReasoningTokens, price)
+		if cost != nil {
+			updates = append(updates, priced{a.ID, *cost, prov})
+		}
+	}
+	var n int64
+	err = s.write(func(tx *sql.Tx) error {
+		for _, u := range updates {
+			res, err := tx.Exec(`UPDATE attempts SET cost=?, cost_provenance=? WHERE id=? AND cost IS NULL`,
+				u.cost, u.prov, u.id)
+			if err != nil {
+				return err
+			}
+			m, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			n += m
+		}
+		return nil
+	})
+	return n, err
+}
+
 // unknownCost selects settled attempts that may have been billed an amount we do
 // not know. Rejected attempts never generated anything.
 const unknownCost = `(cost IS NULL AND status<>'rejected')`

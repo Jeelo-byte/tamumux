@@ -354,6 +354,44 @@ func TestSpendWindowsAcrossDST(t *testing.T) {
 	}
 }
 
+func TestBackfillUnknownCosts(t *testing.T) {
+	s, _ := openTest(t)
+	now := instant(t, "2026-12-22T15:00:00-06:00")
+	mk := func(id, model string, prov api.TokenProvenance) {
+		must(t, s.FinalizeAttempt(api.AttemptRecord{
+			ID: id, BucketID: DefaultCommercialBucketID, BucketKey: api.BucketCommercialCloud,
+			UpstreamModel: model, Status: api.AttemptCompleted, StartedAt: now, FinishedAt: &now,
+			InputTokens: 1_000_000, OutputTokens: 1_000_000, TokenProvenance: prov,
+		}))
+	}
+	// Settled before the catalog existed: known model, unknown model, partial tokens.
+	mk("known", "protected.gpt-4.1", api.TokenMeasured)
+	mk("unknown", "protected.unpriced-model", api.TokenMeasured)
+	mk("partial", "protected.gpt-4.1", api.TokenPartial)
+
+	n, err := s.BackfillUnknownCosts()
+	must(t, err)
+	if n != 1 {
+		t.Fatalf("backfilled %d rows, want 1", n)
+	}
+	a, err := s.GetAttempt("known")
+	must(t, err)
+	if a.CostMicroUSD == nil || *a.CostMicroUSD != 10_000_000 || a.CostProvenance != api.CostEstimatedLocal {
+		t.Fatalf("known attempt cost = %v (%s), want 10000000 estimated", a.CostMicroUSD, a.CostProvenance)
+	}
+	for _, id := range []string{"unknown", "partial"} {
+		a, err := s.GetAttempt(id)
+		must(t, err)
+		if a.CostMicroUSD != nil || a.CostProvenance != api.CostUnknown {
+			t.Fatalf("%s attempt cost = %v (%s), want unknown", id, a.CostMicroUSD, a.CostProvenance)
+		}
+	}
+	// Idempotent.
+	if n, err := s.BackfillUnknownCosts(); err != nil || n != 0 {
+		t.Fatalf("second backfill = %d, %v; want 0, nil", n, err)
+	}
+}
+
 func TestQueryUsage(t *testing.T) {
 	s, _ := openTest(t)
 	now := instant(t, "2026-12-22T15:00:00-06:00")

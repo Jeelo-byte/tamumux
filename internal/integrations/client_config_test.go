@@ -21,7 +21,7 @@ func TestNewFileBackedClientConfigLifecycle(t *testing.T) {
 		{
 			id: "claude-code", name: "settings.json",
 			original:  `{"env":{"LOCAL_TOOL":"keep","ANTHROPIC_AUTH_TOKEN":"` + secret + `"},"model":"previous","other":true}` + "\n",
-			expected:  []string{`"ANTHROPIC_BASE_URL": "http://127.0.0.1:4000"`, `"model":"mock-model"`},
+			expected:  []string{`"ANTHROPIC_BASE_URL": "http://127.0.0.1:4000"`, `"model":"mock-model"`, `"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1"`, `"modelPicker": {`, `"model": "mock-model"`, `"model": "cached-model"`, `"replaceBuiltInOptions": true`},
 			preserved: []string{`"LOCAL_TOOL":"keep"`, `"model":"previous"`, `"other":true`, secret},
 		},
 		{
@@ -160,6 +160,23 @@ func TestNewClientModelSelectionAndTrafficAliases(t *testing.T) {
 			t.Fatalf("%s selected %q, want %q", id, req.ModelID, want)
 		}
 	}
+	// Claude Code gets the full chat list for its modelPicker, and either
+	// half of the selection can be filled without disturbing the other.
+	var claudeReq ipc.IntegrationActionRequest
+	FillModelSelection("claude-code", &claudeReq, models)
+	if strings.Join(claudeReq.ModelIDs, ",") != "first-chat,tamu-claude" {
+		t.Fatalf("claude-code model list = %v", claudeReq.ModelIDs)
+	}
+	explicit := ipc.IntegrationActionRequest{ModelID: "first-chat"}
+	FillModelSelection("claude-code", &explicit, models)
+	if explicit.ModelID != "first-chat" || strings.Join(explicit.ModelIDs, ",") != "first-chat,tamu-claude" {
+		t.Fatalf("explicit claude-code selection = %+v", explicit)
+	}
+	listOnly := ipc.IntegrationActionRequest{ModelIDs: []string{"gpt-4.1", "claude-haiku-4-5"}}
+	FillModelSelection("claude-code", &listOnly, nil)
+	if listOnly.ModelID != "claude-haiku-4-5" {
+		t.Fatalf("claude-code default from list = %q", listOnly.ModelID)
+	}
 	for id, alias := range map[string]string{"claude-code": "Claude", "roo-code": "kilo-code"} {
 		status := api.IntegrationStatus{ID: id}
 		now := time.Now()
@@ -167,6 +184,77 @@ func TestNewClientModelSelectionAndTrafficAliases(t *testing.T) {
 		if !status.ClientTrafficSeen || status.LastClientTrafficAt == nil || !status.LastClientTrafficAt.Equal(now) {
 			t.Fatalf("traffic missing for %s: %+v", id, status)
 		}
+	}
+}
+
+func TestClaudeCodeModelPickerLifecycle(t *testing.T) {
+	ctx := context.Background()
+	req := ipc.IntegrationActionRequest{
+		ModelID:  "claude-haiku-4-5",
+		ModelIDs: []string{"gpt-4.1", "claude-haiku-4-5", "gemini-2.5-flash"},
+	}
+
+	// A modelPicker and discovery flag the user wrote are never overwritten,
+	// including on disconnect.
+	m, _ := integrationFixture(t)
+	path := filepath.Join(m.paths.RootDir, "clients", "claude-code", "settings.json")
+	original := `{"env":{"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY":"0"},"modelPicker":{"options":[{"model":"mine","label":"Mine"}]},"other":true}` + "\n"
+	writeFixture(t, path, original)
+	res, err := m.Install(ctx, "claude-code", req)
+	if err != nil || !strings.Contains(res.Message, "Preserved your existing modelPicker") ||
+		!strings.Contains(res.Message, "Preserved your existing CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY") {
+		t.Fatalf("install over user picker: %+v %v", res, err)
+	}
+	content := fixtureContents(t, path)
+	for _, want := range []string{`"model":"mine"`, `"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY":"0"`, `"ANTHROPIC_BASE_URL": "http://127.0.0.1:4000"`} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("missing %q after install:\n%s", want, content)
+		}
+	}
+	if _, err := m.Remove(ctx, "claude-code", ipc.IntegrationActionRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	content = fixtureContents(t, path)
+	if !strings.Contains(content, `"model":"mine"`) || strings.Contains(content, "ANTHROPIC_BASE_URL") {
+		t.Fatalf("disconnect disturbed user picker:\n%s", content)
+	}
+
+	// A TamuMux-written picker lists every discovered model (not just the
+	// Claude ones gateway discovery would keep), refreshes on rerun, and is
+	// removed on disconnect once the user has not customized it.
+	m, _ = integrationFixture(t)
+	path = filepath.Join(m.paths.RootDir, "clients", "claude-code", "settings.json")
+	writeFixture(t, path, "{}\n")
+	if _, err := m.Install(ctx, "claude-code", req); err != nil {
+		t.Fatal(err)
+	}
+	content = fixtureContents(t, path)
+	for _, want := range []string{`"model": "gpt-4.1"`, `"model": "gemini-2.5-flash"`, `"replaceBuiltInOptions": true`, `"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1"`} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("missing %q after install:\n%s", want, content)
+		}
+	}
+	refresh := ipc.IntegrationActionRequest{ModelID: "gpt-5", ModelIDs: []string{"gpt-5"}}
+	if _, err := m.Install(ctx, "claude-code", refresh); err != nil {
+		t.Fatal(err)
+	}
+	content = fixtureContents(t, path)
+	if !strings.Contains(content, `"model":"gpt-5"`) || strings.Contains(content, "gemini-2.5-flash") {
+		t.Fatalf("picker did not refresh:\n%s", content)
+	}
+	// Once customized, the picker is the user's again.
+	writeFixture(t, path, strings.ReplaceAll(content, `"model":"gpt-5"`, `"model":"customized"`))
+	res, err = m.Install(ctx, "claude-code", req)
+	if err != nil || !strings.Contains(res.Message, "Preserved your existing modelPicker") {
+		t.Fatalf("install over customized picker: %+v %v", res, err)
+	}
+	if _, err := m.Remove(ctx, "claude-code", ipc.IntegrationActionRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	content = fixtureContents(t, path)
+	if !strings.Contains(content, `"model":"customized"`) || strings.Contains(content, "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY") ||
+		strings.Contains(content, "ANTHROPIC_BASE_URL") {
+		t.Fatalf("disconnect after customization:\n%s", content)
 	}
 }
 
