@@ -5,6 +5,9 @@ All notable changes to TamuMux are documented in this file.
 ## [2.2.2] - 2026-12-23
 
 ### Added
+- **Auto-Check for Updates on Launch & Direct Update Prompts (GUI & TUI)**: Non-blocking startup checks against signed `release-manifest.json` (respecting `auto_check_updates` and skipping `dev` builds) with a top banner in Desktop GUI (**Update now** / **Release notes** / **Dismiss**) and a global `[UPDATE vX.Y.Z · U apply]` prompt in TUI.
+- **Opt-In Experimental Multi-Account / Multi-Key Pooling (`experimental_multi_account_pool`)**: Adds an explicit experimental flag (with a Texas A&M acceptable-use policy disclaimer/confirmation across Desktop GUI, TUI, and CLI) enabling simultaneous routing, load balancing, model discovery, and automatic failover across multiple TAMU accounts/keys and owners on `daily_quota_exhausted` and HTTP `429`, plus `tamumux owners list/add` and a one-click pooled-account preset in Quick Add API Key.
+- **Automated Homebrew Cask Sync**: Automatically updates `Casks/tamumux.rb` on `master` during every tagged release.
 - **Automatic Reference Model Pricing Catalog**: Built-in 55-model reference pricing catalog (`internal/accounting/catalog.go`) covering OpenAI, Anthropic, Google Gemini, and open-weights/TAMUS-hosted model families with TAMU prefix and version normalization (`protected.*`, `tamus.*`, dated tags). Enables automatic per-request USD spend estimation out of the box while keeping manual price overrides authoritative and unrecognized models honestly marked `unknown`.
 - **Copy-Paste Install Commands & Homebrew Tap**: Added copy-paste WinGet, PowerShell, Homebrew (`Casks/tamumux.rb`), Debian/Ubuntu `apt`, and AppImage install commands to the top of `README.md` and the landing page (`site/`).
 - **Project Bug Tracker & Roadmap**: Added `BUG_TRACKER.md` and `ROADMAP.md` tracking verified audit items and distribution milestones.
