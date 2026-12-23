@@ -9,7 +9,9 @@
 [![Go](https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go&logoColor=white)](go.mod)
 [![Desktop](https://img.shields.io/badge/Desktop-Wails%20v2%20%2B%20React-db2777)](desktop/)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20x64%20%7C%20macOS%20arm64%20%7C%20Linux%20x64-111827)](packaging/)
-[![Security](https://img.shields.io/badge/Loopback%20Only-127.0.0.1-16a34a)](docs/TROUBLESHOOTING.md)
+[![Security](https://img.shields.io/badge/Loopback%20Only-127.0.0.1-16a34a)](SECURITY.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-500000)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/Jeelo-byte/tamumux?label=Download&color=500000)](https://github.com/Jeelo-byte/tamumux/releases/latest)
 
 </div>
 
@@ -31,7 +33,7 @@ Point your IDE or CLI (**OpenCode, Claude Code, Codex CLI, Zed, Aider, Roo Code,
 
 ```mermaid
 flowchart LR
-    IDE["IDEs & Local Clients<br/>(OpenCode, Continue, Cline, curl)"] -->|"http://127.0.0.1:4000/v1<br/>Local Bearer Key"| INF["Loopback Inference Listener"]
+    IDE["IDEs & Local CLIs<br/>(OpenCode, Claude Code, Codex, Zed, Aider, Continue, Cline)"] -->|"http://127.0.0.1:4000/v1 (OpenAI)<br/>http://127.0.0.1:4000/v1/messages (Anthropic)<br/>Local Bearer / x-api-key"| INF["Loopback Inference Listener"]
     GUI["Desktop GUI (Wails v2)"] -->|"User-Only IPC + SSE"| CTRL["Authenticated Control Plane<br/>(Named Pipe / Unix Socket)"]
     TUI["Interactive TUI (Bubble Tea)"] -->|"User-Only IPC + SSE"| CTRL
     CLI["Scriptable CLI (--json)"] -->|"User-Only IPC"| CTRL
@@ -70,6 +72,9 @@ flowchart LR
 ## Quick Start
 
 ### 1. Install
+
+Download the latest signed release from **[GitHub Releases](https://github.com/Jeelo-byte/tamumux/releases/latest)**:
+
 - **Windows x64**: Run `TamuMux-Setup-<version>-windows-amd64.exe` (per-user install to `%LOCALAPPDATA%\Programs\TamuMux`, Start Menu shortcuts, optional PATH & login startup), extract the portable `.zip`, or use the WinGet manifests (`winget-manifests-<version>.tar.gz` from GitHub Releases / `packaging/winget/`).
 - **macOS arm64**:
   - Open `TamuMux-<version>-macos-arm64.dmg` and drag `TamuMux.app` into the `Applications` folder shortcut, install `.pkg`, extract the CLI `.tar.gz`, or install via the generated Homebrew Cask (`tamumux.rb` in GitHub Releases / `packaging/homebrew/tamumux.rb`).
@@ -148,8 +153,9 @@ export TAMUMUX_LOCAL_API_KEY="$(tamumux keys local-copy)"
 - **[Quick Start & Terminal-Only Setup](docs/QUICKSTART.md)** — GUI onboarding, headless CLI setup, Claude Code / Codex / Zed / Aider / OpenCode setup, Anthropic & OpenAI curl examples, offline mock demo, and opt-in live smoke test
 - **[Keyboard Reference](docs/KEYBOARD.md)** — Complete shortcuts for both the Bubble Tea TUI and Desktop GUI
 - **[Troubleshooting & Recovery](docs/TROUBLESHOOTING.md)** — Port collisions, OS vaults, DST clocks, Cursor localhost limitation, OpenCode recovery, and update rollback
+- **[Security Policy](SECURITY.md)** — Vulnerability disclosure, loopback/IPC threat model, and vault guarantees
 - **[Maintainer Release & Signing Guide](docs/RELEASE.md)** — Ed25519 manifest trust setup, macOS Developer ID signing & notarization, Windows Authenticode, and Linux package verification
-- **[Implementation Progress & Verification Matrix](PROGRESS.md)** — Detailed test results, device matrix, and security hardening record
+- **[Verification Matrix & Security Hardening Record](PROGRESS.md)** — Cross-platform test matrix and resolved security review items
 
 ---
 
@@ -176,6 +182,14 @@ powershell -ExecutionPolicy Bypass -File packaging/scripts/build-windows.ps1
 # Build native macOS arm64 (.app, .dmg, .pkg, CLI tarball)
 bash packaging/macos/build-macos.sh
 
-# Build native Linux x64 (.deb, AppDir, CLI tarball)
+# Build native Linux x64 (.deb, .AppImage / AppDir, CLI tarball)
 bash packaging/linux/build-linux.sh
 ```
+
+---
+
+## Disclaimer & License
+
+TamuMux is an independent, unofficial open-source project and is **not affiliated with, endorsed by, or supported by Texas A&M University** or the Texas A&M University System. Users are responsible for complying with Texas A&M acceptable use policies when using `chat-api.tamu.ai`.
+
+Licensed under the [MIT License](LICENSE).

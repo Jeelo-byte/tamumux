@@ -28,7 +28,7 @@
 
 ## 5. Cursor & Remote-Proxy Clients
 - Cursor custom-provider traffic can route through Cursor's remote proxy servers, which cannot reach `127.0.0.1` on your machine.
-- TamuMux intentionally binds ONLY to `127.0.0.1` and does NOT open LAN listeners or public tunnels. Use OpenCode, Continue, Cline, or any local OpenAI-compatible client that connects directly to `http://127.0.0.1:4000/v1`.
+- TamuMux intentionally binds ONLY to `127.0.0.1` and does NOT open LAN listeners or public tunnels. Use OpenCode, Claude Code, Codex CLI, Zed, Aider, Roo Code / Kilo Code, Continue, Cline, or any local OpenAI- (`http://127.0.0.1:4000/v1`) or Anthropic-compatible (`http://127.0.0.1:4000/v1/messages`) client that connects directly to loopback.
 
 ## 6. OpenCode Integration Recovery
 - TamuMux always creates a timestamped backup next to `opencode.jsonc` before editing and preserves JSONC comments and unrelated providers.
@@ -38,4 +38,4 @@
 - Development builds (`Channel=dev`) have no pinned Ed25519 public key and intentionally refuse `update apply` with a clear diagnostic.
 - If an official signed upgrade fails health checks after swapping binaries, `tamumux-updater` automatically restores the previous verified binaries and SQLite/config snapshot.
 - To roll back manually: run `tamumux update rollback` (add `--confirm-data-loss` if new usage records were written since the backup).
-- If installed via `.deb` or Homebrew, TamuMux respects package-manager ownership and directs you to upgrade via `apt` / `brew`.
+- If installed via `.deb`, Homebrew, or WinGet, TamuMux respects package-manager ownership and directs you to upgrade via `apt`, `brew upgrade --cask tamumux`, or `winget upgrade Jeelo-byte.TamuMux`.
