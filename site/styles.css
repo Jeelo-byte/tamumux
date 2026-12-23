@@ -250,7 +250,9 @@ details p, details a { display: block; margin-top: .8rem; }
 .platform h3 { margin-top: 2rem; }
 .packages { margin-block: 1.25rem; gap: .8rem 1.25rem; font-size: .94rem; }
 .packages .button { min-height: 3rem; }
-.platform .command { margin-top: 1rem; background: var(--paper); }
+.platform .command { margin-top: .5rem; background: var(--paper); }
+.command-label { margin-top: 1.15rem; font-size: .88rem; font-weight: 750; color: var(--ink); }
+.command-note { margin-top: .55rem; font-size: .9rem; }
 .verification { margin-top: 1.5rem; border-top: 1px solid var(--line); padding-top: 1.25rem; }
 footer { gap: 1.25rem; font-size: .875rem; padding-block: 3rem; }
 footer p { max-width: 78ch; }

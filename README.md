@@ -17,6 +17,54 @@
 
 ---
 
+## Install
+
+### Windows (x64)
+
+**WinGet** *(uses the release's WinGet 1.6 manifests; run `winget settings --enable LocalManifestFiles` once in an elevated terminal until `Jeelo-byte.TamuMux` is published to `microsoft/winget-pkgs`)*:
+
+```powershell
+$d="$env:TEMP\tamumux-wg"; mkdir $d -Force | Out-Null; curl.exe -fsSLo "$d.tgz" https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.1/winget-manifests-2.2.1.tar.gz; tar -xzf "$d.tgz" -C $d; winget install --manifest $d
+```
+
+**PowerShell** *(direct per-user installer, no admin required)*:
+
+```powershell
+$f="$env:TEMP\TamuMux-Setup.exe"; curl.exe -fsSLo $f https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.1/TamuMux-Setup-2.2.1-windows-amd64.exe; & $f /SILENT /NORESTART
+```
+
+### macOS (Apple Silicon / arm64)
+
+**Homebrew**:
+
+```bash
+brew tap jeelo-byte/tamumux https://github.com/Jeelo-byte/tamumux.git && brew install --cask jeelo-byte/tamumux/tamumux
+```
+
+Because macOS builds are ad-hoc signed (not Apple-notarized), clear the quarantine attribute once before first launch:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/TamuMux.app
+```
+
+### Linux (x64)
+
+**Debian / Ubuntu (`.deb` via `apt`)**:
+
+```bash
+curl -fsSLo /tmp/tamumux.deb https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.1/tamumux_2.2.1_amd64.deb && sudo apt install -y /tmp/tamumux.deb
+```
+
+**AppImage** *(any x64 distro)*:
+
+```bash
+curl -fsSLO https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.1/TamuMux-2.2.1-linux-amd64.AppImage && chmod +x TamuMux-2.2.1-linux-amd64.AppImage && ./TamuMux-2.2.1-linux-amd64.AppImage
+```
+
+> Direct installers, portable ZIPs, headless CLI tarballs, `SHA256SUMS.txt`, and Ed25519-signed manifests are on **[GitHub Releases](https://github.com/Jeelo-byte/tamumux/releases/latest)**.
+
+---
+
 ## Why TamuMux?
 
 Point your IDE or CLI (**OpenCode, Claude Code, Codex CLI, Zed, Aider, Roo Code, Continue, Cline**, or any local OpenAI/Anthropic-compatible client) at **one stable local URL** (`http://127.0.0.1:4000/v1` for OpenAI, `http://127.0.0.1:4000` for Anthropic `/v1/messages`) and **one persistent local key**. TamuMux runs a single shared per-user background gateway (`tamumuxd`) strictly scoped to Texas A&M (`chat-api.tamu.ai`) that:
@@ -73,13 +121,13 @@ flowchart LR
 
 ### 1. Install
 
-Download the latest signed release from **[GitHub Releases](https://github.com/Jeelo-byte/tamumux/releases/latest)**:
+Use the copy-paste commands in **[Install](#install)** above, or download the latest signed release directly from **[GitHub Releases](https://github.com/Jeelo-byte/tamumux/releases/latest)**:
 
-- **Windows x64**: Run `TamuMux-Setup-<version>-windows-amd64.exe` (per-user install to `%LOCALAPPDATA%\Programs\TamuMux`, Start Menu shortcuts, optional PATH & login startup), extract the portable `.zip`, or use the WinGet manifests (`winget-manifests-<version>.tar.gz` from GitHub Releases / `packaging/winget/`).
+- **Windows x64**: Run `TamuMux-Setup-<version>-windows-amd64.exe` (per-user install to `%LOCALAPPDATA%\Programs\TamuMux`, Start Menu shortcuts, optional PATH & login startup), extract the portable `.zip`, or install via the WinGet manifests (`winget-manifests-<version>.tar.gz` / `packaging/winget/`).
 - **macOS arm64**:
-  - Open `TamuMux-<version>-macos-arm64.dmg` and drag `TamuMux.app` into the `Applications` folder shortcut, install `.pkg`, extract the CLI `.tar.gz`, or install via the generated Homebrew Cask (`tamumux.rb` in GitHub Releases / `packaging/homebrew/tamumux.rb`).
+  - Install with Homebrew (`brew tap jeelo-byte/tamumux https://github.com/Jeelo-byte/tamumux.git && brew install --cask jeelo-byte/tamumux/tamumux`), open `TamuMux-<version>-macos-arm64.dmg` and drag `TamuMux.app` into `Applications`, install `.pkg`, or extract the CLI `.tar.gz`.
   - Because macOS releases are ad-hoc signed (not Apple-notarized), clear the browser quarantine attribute once before first launch: `xattr -dr com.apple.quarantine /Applications/TamuMux.app` (or allow in **System Settings → Privacy & Security → Open Anyway**).
-- **Linux x64**: Install `tamumux_<version>_amd64.deb`, make `TamuMux-<version>-linux-amd64.AppImage` executable (`chmod +x` and run), or extract the headless CLI `.tar.gz`.
+- **Linux x64**: Install `tamumux_<version>_amd64.deb` (`sudo apt install -y ./tamumux_<version>_amd64.deb`), make `TamuMux-<version>-linux-amd64.AppImage` executable (`chmod +x` and run), or extract the headless CLI `.tar.gz`.
 
 ### 2. Configure & Connect OpenCode (Terminal-Only Example)
 

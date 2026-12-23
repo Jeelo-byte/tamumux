@@ -175,6 +175,9 @@ async function refreshRelease() {
   links.forEach((link, i) => {
     link.href = "https://github.com/" + repo + "/releases/download/" + tag + "/" + names[i];
   });
+  document.querySelectorAll("#downloads code[data-versioned]").forEach(code => {
+    code.textContent = code.textContent.replaceAll(current, version);
+  });
   document.querySelectorAll("[data-version]").forEach(label => { label.textContent = tag; });
   if (selected !== -1) recommend(selected);
 }
