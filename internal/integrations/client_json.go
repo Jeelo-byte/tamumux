@@ -9,9 +9,11 @@ import (
 )
 
 var (
-	claudeBasePath  = []string{"env", "ANTHROPIC_BASE_URL"}
-	claudeTokenPath = []string{"env", "ANTHROPIC_AUTH_TOKEN"}
-	zedProviderPath = []string{"language_models", "openai_compatible", "tamumux"}
+	claudeBasePath        = []string{"env", "ANTHROPIC_BASE_URL"}
+	claudeTokenPath       = []string{"env", "ANTHROPIC_AUTH_TOKEN"}
+	claudeDiscoveryPath   = []string{"env", "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"}
+	claudeModelPickerPath = []string{"modelPicker"}
+	zedProviderPath       = []string{"language_models", "openai_compatible", "tamumux"}
 )
 
 func editClientJSON(id string, src fileContents, owned *ownership, port int, req ipc.IntegrationActionRequest, localKey string, remove bool) (string, []string, error) {
@@ -34,14 +36,31 @@ func editClientJSON(id string, src fileContents, owned *ownership, port int, req
 		if localKey != "" || remove {
 			paths, values = append(paths, claudeTokenPath), append(values, localKey)
 		}
-		if !remove {
-			root, err := parseObject(source, false)
-			if err != nil {
-				return "", nil, err
-			}
-			if jsonField(root, "env", "ANTHROPIC_API_KEY") != nil {
-				warnings = append(warnings, "If Claude Code reports an authentication conflict, clear ANTHROPIC_API_KEY from its settings or environment.")
-			}
+		if remove {
+			paths, values = append(paths, claudeDiscoveryPath, claudeModelPickerPath), append(values, "1", nil)
+			break
+		}
+		root, err := parseObject(source, false)
+		if err != nil {
+			return "", nil, err
+		}
+		if jsonField(root, "env", "ANTHROPIC_API_KEY") != nil {
+			warnings = append(warnings, "If Claude Code reports an authentication conflict, clear ANTHROPIC_API_KEY from its settings or environment.")
+		}
+		// Older clients can still discover Claude models through the gateway.
+		if claudeSettingManaged(root, owned, claudeDiscoveryPath, "1") {
+			paths, values = append(paths, claudeDiscoveryPath), append(values, "1")
+		} else {
+			warnings = append(warnings, "Preserved your existing CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY setting; Claude Code gateway model discovery was left as you configured it.")
+		}
+		picker := claudeModelPicker(req.ModelID, req.ModelIDs)
+		switch {
+		case picker == nil:
+			warnings = append(warnings, "No discovered models were available, so the Claude Code model picker was left unchanged; rerun setup once TamuMux has loaded models to list them in /model.")
+		case claudeSettingManaged(root, owned, claudeModelPickerPath, picker):
+			paths, values = append(paths, claudeModelPickerPath), append(values, picker)
+		default:
+			warnings = append(warnings, "Preserved your existing modelPicker setting; TamuMux models were not added to Claude Code's /model picker. Remove modelPicker from Claude Code settings and rerun setup to have TamuMux manage it.")
 		}
 	case "zed":
 		modelIDs := []string{}
@@ -87,6 +106,47 @@ func editClientJSON(id string, src fileContents, owned *ownership, port int, req
 		}
 	}
 	return source, warnings, nil
+}
+
+// Claude Code v2.1.242+ accepts non-Claude gateway IDs in modelPicker.
+// Only replace the lineup if discovery returned models. An explicit --model
+// alone sets the default without discarding a previously working picker.
+func claudeModelPicker(selected string, discovered []string) map[string]any {
+	var modelIDs []string
+	for _, id := range discovered {
+		if id = strings.TrimSpace(id); id != "" {
+			modelIDs = addOwned(modelIDs, id)
+		}
+	}
+	if len(modelIDs) == 0 {
+		return nil
+	}
+	if selected = strings.TrimSpace(selected); selected != "" {
+		modelIDs = addOwned(modelIDs, selected)
+	}
+	options := make([]any, 0, len(modelIDs))
+	for _, id := range modelIDs {
+		options = append(options, map[string]any{
+			"model": id, "label": id, "description": "TamuMux (TAMU)",
+		})
+	}
+	return map[string]any{"options": options, "replaceBuiltInOptions": true}
+}
+
+// claudeSettingManaged reports whether TamuMux may write a Claude Code setting:
+// it is absent, already holds the desired value, or still holds a value an
+// earlier TamuMux setup wrote. A value the user wrote or customized is theirs
+// and must not be overwritten (unlike the base URL/token, which setup owns).
+func claudeSettingManaged(root *node, owned *ownership, path []string, desired any) bool {
+	field := jsonField(root, path...)
+	if field == nil {
+		return true
+	}
+	current := canonical(field.value)
+	if current == canonical(desired) {
+		return true
+	}
+	return slices.Contains(owned.Settings[strings.Join(path, ".")].Written, current)
 }
 
 func editJSONField(source string, jsonc bool, path []string, value any, owned *ownership, remove bool) (string, string, error) {

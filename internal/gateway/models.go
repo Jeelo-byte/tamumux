@@ -129,7 +129,7 @@ func (s *Server) accountModels(ctx context.Context, a api.Account, creds []api.C
 		if price == nil {
 			price = accounting.LookupDefaultPrice(m.ID, bucket.BucketKey)
 		}
-		info := api.ModelInfo{ID: m.ID, Object: "model", Created: m.Created, OwnedBy: m.OwnedBy, BucketKey: bucket.BucketKey, AccountIDs: []string{a.ID}, SupportsChat: enabled(m.Chat), SupportsResponses: a.SupportsResponses && enabled(m.Responses), SupportsStreaming: a.SupportsStreaming && enabled(m.Streaming), SupportsTools: a.SupportsTools && enabled(m.Tools), DiscoveredAt: now, HasKnownPrice: price != nil}
+		info := api.ModelInfo{ID: m.ID, DisplayName: m.ID, Object: "model", Created: m.Created, OwnedBy: m.OwnedBy, BucketKey: bucket.BucketKey, AccountIDs: []string{a.ID}, SupportsChat: enabled(m.Chat), SupportsResponses: a.SupportsResponses && enabled(m.Responses), SupportsStreaming: a.SupportsStreaming && enabled(m.Streaming), SupportsTools: a.SupportsTools && enabled(m.Tools), DiscoveredAt: now, HasKnownPrice: price != nil}
 		if allowed {
 			models = append(models, info)
 		}
@@ -137,6 +137,7 @@ func (s *Server) accountModels(ctx context.Context, a api.Account, creds []api.C
 			if target == m.ID && validID.MatchString(alias) && (allowed || slices.Contains(a.AllowedModels, alias)) {
 				aliasInfo := info
 				aliasInfo.ID = alias
+				aliasInfo.DisplayName = alias
 				models = append(models, aliasInfo)
 			}
 		}

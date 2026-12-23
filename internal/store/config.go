@@ -648,7 +648,11 @@ func (s *Store) FindEffectivePrice(modelID string, at time.Time) (*api.ModelPric
 // FindEffectivePriceForBucket prefers a price recorded for the bucket key, then
 // one with no or an unknown bucket key. With an empty key it considers all.
 func (s *Store) FindEffectivePriceForBucket(modelID string, key api.BucketKey, at time.Time) (*api.ModelPrice, error) {
-	p, err := queryOne(s.db, "price", scanPrice, `SELECT `+priceCols+` FROM model_prices
+	return findEffectivePriceForBucket(s.db, modelID, key, at)
+}
+
+func findEffectivePriceForBucket(q querier, modelID string, key api.BucketKey, at time.Time) (*api.ModelPrice, error) {
+	p, err := queryOne(q, "price", scanPrice, `SELECT `+priceCols+` FROM model_prices
 		WHERE model_id=?1 AND effective_from<=?2 AND (?3='' OR bucket_key IN (?3,'',?4))
 		ORDER BY (?3<>'' AND bucket_key=?3) DESC, effective_from DESC, updated_at DESC LIMIT 1`,
 		modelID, toNS(at), string(key), string(api.BucketUnknown))

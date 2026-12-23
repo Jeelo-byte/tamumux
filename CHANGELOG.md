@@ -2,6 +2,13 @@
 
 All notable changes to TamuMux are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Claude Code setup now lists discovered chat models in `/model` on v2.1.242 and later. Rerun setup to refresh the list.
+- The prices view discovers models on first use. At startup, the daemon estimates missing costs for completed requests using applicable saved rates or built-in reference prices. This can increase reported spend and trigger an enabled budget cap. Existing costs stay unchanged.
+- Unlisted GPT-5 and Claude variants no longer inherit a shorter model name's rate.
+
 ## [2.2.2] - 2026-12-23
 
 ### Added

@@ -97,7 +97,7 @@ func (a *app) integration(group string, args []string) error {
 			action = a.client.RemoveIntegration
 		}
 	}
-	if !remove && online && req.ModelID == "" && integrations.FileBacked(id) {
+	if !remove && online && (req.ModelID == "" || id == "claude-code") && integrations.FileBacked(id) {
 		if models, err := a.client.ListModels(a.ctx, false); err == nil {
 			integrations.FillModelSelection(id, &req, models)
 		}

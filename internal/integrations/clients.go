@@ -23,7 +23,7 @@ func describeNewClient(s *api.IntegrationStatus) {
 	switch s.ID {
 	case "claude-code":
 		s.Name, s.Detected = "Claude Code", detectBinary("claude")
-		s.Notes = "Setup syncs the local bearer key to Claude Code settings."
+		s.Notes = "Setup syncs the local bearer key to Claude Code settings and lists discovered models in its /model picker."
 	case "codex":
 		s.Name, s.Detected = "Codex CLI", detectBinary("codex")
 		s.Notes = "Setup syncs the local bearer key and selects a model that supports the Responses API."
@@ -206,6 +206,32 @@ func detectZedIn(goos, home string, lookPath func(string) (string, error), geten
 
 // FillModelSelection gives one-click setup and preview the same gateway defaults.
 func FillModelSelection(id string, req *ipc.IntegrationActionRequest, models []api.ModelInfo) {
+	if id == "claude-code" {
+		// Claude Code needs the full list for its modelPicker, not just a
+		// default model: gateway discovery alone would filter out every
+		// non-Claude TAMU model. Fill whichever half the caller left unset
+		// so an explicit --model still gets a complete picker and a caller
+		// that supplied the list still gets a default.
+		if len(req.ModelIDs) == 0 {
+			for _, model := range models {
+				if model.ID != "" && model.SupportsChat {
+					req.ModelIDs = addOwned(req.ModelIDs, model.ID)
+				}
+			}
+		}
+		if req.ModelID == "" {
+			for _, candidate := range req.ModelIDs {
+				if req.ModelID == "" {
+					req.ModelID = candidate
+				}
+				if strings.Contains(strings.ToLower(candidate), "claude") {
+					req.ModelID = candidate
+					break
+				}
+			}
+		}
+		return
+	}
 	if req.ModelID != "" || len(req.ModelIDs) != 0 {
 		return
 	}
@@ -227,14 +253,6 @@ func FillModelSelection(id string, req *ipc.IntegrationActionRequest, models []a
 		case "continue", "aider":
 			req.ModelID = model.ID
 			return
-		case "claude-code":
-			if strings.Contains(strings.ToLower(model.ID), "claude") {
-				req.ModelID = model.ID
-				return
-			}
-			if req.ModelID == "" {
-				req.ModelID = model.ID
-			}
 		case "opencode", "zed":
 			req.ModelIDs = addOwned(req.ModelIDs, model.ID)
 		}

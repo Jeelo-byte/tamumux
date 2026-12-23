@@ -208,7 +208,11 @@ func LookupDefaultPrice(modelID string, bucketKey api.BucketKey) *api.ModelPrice
 		return nil
 	}
 	for _, e := range defaultCatalog {
-		if norm == e.normKey || strings.HasPrefix(norm, e.normKey+"-") {
+		// Dates and provider tags have already been stripped. An extra
+		// version or tier in these families can have a different price
+		// (e.g. gpt-5.5-mini must not inherit gpt-5's rate).
+		exactOnly := strings.HasPrefix(e.key, "gpt-5") || strings.HasPrefix(e.key, "claude-")
+		if norm == e.normKey || (!exactOnly && strings.HasPrefix(norm, e.normKey+"-")) {
 			p := e.toModelPrice(trimmed, bucketKey)
 			return &p
 		}

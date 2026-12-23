@@ -143,6 +143,12 @@ func TestDaemonVerticalSliceLiveSyncAndPrivacy(t *testing.T) {
 		t.Fatalf("TUI expected synced limit 18000000, got %d", foundLimit)
 	}
 
+	// Asking for prices before listing models should discover catalog rates.
+	prices, err := cliClient.ListModelPrices(ctx)
+	if err != nil || len(prices) != 1 || prices[0].ModelID != "protected.gpt-4.1" || prices[0].InputMicroUSDPerMTok != 2_000_000 {
+		t.Fatalf("cold-cache prices: %+v, %v", prices, err)
+	}
+
 	// Configure a price for protected.gpt-4.1 ($1/MTok in, $2/MTok out) and record a $14.00 snapshot.
 	if _, err := cliClient.UpsertModelPrice(ctx, api.ModelPrice{
 		ModelID:               "protected.gpt-4.1",

@@ -566,6 +566,13 @@ func (d *Daemon) controlMux() http.Handler {
 				return
 			}
 			models, _ := d.gateway.CachedModels()
+			if len(models) == 0 {
+				// Match /control/v1/models: a cold cache must not make every
+				// built-in reference price look missing.
+				if fresh, err := d.gateway.RefreshModels(r.Context()); err == nil {
+					models = fresh
+				}
+			}
 			writeJSON(w, http.StatusOK, accounting.MergeEffectivePrices(list, models))
 		case http.MethodPut:
 			var p api.ModelPrice
@@ -783,9 +790,16 @@ func (d *Daemon) controlMux() http.Handler {
 		case "install":
 			var req ipc.IntegrationActionRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			if integrations.FileBacked(id) && req.ModelID == "" && len(req.ModelIDs) == 0 {
+			// Claude Code also fills when only half the selection is set: an
+			// explicit model still needs the full picker list, and a supplied
+			// list still needs a default model.
+			fillModels := req.ModelID == "" && len(req.ModelIDs) == 0
+			if id == "claude-code" {
+				fillModels = req.ModelID == "" || len(req.ModelIDs) == 0
+			}
+			if integrations.FileBacked(id) && fillModels {
 				models, _ := d.gateway.CachedModels()
-				if len(models) == 0 && !req.DryRun {
+				if len(models) == 0 && len(req.ModelIDs) == 0 && !req.DryRun {
 					rctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 					models, _ = d.gateway.RefreshModels(rctx)
 					cancel()

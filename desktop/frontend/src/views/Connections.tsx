@@ -69,7 +69,8 @@ export function ConnectionsView({
       dry_run: dryRun,
       config_path: client.config_path,
       model_id: id === "continue" ? continueModel || undefined : undefined,
-      model_ids: (id === "opencode" || id === "zed") && ids.length ? ids : undefined,
+      model_ids:
+        (id === "opencode" || id === "zed" || id === "claude-code") && ids.length ? ids : undefined,
       sync_service_env: !manual(id) && !dryRun && syncLocalKey,
     });
     if (dryRun || manual(id)) {

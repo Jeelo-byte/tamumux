@@ -132,6 +132,19 @@ func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
 
 	// Recover any attempts left dangling from an unclean crash without double-charging.
 	_, _ = st.RecoverInterrupted()
+	// Price completed attempts that settled before a rate was known (e.g.
+	// before the built-in catalog) so historical spend does not stay $0/unknown.
+	if n, err := st.BackfillUnknownCosts(); err != nil {
+		_ = st.AppendAudit(api.AuditEvent{
+			Level: "warn", Category: "accounting", ReasonCode: "cost_backfill_failed",
+			MessageRedacted: "Could not estimate missing historical costs. The next startup will retry.",
+		})
+	} else if n > 0 {
+		_ = st.AppendAudit(api.AuditEvent{
+			Level: "info", Category: "accounting", ReasonCode: "cost_backfill",
+			MessageRedacted: fmt.Sprintf("Estimated previously unknown costs for %d completed attempts.", n),
+		})
+	}
 
 	bus := ipc.NewEventBus()
 	eng := router.New(st, time.Now)

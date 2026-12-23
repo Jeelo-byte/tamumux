@@ -354,6 +354,90 @@ func TestSpendWindowsAcrossDST(t *testing.T) {
 	}
 }
 
+func TestBackfillUnknownCosts(t *testing.T) {
+	s, _ := openTest(t)
+	now := instant(t, "2026-12-22T15:00:00-06:00")
+	mk := func(id, model string, prov api.TokenProvenance) {
+		must(t, s.FinalizeAttempt(api.AttemptRecord{
+			ID: id, BucketID: DefaultCommercialBucketID, BucketKey: api.BucketCommercialCloud,
+			UpstreamModel: model, Status: api.AttemptCompleted, StartedAt: now, FinishedAt: &now,
+			InputTokens: 1_000_000, OutputTokens: 1_000_000, TokenProvenance: prov,
+		}))
+	}
+	// Settled before the catalog existed: known model, unknown model, partial tokens.
+	mk("known", "protected.gpt-4.1", api.TokenMeasured)
+	mk("unknown", "protected.unpriced-model", api.TokenMeasured)
+	mk("partial", "protected.gpt-4.1", api.TokenPartial)
+	mk("unlisted", "protected.gpt-5.5-mini", api.TokenMeasured)
+
+	n, err := s.BackfillUnknownCosts()
+	must(t, err)
+	if n != 1 {
+		t.Fatalf("backfilled %d rows, want 1", n)
+	}
+	a, err := s.GetAttempt("known")
+	must(t, err)
+	if a.CostMicroUSD == nil || *a.CostMicroUSD != 10_000_000 || a.CostProvenance != api.CostEstimatedLocal {
+		t.Fatalf("known attempt cost = %v (%s), want 10000000 estimated", a.CostMicroUSD, a.CostProvenance)
+	}
+	for _, id := range []string{"unknown", "partial", "unlisted"} {
+		a, err := s.GetAttempt(id)
+		must(t, err)
+		if a.CostMicroUSD != nil || a.CostProvenance != api.CostUnknown {
+			t.Fatalf("%s attempt cost = %v (%s), want unknown", id, a.CostMicroUSD, a.CostProvenance)
+		}
+	}
+	// Idempotent.
+	if n, err := s.BackfillUnknownCosts(); err != nil || n != 0 {
+		t.Fatalf("second backfill = %d, %v; want 0, nil", n, err)
+	}
+	// A dated override applies to eligible unknown rows only, even when a
+	// more recent rate exists by the time the daemon restarts.
+	mk("estimated", "protected.gpt-4.1", api.TokenEstimated)
+	for _, p := range []api.ModelPrice{
+		{ModelID: "protected.gpt-4.1", EffectiveFrom: now, InputMicroUSDPerMTok: 42},
+		{ModelID: "protected.gpt-4.1", EffectiveFrom: now.Add(time.Hour), InputMicroUSDPerMTok: 99},
+	} {
+		_, err := s.UpsertModelPrice(p)
+		must(t, err)
+	}
+	n, err = s.BackfillUnknownCosts()
+	must(t, err)
+	if n != 1 {
+		t.Fatalf("backfilled %d rows after override, want 1", n)
+	}
+	for id, want := range map[string]int64{"known": 10_000_000, "estimated": 42} {
+		a, err := s.GetAttempt(id)
+		must(t, err)
+		if a.CostMicroUSD == nil || *a.CostMicroUSD != want {
+			t.Fatalf("wrong cost for %s, want %d: %+v", id, want, a)
+		}
+	}
+}
+
+func TestBackfillSkipsUnpricedBatch(t *testing.T) {
+	s, err := Open(":memory:")
+	must(t, err)
+	defer s.Close()
+	now := time.Now()
+	a := api.AttemptRecord{
+		BucketID: DefaultCommercialBucketID, BucketKey: api.BucketCommercialCloud,
+		UpstreamModel: "unpriced", Status: api.AttemptCompleted, StartedAt: now, FinishedAt: &now,
+		InputTokens: 1_000_000, TokenProvenance: api.TokenMeasured,
+	}
+	for i := 0; i < 512; i++ {
+		a.ID = fmt.Sprintf("unknown-%d", i)
+		must(t, s.FinalizeAttempt(a))
+	}
+	a.ID, a.UpstreamModel = "last", "gpt-4.1"
+	must(t, s.FinalizeAttempt(a))
+	n, err := s.BackfillUnknownCosts()
+	must(t, err)
+	if n != 1 {
+		t.Fatalf("backfilled %d rows after an unpriced batch, want 1", n)
+	}
+}
+
 func TestQueryUsage(t *testing.T) {
 	s, _ := openTest(t)
 	now := instant(t, "2026-12-22T15:00:00-06:00")
