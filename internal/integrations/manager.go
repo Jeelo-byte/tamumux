@@ -85,8 +85,10 @@ func (m *Manager) describe(ctx context.Context, id, configPath string) (api.Inte
 		switch {
 		case !s.Detected:
 			s.Notes = "OpenCode is optional. After installing it, run tamumux opencode install."
+		case !s.Supported && s.Version == "":
+			s.Limitation = "OpenCode was found, but its version could not be read. Automatic configuration requires OpenCode v2.6 or newer."
 		case !s.Supported:
-			s.Limitation = "Automatic configuration requires OpenCode v2.6 or newer in the v2 series."
+			s.Limitation = fmt.Sprintf("Detected OpenCode %s; automatic configuration requires OpenCode v2.6 or newer.", s.Version)
 		}
 	case "continue":
 		s.Name, s.Supported = "Continue", true
@@ -158,11 +160,7 @@ func (m *Manager) configPath(id, explicit string) (string, error) {
 	case "codex":
 		return chooseConfig(filepath.Join(root, ".codex"), id), nil
 	case "zed":
-		dir := os.Getenv("XDG_CONFIG_HOME")
-		if dir == "" {
-			dir = filepath.Join(root, ".config")
-		}
-		return filepath.Abs(chooseConfig(filepath.Join(dir, "zed"), id))
+		return filepath.Abs(chooseConfig(zedConfigDir(runtime.GOOS, root, os.Getenv), id))
 	default: // aider
 		return chooseConfig(root, id), nil
 	}
@@ -318,26 +316,158 @@ func Snippet(id string, port int, model string) string {
 	}
 }
 
-var opencodeVersion = regexp.MustCompile(`(?:^|\s)v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:[-+][^\s]+)?(?:\s|$)`)
+var (
+	ansiEscape      = regexp.MustCompile(`\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))`)
+	versionTokenRe  = regexp.MustCompile(`v?([0-9]+)\.([0-9]+)(?:\.([0-9]+))?(?:[-+][0-9A-Za-z.-]+)?`)
+	pureVersionLine = regexp.MustCompile(`^v?[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[-+][0-9A-Za-z.-]+)?$`)
+)
+
+func cleanVersionOutput(raw string) string {
+	cleaned := strings.ReplaceAll(raw, "\x00", "")
+	cleaned = strings.ReplaceAll(cleaned, "\ufeff", "")
+	cleaned = ansiEscape.ReplaceAllString(cleaned, "")
+	cleaned = strings.ReplaceAll(cleaned, "\r\n", "\n")
+	cleaned = strings.ReplaceAll(cleaned, "\r", "\n")
+	return cleaned
+}
+
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func firstVersionTokenInLine(line string) (display string, major, minor, patch int, ok bool) {
+	for _, idx := range versionTokenRe.FindAllStringSubmatchIndex(line, -1) {
+		start, end := idx[0], idx[1]
+		if start > 0 {
+			prev := line[start-1]
+			if isASCIIAlphaNum(prev) || prev == '.' {
+				continue
+			}
+		}
+		if end < len(line) {
+			next := line[end]
+			if isASCIIAlphaNum(next) {
+				continue
+			}
+			// Reject 4-part dotted numbers such as IPv4 addresses (127.0.0.1).
+			if next == '.' && end+1 < len(line) && line[end+1] >= '0' && line[end+1] <= '9' {
+				continue
+			}
+		}
+		maj, err1 := strconv.Atoi(line[idx[2]:idx[3]])
+		min, err2 := strconv.Atoi(line[idx[4]:idx[5]])
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		pat := 0
+		if idx[6] >= 0 && idx[7] >= 0 {
+			var err3 error
+			pat, err3 = strconv.Atoi(line[idx[6]:idx[7]])
+			if err3 != nil {
+				continue
+			}
+		}
+		return line[start:end], maj, min, pat, true
+	}
+	return "", 0, 0, 0, false
+}
+
+func looksLikeVersionNoise(lowerLine string) bool {
+	for _, marker := range []string{"warn", "deprecation", "node ", "node.js", "nodejs", "bun ", "npm "} {
+		if strings.Contains(lowerLine, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseOpenCodeVersion extracts the OpenCode semantic version from raw CLI output,
+// handling Windows CRLF, UTF-8 BOM, UTF-16 NUL bytes, ANSI escape codes, prefixes
+// (e.g. "opencode v2.6.7", "opencode/2.6.7"), and multi-line wrapper warnings.
+func parseOpenCodeVersion(raw string) (display string, major, minor, patch int, ok bool) {
+	cleaned := cleanVersionOutput(raw)
+	type candidate struct {
+		priority            int
+		display             string
+		major, minor, patch int
+	}
+	best := candidate{priority: 99}
+	for _, line := range strings.Split(cleaned, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		disp, maj, min, pat, found := firstVersionTokenInLine(line)
+		if !found {
+			continue
+		}
+		lower := strings.ToLower(line)
+		priority := 3
+		switch {
+		case strings.Contains(lower, "opencode"):
+			priority = 1
+		case pureVersionLine.MatchString(line):
+			priority = 2
+		case looksLikeVersionNoise(lower):
+			priority = 4
+		}
+		if priority < best.priority {
+			best = candidate{priority: priority, display: disp, major: maj, minor: min, patch: pat}
+			if priority == 1 {
+				break
+			}
+		}
+	}
+	if best.priority == 99 {
+		return "", 0, 0, 0, false
+	}
+	return best.display, best.major, best.minor, best.patch, true
+}
+
+func normalizeOpenCodeVersion(raw string) string {
+	if display, _, _, _, ok := parseOpenCodeVersion(raw); ok {
+		return display
+	}
+	cleaned := strings.TrimSpace(cleanVersionOutput(raw))
+	return strings.TrimSpace(strings.TrimPrefix(cleaned, "opencode "))
+}
 
 func supportedVersion(version string) bool {
-	parts := opencodeVersion.FindStringSubmatch(version)
-	if len(parts) == 0 || parts[1] != "2" {
+	_, major, minor, _, ok := parseOpenCodeVersion(version)
+	if !ok {
 		return false
 	}
-	minor, err := strconv.Atoi(parts[2])
-	return err == nil && minor >= 6
+	return major > 2 || (major == 2 && minor >= 6)
+}
+
+func windowsNpmOpenCodeExes(npmDir string) []string {
+	return []string{
+		filepath.Join(npmDir, "node_modules", "@opencode", "cli", "bin", "opencode.exe"),
+		filepath.Join(npmDir, "node_modules", "opencode-ai", "bin", "opencode.exe"),
+		filepath.Join(npmDir, "node_modules", "opencode-windows-x64", "bin", "opencode.exe"),
+		filepath.Join(npmDir, "node_modules", "opencode-windows-x64-baseline", "bin", "opencode.exe"),
+	}
 }
 
 func openCodeCandidates(goos, home string, lookPath func(string) (string, error), getenv func(string) string) []string {
 	var raw []string
-	if bin, err := lookPath("opencode"); err == nil && bin != "" {
-		if goos == "windows" && strings.EqualFold(filepath.Ext(bin), ".cmd") {
-			npmBinary := filepath.Join(filepath.Dir(bin), "node_modules", "@opencode", "cli", "bin", "opencode.exe")
-			raw = append(raw, npmBinary)
+	addLookPath := func(name string) {
+		if bin, err := lookPath(name); err == nil && bin != "" {
+			if goos == "windows" {
+				switch strings.ToLower(filepath.Ext(bin)) {
+				case "":
+					// Prefer runnable Windows executables/wrappers over extensionless POSIX shims.
+					raw = append(raw, bin+".exe", bin+".cmd", bin+".bat")
+				case ".cmd", ".bat":
+					raw = append(raw, windowsNpmOpenCodeExes(filepath.Dir(bin))...)
+				}
+			}
+			raw = append(raw, bin)
 		}
-		raw = append(raw, bin)
 	}
+	addLookPath("opencode")
+	addLookPath("opencode-cli")
+
 	switch goos {
 	case "darwin":
 		raw = append(raw, "/opt/homebrew/bin/opencode", "/usr/local/bin/opencode")
@@ -346,6 +476,8 @@ func openCodeCandidates(goos, home string, lookPath func(string) (string, error)
 				filepath.Join(home, ".local", "bin", "opencode"),
 				filepath.Join(home, ".bun", "bin", "opencode"),
 				filepath.Join(home, ".opencode", "bin", "opencode"),
+				filepath.Join(home, ".npm-global", "bin", "opencode"),
+				filepath.Join(home, ".volta", "bin", "opencode"),
 			)
 			if matches, err := filepath.Glob(filepath.Join(home, "Library", "Application Support", "rune-opencode.stable", "cli", "*", "opencode-cli")); err == nil {
 				raw = append(raw, matches...)
@@ -358,17 +490,53 @@ func openCodeCandidates(goos, home string, lookPath func(string) (string, error)
 				"/usr/local/bin/opencode",
 				filepath.Join(home, ".bun", "bin", "opencode"),
 				filepath.Join(home, ".opencode", "bin", "opencode"),
+				filepath.Join(home, ".npm-global", "bin", "opencode"),
+				filepath.Join(home, ".volta", "bin", "opencode"),
 			)
 		} else {
 			raw = append(raw, "/usr/local/bin/opencode")
 		}
 	case "windows":
-		if appData := getenv("APPDATA"); appData != "" {
+		if home != "" {
 			raw = append(raw,
-				filepath.Join(appData, "npm", "node_modules", "@opencode", "cli", "bin", "opencode.exe"),
-				filepath.Join(appData, "npm", "opencode.cmd"),
+				filepath.Join(home, ".opencode", "bin", "opencode.exe"),
+				filepath.Join(home, ".opencode", "bin", "opencode.cmd"),
+				filepath.Join(home, ".bun", "bin", "opencode.exe"),
+				filepath.Join(home, ".bun", "bin", "opencode.cmd"),
+				filepath.Join(home, ".local", "bin", "opencode.exe"),
+				filepath.Join(home, ".local", "bin", "opencode.cmd"),
+				filepath.Join(home, "scoop", "shims", "opencode.exe"),
+				filepath.Join(home, "scoop", "shims", "opencode.cmd"),
+				filepath.Join(home, ".cargo", "bin", "opencode.exe"),
 			)
 		}
+		if appData := getenv("APPDATA"); appData != "" {
+			npmDir := filepath.Join(appData, "npm")
+			raw = append(raw, windowsNpmOpenCodeExes(npmDir)...)
+			raw = append(raw,
+				filepath.Join(npmDir, "opencode.exe"),
+				filepath.Join(npmDir, "opencode.cmd"),
+			)
+			if matches, err := filepath.Glob(filepath.Join(appData, "rune-opencode.stable", "cli", "*", "opencode-cli.exe")); err == nil {
+				raw = append(raw, matches...)
+			}
+		}
+		if localAppData := getenv("LOCALAPPDATA"); localAppData != "" {
+			raw = append(raw,
+				filepath.Join(localAppData, "Microsoft", "WinGet", "Links", "opencode.exe"),
+				filepath.Join(localAppData, "pnpm", "opencode.exe"),
+				filepath.Join(localAppData, "pnpm", "opencode.cmd"),
+				filepath.Join(localAppData, "Volta", "bin", "opencode.exe"),
+				filepath.Join(localAppData, "Volta", "bin", "opencode.cmd"),
+			)
+			if matches, err := filepath.Glob(filepath.Join(localAppData, "rune-opencode.stable", "cli", "*", "opencode-cli.exe")); err == nil {
+				raw = append(raw, matches...)
+			}
+		}
+		if programData := getenv("ProgramData"); programData != "" {
+			raw = append(raw, filepath.Join(programData, "chocolatey", "bin", "opencode.exe"))
+		}
+		// Keep Programs\OpenCode last because on Windows it may be the desktop GUI app.
 		if localAppData := getenv("LOCALAPPDATA"); localAppData != "" {
 			raw = append(raw, filepath.Join(localAppData, "Programs", "OpenCode", "opencode.exe"))
 		}
@@ -398,8 +566,8 @@ func selectOpenCode(candidates []string, exists func(string) bool, probe func(st
 		if !exists(bin) {
 			continue
 		}
-		ver, err := probe(bin)
-		ver = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ver), "opencode "))
+		raw, err := probe(bin)
+		ver := normalizeOpenCodeVersion(raw)
 		if firstBin == "" {
 			firstBin, firstVer = bin, ver
 		}
@@ -415,11 +583,11 @@ func detectOpenCode(ctx context.Context) (string, string) {
 	candidates := openCodeCandidates(runtime.GOOS, home, exec.LookPath, os.Getenv)
 	return selectOpenCode(candidates, func(path string) bool {
 		info, err := os.Stat(path)
-		return err == nil && info.Mode().IsRegular()
+		return err == nil && !info.IsDir()
 	}, func(bin string) (string, error) {
-		pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		defer cancel()
-		out, err := openCodeCommand(pctx, bin, "--version").Output()
+		out, err := openCodeCommand(pctx, bin, "--version").CombinedOutput()
 		if err != nil {
 			return "", err
 		}
@@ -427,9 +595,57 @@ func detectOpenCode(ctx context.Context) (string, string) {
 	})
 }
 
-func openCodeCommand(ctx context.Context, bin string, args ...string) *exec.Cmd {
-	if runtime.GOOS == "windows" && strings.EqualFold(filepath.Ext(bin), ".cmd") {
-		return exec.CommandContext(ctx, "cmd.exe", append([]string{"/d", "/c", bin}, args...)...)
+// formatWindowsCmdLine builds a cmd.exe /d /s /c command line with outer quotes
+// so both batch script paths and arguments containing spaces are preserved verbatim.
+func formatWindowsCmdLine(bin string, args ...string) string {
+	parts := make([]string, 0, len(args)+1)
+	parts = append(parts, quoteWindowsCmdArg(bin, true))
+	for _, arg := range args {
+		parts = append(parts, quoteWindowsCmdArg(arg, false))
 	}
-	return exec.CommandContext(ctx, bin, args...)
+	return `cmd.exe /d /s /c "` + strings.Join(parts, " ") + `"`
+}
+
+func quoteWindowsCmdArg(s string, alwaysQuote bool) string {
+	needsQuote := alwaysQuote || s == ""
+	if !needsQuote {
+		for i := 0; i < len(s); i++ {
+			switch s[i] {
+			case ' ', '\t', '"', '&', '|', '<', '>', '(', ')', '^', '%', '!':
+				needsQuote = true
+			}
+			if needsQuote {
+				break
+			}
+		}
+	}
+	if !needsQuote {
+		return s
+	}
+	var b strings.Builder
+	b.WriteByte('"')
+	slashes := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			slashes++
+		case '"':
+			for j := 0; j < slashes*2+1; j++ {
+				b.WriteByte('\\')
+			}
+			slashes = 0
+			b.WriteByte('"')
+		default:
+			for j := 0; j < slashes; j++ {
+				b.WriteByte('\\')
+			}
+			slashes = 0
+			b.WriteByte(s[i])
+		}
+	}
+	for j := 0; j < slashes*2; j++ {
+		b.WriteByte('\\')
+	}
+	b.WriteByte('"')
+	return b.String()
 }

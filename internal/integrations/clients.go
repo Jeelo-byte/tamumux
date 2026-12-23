@@ -39,40 +39,160 @@ func describeNewClient(s *api.IntegrationStatus) {
 }
 
 func detectBinary(name string) bool {
-	if _, err := exec.LookPath(name); err == nil {
+	home, _ := os.UserHomeDir()
+	return detectBinaryIn(name, runtime.GOOS, home, exec.LookPath, os.Getenv, func(path string) bool {
+		info, err := os.Stat(path)
+		if err != nil || info.IsDir() {
+			return false
+		}
+		if runtime.GOOS == "windows" {
+			return true
+		}
+		return info.Mode()&0o111 != 0
+	})
+}
+
+func binaryCandidates(name, goos, home string, getenv func(string) string) []string {
+	var raw []string
+	switch goos {
+	case "darwin":
+		raw = append(raw, filepath.Join("/opt/homebrew/bin", name), filepath.Join("/usr/local/bin", name))
+		if home != "" {
+			raw = append(raw,
+				filepath.Join(home, ".local", "bin", name),
+				filepath.Join(home, ".bun", "bin", name),
+				filepath.Join(home, ".npm-global", "bin", name),
+				filepath.Join(home, ".volta", "bin", name),
+				filepath.Join(home, ".cargo", "bin", name),
+			)
+		}
+	case "linux":
+		if home != "" {
+			raw = append(raw,
+				filepath.Join(home, ".local", "bin", name),
+				filepath.Join("/usr/local/bin", name),
+				filepath.Join(home, ".bun", "bin", name),
+				filepath.Join(home, ".npm-global", "bin", name),
+				filepath.Join(home, ".volta", "bin", name),
+				filepath.Join(home, ".cargo", "bin", name),
+			)
+		} else {
+			raw = append(raw, filepath.Join("/usr/local/bin", name))
+		}
+	case "windows":
+		addWindows := func(dir string) {
+			if dir == "" {
+				return
+			}
+			for _, ext := range []string{".exe", ".cmd", ".bat"} {
+				raw = append(raw, filepath.Join(dir, name+ext))
+			}
+		}
+		if home != "" {
+			addWindows(filepath.Join(home, ".local", "bin"))
+			addWindows(filepath.Join(home, ".bun", "bin"))
+			addWindows(filepath.Join(home, "scoop", "shims"))
+			addWindows(filepath.Join(home, ".cargo", "bin"))
+		}
+		if appData := getenv("APPDATA"); appData != "" {
+			addWindows(filepath.Join(appData, "npm"))
+			if name == "aider" {
+				if matches, err := filepath.Glob(filepath.Join(appData, "Python", "Python*", "Scripts", "aider.exe")); err == nil {
+					raw = append(raw, matches...)
+				}
+			}
+		}
+		if localAppData := getenv("LOCALAPPDATA"); localAppData != "" {
+			addWindows(filepath.Join(localAppData, "Microsoft", "WinGet", "Links"))
+			addWindows(filepath.Join(localAppData, "pnpm"))
+			addWindows(filepath.Join(localAppData, "Volta", "bin"))
+			if name == "aider" {
+				if matches, err := filepath.Glob(filepath.Join(localAppData, "Programs", "Python", "Python*", "Scripts", "aider.exe")); err == nil {
+					raw = append(raw, matches...)
+				}
+			}
+		}
+		if programData := getenv("ProgramData"); programData != "" {
+			addWindows(filepath.Join(programData, "chocolatey", "bin"))
+		}
+	}
+	return raw
+}
+
+func detectBinaryIn(name, goos, home string, lookPath func(string) (string, error), getenv func(string) string, exists func(string) bool) bool {
+	if bin, err := lookPath(name); err == nil && bin != "" {
 		return true
 	}
-	paths := []string{filepath.Join("/opt/homebrew/bin", name), filepath.Join("/usr/local/bin", name)}
-	if home, err := os.UserHomeDir(); err == nil {
-		paths = append(paths, filepath.Join(home, ".local", "bin", name))
-	}
-	for _, path := range paths {
-		if _, err := exec.LookPath(path); err == nil {
+	for _, path := range binaryCandidates(name, goos, home, getenv) {
+		if exists(path) {
 			return true
 		}
 	}
 	return false
 }
 
-func detectZed() bool {
-	if detectBinary("zed") {
-		return true
+func zedConfigDir(goos, home string, getenv func(string) string) string {
+	if dir := getenv("XDG_CONFIG_HOME"); dir != "" {
+		return filepath.Join(dir, "zed")
 	}
-	var paths []string
-	if runtime.GOOS == "darwin" {
-		paths = append(paths, "/Applications/Zed.app")
-	}
-	if home, err := os.UserHomeDir(); err == nil {
-		paths = append(paths, filepath.Join(home, ".config", "zed"))
-		if runtime.GOOS == "darwin" {
-			paths = append(paths, filepath.Join(home, "Applications", "Zed.app"))
+	if goos == "windows" {
+		if appData := getenv("APPDATA"); appData != "" {
+			return filepath.Join(appData, "Zed")
 		}
 	}
-	if dir := os.Getenv("XDG_CONFIG_HOME"); dir != "" {
-		paths = append(paths, filepath.Join(dir, "zed"))
+	return filepath.Join(home, ".config", "zed")
+}
+
+func detectZed() bool {
+	home, _ := os.UserHomeDir()
+	return detectZedIn(runtime.GOOS, home, exec.LookPath, os.Getenv, func(path string) bool {
+		info, err := os.Stat(path)
+		if err != nil || info.IsDir() {
+			return false
+		}
+		if runtime.GOOS == "windows" {
+			return true
+		}
+		return info.Mode()&0o111 != 0
+	}, func(path string) bool {
+		info, err := os.Stat(path)
+		return err == nil && info.IsDir()
+	})
+}
+
+func detectZedIn(goos, home string, lookPath func(string) (string, error), getenv func(string) string, fileExists, dirExists func(string) bool) bool {
+	if detectBinaryIn("zed", goos, home, lookPath, getenv, fileExists) {
+		return true
 	}
-	for _, path := range paths {
-		if info, err := os.Stat(path); err == nil && info.IsDir() {
+	var dirs []string
+	if goos == "darwin" {
+		dirs = append(dirs, "/Applications/Zed.app")
+		if home != "" {
+			dirs = append(dirs, filepath.Join(home, "Applications", "Zed.app"))
+		}
+	}
+	if goos == "windows" {
+		if localAppData := getenv("LOCALAPPDATA"); localAppData != "" {
+			if fileExists(filepath.Join(localAppData, "Programs", "Zed", "Zed.exe")) {
+				return true
+			}
+			dirs = append(dirs,
+				filepath.Join(localAppData, "Programs", "Zed"),
+				filepath.Join(localAppData, "Zed"),
+			)
+		}
+		if appData := getenv("APPDATA"); appData != "" {
+			dirs = append(dirs, filepath.Join(appData, "Zed"))
+		}
+	}
+	if home != "" {
+		dirs = append(dirs, filepath.Join(home, ".config", "zed"))
+	}
+	if dir := getenv("XDG_CONFIG_HOME"); dir != "" {
+		dirs = append(dirs, filepath.Join(dir, "zed"))
+	}
+	for _, path := range dirs {
+		if dirExists(path) {
 			return true
 		}
 	}

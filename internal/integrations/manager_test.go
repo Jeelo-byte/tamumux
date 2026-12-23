@@ -467,3 +467,170 @@ func TestEditOpenCodeMultipleModelsAndServiceEnv(t *testing.T) {
 		t.Fatalf("malformed service.json should fail unchanged: err=%v content=%q", err, fixtureContents(t, badPath))
 	}
 }
+
+func TestSupportedOpenCodeVersion(t *testing.T) {
+	cases := []struct {
+		name      string
+		raw       string
+		wantOK    bool
+		wantToken string
+	}{
+		{"bare_2_6_7", "2.6.7", true, "2.6.7"},
+		{"v_prefix_2_6_7", "v2.6.7", true, "v2.6.7"},
+		{"opencode_prefix_crlf", "opencode 2.6.7\r\n", true, "2.6.7"},
+		{"opencode_v_prefix_lf", "opencode v2.6.7\n", true, "v2.6.7"},
+		{"titlecase_prefix_crlf", "OpenCode v2.6.7\r\n", true, "v2.6.7"},
+		{"slash_prefix", "opencode/2.6.7", true, "2.6.7"},
+		{"cli_slash_prefix", "opencode-cli/v2.6.7", true, "v2.6.7"},
+		{"at_prefix", "opencode@2.6.7", true, "2.6.7"},
+		{"equals_prefix", "version=2.6.7", true, "2.6.7"},
+		{"parens", "OpenCode (v2.6.7)", true, "v2.6.7"},
+		{"ansi_colored", "\x1b[32m2.6.7\x1b[0m\r\n", true, "2.6.7"},
+		{"ansi_prefixed", "\x1b[1;36mopencode v2.6.7\x1b[0m\r\n", true, "v2.6.7"},
+		{"utf8_bom", "\ufeff2.6.7\r\n", true, "2.6.7"},
+		{"utf16le_nul_bytes", "2\x00.\x006\x00.\x007\x00\r\x00\n\x00", true, "2.6.7"},
+		{"multiline_node_warning_opencode", "(node:1234) DeprecationWarning\r\nUsing node v22.14.0\r\nopencode v2.6.7\r\n", true, "v2.6.7"},
+		{"multiline_npm_warn_bare", "npm warn config 10.9.0\r\n2.6.7\r\n", true, "2.6.7"},
+		{"inline_runtime_suffix", "opencode v2.6.7 (node v22.14.0)", true, "v2.6.7"},
+		{"two_part_2_6", "2.6", true, "2.6"},
+		{"two_part_v2_7", "opencode v2.7", true, "v2.7"},
+		{"exact_min_2_6_0", "2.6.0", true, "2.6.0"},
+		{"prerelease_2_6_7", "v2.6.7-rc.1", true, "v2.6.7-rc.1"},
+		{"build_meta_2_6_7", "2.6.7+win64", true, "2.6.7+win64"},
+		{"newer_minor_2_7_0", "2.7.0", true, "2.7.0"},
+		{"double_digit_minor_2_10_0", "2.10.0", true, "2.10.0"},
+		{"major_3_0_0", "3.0.0", true, "3.0.0"},
+		{"major_v3_1_2", "opencode v3.1.2\r\n", true, "v3.1.2"},
+		{"older_0_9_9", "0.9.9", false, "0.9.9"},
+		{"older_1_2_3", "1.2.3", false, "1.2.3"},
+		{"older_1_9_9", "opencode v1.9.9", false, "v1.9.9"},
+		{"older_2_0_0", "2.0.0", false, "2.0.0"},
+		{"older_2_5_0", "2.5.0", false, "2.5.0"},
+		{"older_2_5_9", "2.5.9", false, "2.5.9"},
+		{"older_2_5_10", "opencode v2.5.10\r\n", false, "v2.5.10"},
+		{"empty", "", false, ""},
+		{"whitespace", "  \r\n\t ", false, ""},
+		{"no_version", "error: unknown flag --version", false, ""},
+		{"ipv4_not_version", "listening on 127.0.0.1:4000", false, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := supportedVersion(tc.raw); got != tc.wantOK {
+				t.Fatalf("supportedVersion(%q) = %v, want %v", tc.raw, got, tc.wantOK)
+			}
+			disp, _, _, _, ok := parseOpenCodeVersion(tc.raw)
+			if tc.wantToken != "" {
+				if !ok || disp != tc.wantToken {
+					t.Fatalf("parseOpenCodeVersion(%q) = (%q, ok=%v), want (%q, true)", tc.raw, disp, ok, tc.wantToken)
+				}
+			} else if ok {
+				t.Fatalf("parseOpenCodeVersion(%q) unexpectedly matched %q", tc.raw, disp)
+			}
+		})
+	}
+}
+
+func TestOpenCodeWindowsCandidatesAndSelection(t *testing.T) {
+	home := filepath.Join("C:", "Users", "Alice Smith")
+	appData := filepath.Join(home, "AppData", "Roaming")
+	localAppData := filepath.Join(home, "AppData", "Local")
+	programData := filepath.Join("C:", "ProgramData")
+	env := map[string]string{
+		"APPDATA":      appData,
+		"LOCALAPPDATA": localAppData,
+		"ProgramData":  programData,
+	}
+	npmCmd := filepath.Join(appData, "npm", "opencode.cmd")
+	candidates := openCodeCandidates("windows", home, func(name string) (string, error) {
+		if name == "opencode" {
+			return npmCmd, nil
+		}
+		return "", fmt.Errorf("not found")
+	}, func(k string) string { return env[k] })
+
+	wantPresent := []string{
+		filepath.Join(appData, "npm", "node_modules", "@opencode", "cli", "bin", "opencode.exe"),
+		filepath.Join(appData, "npm", "node_modules", "opencode-ai", "bin", "opencode.exe"),
+		npmCmd,
+		filepath.Join(home, ".opencode", "bin", "opencode.exe"),
+		filepath.Join(home, ".bun", "bin", "opencode.exe"),
+		filepath.Join(home, "scoop", "shims", "opencode.exe"),
+		filepath.Join(localAppData, "Microsoft", "WinGet", "Links", "opencode.exe"),
+		filepath.Join(programData, "chocolatey", "bin", "opencode.exe"),
+		filepath.Join(localAppData, "Programs", "OpenCode", "opencode.exe"),
+	}
+	indexOf := func(target string) int {
+		for i, c := range candidates {
+			if strings.EqualFold(c, target) {
+				return i
+			}
+		}
+		return -1
+	}
+	for _, want := range wantPresent {
+		if indexOf(want) < 0 {
+			t.Fatalf("expected %q in windows candidates: %v", want, candidates)
+		}
+	}
+	guiIdx := indexOf(filepath.Join(localAppData, "Programs", "OpenCode", "opencode.exe"))
+	bunIdx := indexOf(filepath.Join(home, ".bun", "bin", "opencode.exe"))
+	if guiIdx <= bunIdx {
+		t.Fatalf("expected Programs\\OpenCode GUI binary (%d) after CLI paths like .bun (%d)", guiIdx, bunIdx)
+	}
+
+	// Extensionless shim from PATH on Windows should probe .exe/.cmd/.bat first.
+	shim := filepath.Join(appData, "npm", "opencode")
+	shimCandidates := openCodeCandidates("windows", home, func(name string) (string, error) {
+		if name == "opencode" {
+			return shim, nil
+		}
+		return "", fmt.Errorf("not found")
+	}, func(k string) string { return env[k] })
+	if len(shimCandidates) < 4 || shimCandidates[0] != shim+".exe" || shimCandidates[1] != shim+".cmd" || shimCandidates[2] != shim+".bat" || shimCandidates[3] != shim {
+		t.Fatalf("unexpected extensionless windows shim candidates: %v", shimCandidates[:min(5, len(shimCandidates))])
+	}
+
+	// Selection normalizes ANSI/CRLF output and skips failing wrappers.
+	bunBin := filepath.Join(home, ".bun", "bin", "opencode.exe")
+	bin, ver := selectOpenCode(candidates, func(p string) bool {
+		return strings.EqualFold(p, npmCmd) || strings.EqualFold(p, bunBin)
+	}, func(p string) (string, error) {
+		if strings.EqualFold(p, npmCmd) {
+			return "", fmt.Errorf("context deadline exceeded")
+		}
+		return "\ufeff\x1b[32mopencode v2.6.7\x1b[0m\r\n", nil
+	})
+	if !strings.EqualFold(bin, bunBin) || ver != "v2.6.7" {
+		t.Fatalf("got (%q, %q), want (%q, v2.6.7)", bin, ver, bunBin)
+	}
+
+	// Windows cmd.exe command line formatting preserves spaces in both script path and args.
+	cmdLine := formatWindowsCmdLine(`C:\Users\Alice Smith\AppData\Roaming\npm\opencode.cmd`, "run", "--standalone", "Read the synthetic fixture.txt")
+	wantCmdLine := `cmd.exe /d /s /c ""C:\Users\Alice Smith\AppData\Roaming\npm\opencode.cmd" run --standalone "Read the synthetic fixture.txt""`
+	if cmdLine != wantCmdLine {
+		t.Fatalf("formatWindowsCmdLine = %q, want %q", cmdLine, wantCmdLine)
+	}
+}
+
+func TestOpenCodeDescribeLimitationMessages(t *testing.T) {
+	m, _ := integrationFixture(t)
+	ctx := context.Background()
+
+	m.findOpenCode = func(context.Context) (string, string) { return "/usr/bin/opencode", "" }
+	st, err := m.Status(ctx, "opencode", "")
+	if err != nil || !st.Detected || st.Supported || !strings.Contains(st.Limitation, "could not be read") {
+		t.Fatalf("unreadable version status: %+v, %v", st, err)
+	}
+
+	m.findOpenCode = func(context.Context) (string, string) { return "/usr/bin/opencode", "v2.5.9" }
+	st, err = m.Status(ctx, "opencode", "")
+	if err != nil || !st.Detected || st.Supported || !strings.Contains(st.Limitation, "v2.5.9") || !strings.Contains(st.Limitation, "v2.6 or newer") {
+		t.Fatalf("older version status: %+v, %v", st, err)
+	}
+
+	m.findOpenCode = func(context.Context) (string, string) { return "/usr/bin/opencode", "2.6.7" }
+	st, err = m.Status(ctx, "opencode", "")
+	if err != nil || !st.Detected || !st.Supported || st.Limitation != "" {
+		t.Fatalf("supported 2.6.7 status: %+v, %v", st, err)
+	}
+}

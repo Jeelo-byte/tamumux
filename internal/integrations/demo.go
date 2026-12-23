@@ -29,7 +29,10 @@ func Demo(ctx context.Context) (DemoResult, error) {
 	bin, version := detectOpenCode(ctx)
 	result := DemoResult{Version: version}
 	if !supportedVersion(version) {
-		return result, errors.New("the mock demo requires OpenCode v2.6+ from the v2 series")
+		if version == "" {
+			return result, errors.New("the mock demo requires OpenCode v2.6 or newer (could not determine installed version)")
+		}
+		return result, fmt.Errorf("the mock demo requires OpenCode v2.6 or newer (detected %s)", version)
 	}
 	dir, err := os.MkdirTemp("", "tamumux-opencode-demo-")
 	if err != nil {

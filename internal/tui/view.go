@@ -258,7 +258,11 @@ func (m *Model) body(height int) []string {
 		lines := append([]string{m.dialog.title, ""}, strings.Split(m.dialog.warning, "\n")...)
 		return append(lines, "", "Enter or y confirm · Esc or n cancel")
 	case m.form != nil:
-		lines := []string{m.form.title, ""}
+		lines := []string{m.form.title}
+		if m.form.note != "" {
+			lines = append(lines, strings.Split(m.form.note, "\n")...)
+		}
+		lines = append(lines, "")
 		for i, f := range m.form.fields {
 			cursor := "  "
 			if i == m.form.selected {
@@ -299,8 +303,8 @@ func (m *Model) body(height int) []string {
 		header = m.overviewHeader()
 		empty = "No budget buckets or accounts available."
 	case Keys:
-		header = []string{"Accounts and keys"}
-		empty = "No accounts yet. Press a to quick-add an API key or n to add an account."
+		header = []string{"Accounts and keys (1 TAMU key covers Commercial $20/day + Hosted $100/day)"}
+		empty = "No accounts yet. Press a to add a TAMU key (sets up both buckets), or n."
 	case Models:
 		header = []string{fmt.Sprintf("Models (%d) • %s", len(m.data.models), m.data.routing.DefaultStrategy)}
 		empty = "No cached models. Press r to refresh discovery."

@@ -87,17 +87,25 @@ Download the latest signed release from **[GitHub Releases](https://github.com/J
 # Start the background service
 tamumux start
 
-# Add your personal TAMU Commercial Cloud account
+# Add accounts for both TAMU daily budgets
+# One TAMU API key unlocks both Commercial Cloud ($20/day) and TAMUS Hosted ($100/day);
+# TamuMux uses one account per bucket so each daily budget is tracked and enforced separately.
 tamumux accounts add "TAMU Commercial" \
   --bucket commercial_cloud \
   --base-url https://chat-api.tamu.ai \
   --prefix /openai \
   --tools --responses --stream
+tamumux accounts add "TAMU Hosted" \
+  --bucket tamus_hosted \
+  --base-url https://chat-api.tamu.ai \
+  --prefix /openai \
+  --tools --responses --stream
 
-# Store your personal TAMU key strictly in your OS vault via stdin (never in argv)
-printf '%s\n' "$YOUR_TAMU_KEY" | tamumux keys add <account-id> tamu-personal --key-stdin
+# Store the SAME personal TAMU key on both accounts strictly in your OS vault via stdin (never in argv)
+printf '%s\n' "$YOUR_TAMU_KEY" | tamumux keys add <commercial-account-id> tamu-commercial --key-stdin
+printf '%s\n' "$YOUR_TAMU_KEY" | tamumux keys add <hosted-account-id> tamu-hosted --key-stdin
 
-# Verify read-only model discovery (63+ live TAMU models)
+# Verify read-only model discovery across both budgets (63+ live TAMU models)
 tamumux keys test <credential-id>
 tamumux models refresh
 
@@ -108,7 +116,7 @@ tamumux opencode install --model claude-haiku-4-5
 export TAMUMUX_LOCAL_API_KEY="$(tamumux keys local-copy)"
 ```
 
-> Or open **TamuMux Desktop** (no terminal required) or run bare `tamumux` for the interactive keyboard TUI.
+> Or open **TamuMux Desktop** (no terminal required) or run bare `tamumux` for the interactive keyboard TUI — Quick Add sets up both Commercial Cloud and TAMUS Hosted buckets automatically with one key.
 
 ---
 

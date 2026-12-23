@@ -562,3 +562,137 @@ func TestNewIntegrationKeyboardActions(t *testing.T) {
 		t.Fatal("Roo Code setup details are unavailable")
 	}
 }
+
+func TestQuickAddBothBucketsAndSingleBucketOverride(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	const secret = "sk-tui-both-canary-99"
+	var gotAccounts []api.Account
+	var gotCreds []ipc.UpsertCredentialRequest
+	var testedIDs []string
+	var refreshed atomic.Int64
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /control/v1/status", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(api.ServiceStatus{Running: true, Profile: "tui-mock", InferencePort: 4000, InferenceURL: "http://127.0.0.1:4000/v1"})
+	})
+	mux.HandleFunc("PUT /control/v1/accounts", func(w http.ResponseWriter, r *http.Request) {
+		var acc api.Account
+		_ = json.NewDecoder(r.Body).Decode(&acc)
+		acc.ID = fmt.Sprintf("acct_%d", len(gotAccounts)+1)
+		gotAccounts = append(gotAccounts, acc)
+		_ = json.NewEncoder(w).Encode(acc)
+	})
+	mux.HandleFunc("PUT /control/v1/credentials", func(w http.ResponseWriter, r *http.Request) {
+		var req ipc.UpsertCredentialRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		gotCreds = append(gotCreds, req)
+		id := fmt.Sprintf("cred_%d", len(gotCreds))
+		_ = json.NewEncoder(w).Encode(api.Credential{ID: id, AccountID: req.AccountID, Alias: req.Alias, HasSecret: true, Enabled: true, State: api.CredStateActive})
+	})
+	mux.HandleFunc("POST /control/v1/credentials/{id}/test", func(w http.ResponseWriter, r *http.Request) {
+		testedIDs = append(testedIDs, r.PathValue("id"))
+		_ = json.NewEncoder(w).Encode(ipc.TestCredentialResult{OK: true, HTTPStatus: 200, LatencyMs: 40, ModelsCount: 6})
+	})
+	mux.HandleFunc("GET /control/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("refresh") == "true" {
+			refreshed.Add(1)
+		}
+		_ = json.NewEncoder(w).Encode([]api.ModelInfo{
+			{ID: "gpt-4.1", BucketKey: api.BucketCommercialCloud, SupportsChat: true},
+			{ID: "qwen3-coder", BucketKey: api.BucketTAMUSHosted, SupportsChat: true},
+		})
+	})
+
+	paths := setupMockControl(t, mux)
+	m := New(context.Background(), ipc.NewClient(paths))
+	m.offline, m.view = false, Keys
+	m.data.status = api.ServiceStatus{
+		Running:       true,
+		ActiveOwnerID: "default",
+		InferencePort: 4000,
+		Buckets: []api.BucketStatus{
+			{Bucket: api.BudgetBucket{ID: "commercial_cloud", OwnerID: "default", BucketKey: api.BucketCommercialCloud, Name: "Commercial Cloud"}},
+			{Bucket: api.BudgetBucket{ID: "tamus_hosted", OwnerID: "default", BucketKey: api.BucketTAMUSHosted, Name: "TAMUS Hosted"}},
+		},
+	}
+
+	// Open quick add from empty Keys view; default bucket should be "both".
+	textKey(m, "a")
+	if m.form == nil || m.form.title != "Quick add API key" {
+		t.Fatalf("expected Quick add API key form, got %+v", m.form)
+	}
+	if m.form.fields[1].value != "both" {
+		t.Fatalf("expected default bucket 'both', got %q", m.form.fields[1].value)
+	}
+	formView := m.View()
+	if !strings.Contains(formView, "Commercial Cloud ($20/day)") {
+		t.Fatalf("expected dual-bucket explanation in form view:\n%s", formView)
+	}
+	for _, line := range strings.Split(formView, "\n") {
+		if ansi.StringWidth(line) > 80 {
+			t.Fatalf("form line exceeds 80 columns: %q", line)
+		}
+	}
+
+	press(m, tea.KeyTab) // bucket ("both")
+	press(m, tea.KeyTab) // alias ("tamu-primary")
+	press(m, tea.KeyTab) // secret
+	textKey(m, secret)
+	if strings.Contains(m.View(), secret) {
+		t.Fatal("secret leaked in masked form view")
+	}
+	cmd := press(m, tea.KeyEnter)
+	if cmd == nil {
+		t.Fatal("quick add both did not return command")
+	}
+	_, _ = m.Update(cmd())
+
+	if len(gotAccounts) != 2 {
+		t.Fatalf("expected 2 accounts created, got %d: %+v", len(gotAccounts), gotAccounts)
+	}
+	if gotAccounts[0].BudgetBucketID != "commercial_cloud" || gotAccounts[0].Name != "TAMU Commercial" {
+		t.Fatalf("unexpected commercial account: %+v", gotAccounts[0])
+	}
+	if gotAccounts[1].BudgetBucketID != "tamus_hosted" || gotAccounts[1].Name != "TAMU Hosted" {
+		t.Fatalf("unexpected hosted account: %+v", gotAccounts[1])
+	}
+	if len(gotCreds) != 2 || gotCreds[0].Secret != secret || gotCreds[1].Secret != secret {
+		t.Fatalf("expected same secret saved to both accounts, got %d creds", len(gotCreds))
+	}
+	if gotCreds[0].AccountID != gotAccounts[0].ID || gotCreds[1].AccountID != gotAccounts[1].ID {
+		t.Fatalf("credentials mapped to wrong accounts: %+v", gotCreds)
+	}
+	if len(testedIDs) != 2 || refreshed.Load() != 1 {
+		t.Fatalf("expected both credentials tested and models refreshed once, got tested=%v refreshed=%d", testedIDs, refreshed.Load())
+	}
+	if strings.Contains(m.feedback, secret) || strings.Contains(m.View(), secret) {
+		t.Fatal("secret leaked after quick add both")
+	}
+	if !strings.Contains(m.feedback, "Commercial Cloud & TAMUS Hosted") {
+		t.Fatalf("unexpected dual-bucket feedback: %q", m.feedback)
+	}
+
+	// Single-bucket override still works when user types a specific bucket ID.
+	gotAccounts, gotCreds, testedIDs = nil, nil, nil
+	m.busy = false
+	textKey(m, "a")
+	press(m, tea.KeyCtrlU)
+	textKey(m, "My Hosted")
+	press(m, tea.KeyTab) // bucket
+	press(m, tea.KeyCtrlU)
+	textKey(m, "tamus_hosted")
+	press(m, tea.KeyTab) // alias
+	press(m, tea.KeyTab) // secret
+	textKey(m, secret)
+	cmd = press(m, tea.KeyEnter)
+	if cmd == nil {
+		t.Fatal("single-bucket quick add did not return command")
+	}
+	_, _ = m.Update(cmd())
+	if len(gotAccounts) != 1 || gotAccounts[0].BudgetBucketID != "tamus_hosted" || gotAccounts[0].Name != "My Hosted" {
+		t.Fatalf("unexpected single-bucket account: %+v", gotAccounts)
+	}
+	if len(gotCreds) != 1 || gotCreds[0].Secret != secret {
+		t.Fatalf("unexpected single-bucket creds: %d", len(gotCreds))
+	}
+}

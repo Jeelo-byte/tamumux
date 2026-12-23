@@ -169,3 +169,65 @@ func TestNewClientModelSelectionAndTrafficAliases(t *testing.T) {
 		}
 	}
 }
+
+func TestCrossPlatformBinaryAndZedDetection(t *testing.T) {
+	notFound := func(string) (string, error) { return "", filepath.ErrBadPattern }
+	home := filepath.Join("C:", "Users", "Dev")
+	appData := filepath.Join(home, "AppData", "Roaming")
+	localAppData := filepath.Join(home, "AppData", "Local")
+	winEnv := func(k string) string {
+		switch k {
+		case "APPDATA":
+			return appData
+		case "LOCALAPPDATA":
+			return localAppData
+		default:
+			return ""
+		}
+	}
+
+	// Claude Code via npm .cmd on Windows
+	claudeCmd := filepath.Join(appData, "npm", "claude.cmd")
+	if !detectBinaryIn("claude", "windows", home, notFound, winEnv, func(p string) bool { return p == claudeCmd }) {
+		t.Fatalf("expected Windows npm claude.cmd to be detected")
+	}
+	// Codex via WinGet Links on Windows
+	codexExe := filepath.Join(localAppData, "Microsoft", "WinGet", "Links", "codex.exe")
+	if !detectBinaryIn("codex", "windows", home, notFound, winEnv, func(p string) bool { return p == codexExe }) {
+		t.Fatalf("expected Windows WinGet codex.exe to be detected")
+	}
+	// Aider via ~/.local/bin on Windows
+	aiderExe := filepath.Join(home, ".local", "bin", "aider.exe")
+	if !detectBinaryIn("aider", "windows", home, notFound, winEnv, func(p string) bool { return p == aiderExe }) {
+		t.Fatalf("expected Windows .local\\bin\\aider.exe to be detected")
+	}
+	// Claude via ~/.bun/bin on macOS/Linux
+	bunClaude := filepath.Join("/home/dev", ".bun", "bin", "claude")
+	if !detectBinaryIn("claude", "linux", "/home/dev", notFound, func(string) string { return "" }, func(p string) bool { return p == bunClaude }) {
+		t.Fatalf("expected Linux ~/.bun/bin/claude to be detected")
+	}
+
+	// Zed detection and config dir on Windows
+	zedExe := filepath.Join(localAppData, "Programs", "Zed", "Zed.exe")
+	if !detectZedIn("windows", home, notFound, winEnv, func(p string) bool { return p == zedExe }, func(string) bool { return false }) {
+		t.Fatalf("expected Windows Programs\\Zed\\Zed.exe to be detected")
+	}
+	zedAppData := filepath.Join(appData, "Zed")
+	if !detectZedIn("windows", home, notFound, winEnv, func(string) bool { return false }, func(p string) bool { return p == zedAppData }) {
+		t.Fatalf("expected Windows APPDATA\\Zed config dir to be detected")
+	}
+	if got := zedConfigDir("windows", home, winEnv); got != zedAppData {
+		t.Fatalf("zedConfigDir(windows) = %q, want %q", got, zedAppData)
+	}
+	if got := zedConfigDir("darwin", "/Users/dev", func(string) string { return "" }); got != filepath.Join("/Users/dev", ".config", "zed") {
+		t.Fatalf("zedConfigDir(darwin) = %q, want ~/.config/zed", got)
+	}
+	if got := zedConfigDir("windows", home, func(k string) string {
+		if k == "XDG_CONFIG_HOME" {
+			return filepath.Join(home, "custom-xdg")
+		}
+		return winEnv(k)
+	}); got != filepath.Join(home, "custom-xdg", "zed") {
+		t.Fatalf("zedConfigDir with XDG_CONFIG_HOME = %q", got)
+	}
+}

@@ -138,26 +138,50 @@ func (m *Model) quickAddKey(selected row) {
 		m.keyForm(summaries[0].AccountID, nil)
 		return
 	}
-	defaultBucket := "commercial_cloud"
-	if len(m.data.status.Buckets) > 0 {
-		defaultBucket = m.data.status.Buckets[0].Bucket.ID
-		for _, bs := range m.data.status.Buckets {
-			if bs.Bucket.BucketKey == api.BucketCommercialCloud || bs.Bucket.ID == "commercial_cloud" {
-				defaultBucket = bs.Bucket.ID
-				break
-			}
-		}
-	}
 	buckets := append([]api.BucketStatus(nil), m.data.status.Buckets...)
 	defaultOwner := m.data.status.ActiveOwnerID
 	if defaultOwner == "" {
 		defaultOwner = "default"
 	}
+	findBucket := func(key api.BucketKey, id string) (api.BudgetBucket, bool) {
+		var fallback api.BudgetBucket
+		hasFallback := false
+		for _, bs := range buckets {
+			if bs.Bucket.BucketKey == key || bs.Bucket.ID == id {
+				if bs.Bucket.OwnerID == "" || bs.Bucket.OwnerID == defaultOwner {
+					return bs.Bucket, true
+				}
+				if !hasFallback {
+					fallback, hasFallback = bs.Bucket, true
+				}
+			}
+		}
+		return fallback, hasFallback
+	}
+	commercialBkt, hasCommercial := findBucket(api.BucketCommercialCloud, "commercial_cloud")
+	hostedBkt, hasHosted := findBucket(api.BucketTAMUSHosted, "tamus_hosted")
+	defaultBucket := "both"
+	defaultName := "TAMU"
+	if len(buckets) > 0 && !(hasCommercial && hasHosted) {
+		switch {
+		case hasCommercial:
+			defaultBucket = commercialBkt.ID
+			defaultName = "TAMU Commercial"
+		case hasHosted:
+			defaultBucket = hostedBkt.ID
+			defaultName = "TAMU Hosted"
+		default:
+			defaultBucket = buckets[0].Bucket.ID
+			defaultName = "TAMU Commercial"
+		}
+	}
 	m.form = &form{
 		title: "Quick add API key",
+		note: "One TAMU key covers Commercial Cloud ($20/day) & TAMUS Hosted ($100/day).\n" +
+			"Use \"both\" to set up both budgets with one key, or enter a single bucket ID.",
 		fields: []field{
-			{label: "Account name", value: "TAMU Commercial"},
-			{label: "Bucket ID", value: defaultBucket},
+			{label: "Account name", value: defaultName},
+			{label: "Bucket ID (both or ID)", value: defaultBucket},
 			{label: "Key alias", value: "tamu-primary"},
 			{label: "Upstream key", masked: true},
 		},
@@ -172,48 +196,131 @@ func (m *Model) quickAddKey(selected row) {
 			if alias == "" || secret == "" || strings.IndexFunc(secret, func(r rune) bool { return r <= ' ' || r == 127 }) >= 0 {
 				return nil, fmt.Errorf("enter an alias and one nonempty key without whitespace")
 			}
-			ownerID := defaultOwner
-			if len(buckets) > 0 {
-				found := false
-				for _, bs := range buckets {
-					if bs.Bucket.ID == bucketID {
-						ownerID = bs.Bucket.OwnerID
-						found = true
-						break
+			type accountTarget struct {
+				ownerID  string
+				bucketID string
+				name     string
+			}
+			var targets []accountTarget
+			if strings.EqualFold(bucketID, "both") {
+				cID, cOwner := "commercial_cloud", defaultOwner
+				hID, hOwner := "tamus_hosted", defaultOwner
+				if len(buckets) > 0 {
+					if !hasCommercial || !hasHosted {
+						return nil, fmt.Errorf("both commercial_cloud and tamus_hosted buckets are required for \"both\"")
+					}
+					cID = commercialBkt.ID
+					if commercialBkt.OwnerID != "" {
+						cOwner = commercialBkt.OwnerID
+					}
+					hID = hostedBkt.ID
+					if hostedBkt.OwnerID != "" {
+						hOwner = hostedBkt.OwnerID
 					}
 				}
-				if !found {
-					return nil, fmt.Errorf("choose a bucket ID displayed in Overview")
+				cName, hName := "TAMU Commercial", "TAMU Hosted"
+				if !strings.EqualFold(name, "TAMU") && !strings.EqualFold(name, "TAMU Commercial") && !strings.EqualFold(name, "TAMU Hosted") {
+					cName, hName = name+" Commercial", name+" Hosted"
 				}
+				targets = []accountTarget{
+					{ownerID: cOwner, bucketID: cID, name: cName},
+					{ownerID: hOwner, bucketID: hID, name: hName},
+				}
+			} else {
+				ownerID := defaultOwner
+				resolvedBucketID := bucketID
+				if len(buckets) > 0 {
+					found := false
+					for _, bs := range buckets {
+						if bs.Bucket.ID == bucketID {
+							ownerID = bs.Bucket.OwnerID
+							resolvedBucketID = bs.Bucket.ID
+							found = true
+							break
+						}
+					}
+					if !found {
+						for _, bs := range buckets {
+							if string(bs.Bucket.BucketKey) == bucketID && (bs.Bucket.OwnerID == "" || bs.Bucket.OwnerID == defaultOwner) {
+								ownerID = bs.Bucket.OwnerID
+								resolvedBucketID = bs.Bucket.ID
+								found = true
+								break
+							}
+						}
+					}
+					if !found {
+						return nil, fmt.Errorf("choose \"both\" or a bucket ID displayed in Overview")
+					}
+				}
+				targets = []accountTarget{{ownerID: ownerID, bucketID: resolvedBucketID, name: name}}
 			}
 			return func() tea.Msg {
-				acc, err := client.UpsertAccount(m.ctx, api.Account{
-					OwnerID:           ownerID,
-					BudgetBucketID:    bucketID,
-					ProviderType:      api.ProviderTAMU,
-					Name:              name,
-					BaseURL:           "https://chat-api.tamu.ai",
-					UpstreamPrefix:    "/openai",
-					Enabled:           true,
-					Priority:          1,
-					Weight:            1,
-					SupportsTools:     true,
-					SupportsResponses: true,
-					SupportsStreaming: true,
-				})
-				if err != nil {
-					return actionResult{err: fmt.Errorf("%s", api.RedactSecrets(err.Error(), secret))}
+				reqs := make([]ipc.UpsertCredentialRequest, 0, len(targets))
+				for _, target := range targets {
+					acc, err := client.UpsertAccount(m.ctx, api.Account{
+						OwnerID:           target.ownerID,
+						BudgetBucketID:    target.bucketID,
+						ProviderType:      api.ProviderTAMU,
+						Name:              target.name,
+						BaseURL:           "https://chat-api.tamu.ai",
+						UpstreamPrefix:    "/openai",
+						Enabled:           true,
+						Priority:          1,
+						Weight:            1,
+						SupportsTools:     true,
+						SupportsResponses: true,
+						SupportsStreaming: true,
+					})
+					if err != nil {
+						return actionResult{err: fmt.Errorf("%s", api.RedactSecrets(err.Error(), secret))}
+					}
+					reqs = append(reqs, ipc.UpsertCredentialRequest{
+						AccountID: acc.ID,
+						Alias:     alias,
+						Secret:    secret,
+						Priority:  1,
+						Enabled:   true,
+					})
 				}
-				return saveAndVerifyKey(m.ctx, client, ipc.UpsertCredentialRequest{
-					AccountID: acc.ID,
-					Alias:     alias,
-					Secret:    secret,
-					Priority:  1,
-					Enabled:   true,
-				})
+				if len(reqs) == 1 {
+					return saveAndVerifyKey(m.ctx, client, reqs[0])
+				}
+				return saveAndVerifyKeys(m.ctx, client, reqs)
 			}, nil
 		},
 	}
+}
+
+func saveAndVerifyKeys(ctx context.Context, client *ipc.Client, reqs []ipc.UpsertCredentialRequest) tea.Msg {
+	saved := make([]api.Credential, 0, len(reqs))
+	for _, req := range reqs {
+		cred, err := client.UpsertCredential(ctx, req)
+		if err != nil {
+			return actionResult{err: fmt.Errorf("%s", api.RedactSecrets(err.Error(), req.Secret))}
+		}
+		saved = append(saved, cred)
+	}
+	alias := saved[0].Alias
+	secret := reqs[0].Secret
+	var firstRes ipc.TestCredentialResult
+	for i, cred := range saved {
+		res, terr := client.TestCredential(ctx, cred.ID)
+		if terr != nil {
+			return actionResult{message: fmt.Sprintf("Key %s saved to both TAMU buckets (test error: %s).", alias, api.RedactSecrets(terr.Error(), secret))}
+		}
+		if !res.OK {
+			return actionResult{message: fmt.Sprintf("Key %s saved to both TAMU buckets (test failed: HTTP %d).", alias, res.HTTPStatus)}
+		}
+		if i == 0 {
+			firstRes = res
+		}
+	}
+	count := firstRes.ModelsCount
+	if mods, merr := client.ListModels(ctx, true); merr == nil && len(mods) > 0 {
+		count = len(mods)
+	}
+	return actionResult{message: fmt.Sprintf("Key %s saved to Commercial Cloud & TAMUS Hosted and verified (%d models, %d ms).", alias, count, firstRes.LatencyMs)}
 }
 
 func saveAndVerifyKey(ctx context.Context, client *ipc.Client, req ipc.UpsertCredentialRequest) tea.Msg {

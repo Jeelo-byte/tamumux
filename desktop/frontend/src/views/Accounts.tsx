@@ -5,6 +5,7 @@ import { bucketLabel, formatDateTime, matchesQuery, relativeTime } from "../lib/
 import type { Account, BucketStatus, Credential, Owner, ServiceStatus } from "../lib/types";
 import { Badge, ConfirmDialog, Empty, healthTone, Icon } from "../ui";
 
+const PRESET_BOTH = "__new_tamu_both__";
 const PRESET_COMMERCIAL = "__new_tamu_commercial__";
 const PRESET_HOSTED = "__new_tamu_hosted__";
 
@@ -58,8 +59,23 @@ export function AccountsView({
   const [secretFor, setSecretFor] = useState<{ accountId: string; cred?: Credential } | null>(null);
   const [secret, setSecret] = useState("");
   const [alias, setAlias] = useState("");
+  const activeOwner = owners.find((o) => o.id === status?.active_owner_id) ?? owners[0];
+  const activeOwnerBuckets = activeOwner
+    ? buckets.filter((b) => b.bucket.owner_id === activeOwner.id).map((b) => b.bucket)
+    : [];
+  const commercialBucket = activeOwnerBuckets.find((b) => b.bucket_key === "commercial_cloud");
+  const hostedBucket = activeOwnerBuckets.find((b) => b.bucket_key === "tamus_hosted");
+  const hasBothTamuBuckets = Boolean(commercialBucket && hostedBucket);
+  const existingCommercial = activeOwner && commercialBucket
+    ? accounts.find((a) => a.owner_id === activeOwner.id && a.budget_bucket_id === commercialBucket.id && a.provider_type === "tamu")
+    : undefined;
+  const existingHosted = activeOwner && hostedBucket
+    ? accounts.find((a) => a.owner_id === activeOwner.id && a.budget_bucket_id === hostedBucket.id && a.provider_type === "tamu")
+    : undefined;
+  const defaultQuickTarget = accounts.length === 0 || hasBothTamuBuckets ? PRESET_BOTH : (accounts[0]?.id ?? PRESET_COMMERCIAL);
+
   const [quickOpen, setQuickOpen] = useState(!!quickAdd);
-  const [quickTarget, setQuickTarget] = useState(accounts[0]?.id ?? PRESET_COMMERCIAL);
+  const [quickTarget, setQuickTarget] = useState(defaultQuickTarget);
   const [quickAlias, setQuickAlias] = useState(credentials.length ? `key-${credentials.length + 1}` : "tamu-primary");
   const [quickSecret, setQuickSecret] = useState("");
   const [quickName, setQuickName] = useState("");
@@ -122,7 +138,7 @@ export function AccountsView({
   };
 
   const openQuickAdd = () => {
-    setQuickTarget(accounts[0]?.id ?? PRESET_COMMERCIAL);
+    setQuickTarget(defaultQuickTarget);
     setQuickAlias(credentials.length === 0 ? "tamu-primary" : `key-${credentials.length + 1}`);
     setQuickSecret("");
     setQuickName("");
@@ -143,9 +159,34 @@ export function AccountsView({
       return;
     }
     void run(async () => {
-      let accountId = quickTarget;
-      if (quickTarget === PRESET_COMMERCIAL || quickTarget === PRESET_HOSTED) {
-        const ownerBuckets = buckets.filter((b) => b.bucket.owner_id === owner.id).map((b) => b.bucket);
+      const ownerBuckets = buckets.filter((b) => b.bucket.owner_id === owner.id).map((b) => b.bucket);
+      const targetAccountIds: string[] = [];
+
+      if (quickTarget === PRESET_BOTH) {
+        const commercialBkt = ownerBuckets.find((b) => b.bucket_key === "commercial_cloud");
+        const hostedBkt = ownerBuckets.find((b) => b.bucket_key === "tamus_hosted");
+        if (!commercialBkt || !hostedBkt) {
+          throw new Error("This owner needs both Commercial Cloud and TAMUS Hosted budget buckets.");
+        }
+        const specs = [
+          { bucket: commercialBkt, name: "TAMU Commercial" },
+          { bucket: hostedBkt, name: "TAMU Hosted" },
+        ];
+        for (const spec of specs) {
+          const existing = accounts.find(
+            (a) => a.owner_id === owner.id && a.budget_bucket_id === spec.bucket.id && a.provider_type === "tamu",
+          );
+          if (existing) {
+            targetAccountIds.push(existing.id);
+          } else {
+            const created = await bridge.UpsertAccount({
+              ...emptyAccount(owner.id, spec.bucket.id),
+              name: spec.name,
+            });
+            targetAccountIds.push(created.id);
+          }
+        }
+      } else if (quickTarget === PRESET_COMMERCIAL || quickTarget === PRESET_HOSTED) {
         const commercial = quickTarget === PRESET_COMMERCIAL;
         const bucket = ownerBuckets.find((b) => b.bucket_key === (commercial ? "commercial_cloud" : "tamus_hosted"));
         if (!bucket) throw new Error("This owner has no matching TAMU budget bucket.");
@@ -153,27 +194,57 @@ export function AccountsView({
           ...emptyAccount(owner.id, bucket.id),
           name: quickName.trim() || (commercial ? "TAMU Commercial" : "TAMU Hosted"),
         });
-        accountId = created.id;
+        targetAccountIds.push(created.id);
+      } else {
+        targetAccountIds.push(quickTarget);
       }
-      const savedCred = await bridge.UpsertCredential({
-        account_id: accountId,
-        alias: trimmedAlias,
-        secret: trimmedSecret,
-        priority: credentials.filter((c) => c.account_id === accountId).length + 1,
-        enabled: true,
-      });
+
+      const savedCreds: Credential[] = [];
+      for (const accountId of targetAccountIds) {
+        const savedCred = await bridge.UpsertCredential({
+          account_id: accountId,
+          alias: trimmedAlias,
+          secret: trimmedSecret,
+          priority: credentials.filter((c) => c.account_id === accountId).length + 1,
+          enabled: true,
+        });
+        savedCreds.push(savedCred);
+      }
+
       setQuickSecret("");
       setQuickOpen(false);
+
+      const both = savedCreds.length > 1;
       if (quickTestAfter) {
-        const testRes = await bridge.TestCredential(savedCred.id);
-        if (testRes.ok) {
+        const results = [];
+        for (const cred of savedCreds) {
+          results.push(await bridge.TestCredential(cred.id));
+        }
+        const failed = results.find((r) => !r.ok);
+        if (!failed) {
           const mods = await bridge.ListModels(true).catch(() => []);
-          onToast("success", `Key ${savedCred.alias} saved & verified (${mods.length || testRes.models_count} models, ${testRes.latency_ms} ms)`);
+          const first = results[0];
+          onToast(
+            "success",
+            both
+              ? `Key ${trimmedAlias} saved to Commercial Cloud & TAMUS Hosted and verified (${mods.length || first.models_count} models, ${first.latency_ms} ms)`
+              : `Key ${savedCreds[0].alias} saved & verified (${mods.length || first.models_count} models, ${first.latency_ms} ms)`,
+          );
         } else {
-          onToast("warning", `Key ${savedCred.alias} saved, but test failed: ${testRes.error || `HTTP ${testRes.http_status}`}`);
+          onToast(
+            "warning",
+            both
+              ? `Key ${trimmedAlias} saved to both TAMU buckets, but test failed: ${failed.error || `HTTP ${failed.http_status}`}`
+              : `Key ${savedCreds[0].alias} saved, but test failed: ${failed.error || `HTTP ${failed.http_status}`}`,
+          );
         }
       } else {
-        onToast("success", `Key ${savedCred.alias} saved in OS vault`);
+        onToast(
+          "success",
+          both
+            ? `Key ${trimmedAlias} saved to Commercial Cloud & TAMUS Hosted in OS vault`
+            : `Key ${savedCreds[0].alias} saved in OS vault`,
+        );
       }
     });
   };
@@ -227,8 +298,14 @@ export function AccountsView({
   return (
     <div className="stack">
       <div className="banner info" role="note">
-        TAMU Chat API allowances are individual. TamuMux isolates TAMU profiles by owner and never pools another person&apos;s keys or daily budget.
-        Organizational pooling requires a documented shared-service credential.
+        <div>
+          TAMU Chat API allowances are individual. TamuMux isolates TAMU profiles by owner and never pools another person&apos;s keys or daily budget.
+          Organizational pooling requires a documented shared-service credential.
+        </div>
+        <div>
+          One TAMU API key grants access to both <strong>Commercial Cloud</strong> ($20/day) and <strong>TAMUS Hosted</strong> ($100/day) models.
+          TamuMux creates one account per bucket using the same key so it can track and enforce the two daily budgets separately.
+        </div>
       </div>
       <div className="row">
         <button type="button" className="primary" onClick={openQuickAdd}>
@@ -281,7 +358,13 @@ export function AccountsView({
               <h4>
                 {bucket.name || bucketLabel(bucket.bucket_key)}
               </h4>
-              {accts.length === 0 ? <p className="muted">No accounts in this budget.</p> : null}
+              {accts.length === 0 ? (
+                <p className="muted">
+                  {bucket.bucket_key === "commercial_cloud" || bucket.bucket_key === "tamus_hosted"
+                    ? "No account configured for this budget yet. One TAMU API key covers both Commercial Cloud and TAMUS Hosted — use Add API Key to set up both budgets with the same key."
+                    : "No accounts in this budget."}
+                </p>
+              ) : null}
               {accts.map((acct) => {
                 const keys = credentials.filter((c) => c.account_id === acct.id).sort((a, b) => a.priority - b.priority);
                 return (
@@ -312,7 +395,7 @@ export function AccountsView({
                     </div>
                     <p className="muted">
                       {acct.provider_type} · {acct.base_url}
-                      {acct.allowed_models?.length ? ` · allowlist ${acct.allowed_models.join(", ")}` : " · all discovered models"}
+                      {acct.allowed_models?.length ? ` · allowlist ${acct.allowed_models.join(", ")}` : " · discovered models in this budget"}
                     </p>
                     {keys.length === 0 ? <Empty>No keys on this account.</Empty> : null}
                     <div className="table-wrap">
@@ -415,19 +498,33 @@ export function AccountsView({
           }}
           onConfirm={saveQuickKey}
         >
-          <p className="muted">Keys are stored strictly in your OS credential vault and are never displayed again after saving.</p>
+          <p className="muted">
+            One TAMU API key gives access to both <strong>Commercial Cloud</strong> ($20/day) and <strong>TAMUS Hosted</strong> ($100/day)
+            allowances. TamuMux creates one account per bucket so it can track and enforce each daily budget separately. Keys are stored strictly in
+            your OS credential vault and are never displayed again after saving.
+          </p>
           <label>
             Account or new preset
             <select value={quickTarget} onChange={(e) => setQuickTarget(e.target.value)}>
+              <option value={PRESET_BOTH}>+ New TAMU key (Commercial Cloud $20/day + TAMUS Hosted $100/day)</option>
               {accounts.map((a) => (
                 <option key={a.id} value={a.id}>
                   {a.name} ({a.provider_type})
                 </option>
               ))}
-              <option value={PRESET_COMMERCIAL}>+ New TAMU Commercial Cloud ($20/day)</option>
-              <option value={PRESET_HOSTED}>+ New TAMU Hosted ($100/day)</option>
+              <option value={PRESET_COMMERCIAL}>+ New TAMU Commercial Cloud only ($20/day)</option>
+              <option value={PRESET_HOSTED}>+ New TAMU Hosted only ($100/day)</option>
             </select>
           </label>
+          {quickTarget === PRESET_BOTH ? (
+            <p className="muted">
+              {existingCommercial && existingHosted
+                ? `Saves this key to your existing ${existingCommercial.name} and ${existingHosted.name} accounts.`
+                : existingCommercial || existingHosted
+                  ? `Reuses ${existingCommercial ? existingCommercial.name : existingHosted!.name}, creates ${existingCommercial ? "TAMU Hosted" : "TAMU Commercial"}, and saves this key to both.`
+                  : "Creates TAMU Commercial and TAMU Hosted accounts and saves this key to both."}
+            </p>
+          ) : null}
           {quickTarget === PRESET_COMMERCIAL || quickTarget === PRESET_HOSTED ? (
             <label>
               Account name

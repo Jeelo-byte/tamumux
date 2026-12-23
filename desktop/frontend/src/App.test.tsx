@@ -282,6 +282,68 @@ describe("TamuMux desktop parity", () => {
     expect(JSON.stringify(bridge.calls)).not.toContain(secret);
   });
 
+  it("defaults Quick Add API Key to setting up both TAMU buckets with the same key and clarifies bucket model filtering", async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    bridge.state.accounts = [];
+    bridge.state.credentials = [];
+    mount(bridge);
+    await ready();
+    await user.keyboard("2");
+    await screen.findByRole("heading", { name: "Accounts & Keys" });
+
+    expect(screen.getByText(/One TAMU API key grants access to both/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/One TAMU API key covers both Commercial Cloud and TAMUS Hosted/i).length).toBe(2);
+
+    await user.click(screen.getByRole("button", { name: "Add API Key" }));
+    const dialog = await screen.findByRole("dialog", { name: "Quick Add API Key" });
+    expect(within(dialog).getByLabelText("Account or new preset")).toHaveValue("__new_tamu_both__");
+    expect(dialog).toHaveTextContent(/Commercial Cloud.*TAMUS Hosted/i);
+
+    const secret = "sk-canary-both-buckets-112233";
+    await user.type(within(dialog).getByLabelText("API key"), secret);
+    await user.click(within(dialog).getByRole("button", { name: "Save API Key" }));
+
+    await waitFor(() => expect(bridge.state.accounts).toHaveLength(2));
+    expect(bridge.state.accounts.map((a) => [a.name, a.budget_bucket_id])).toEqual([
+      ["TAMU Commercial", "bkt-commercial"],
+      ["TAMU Hosted", "bkt-hosted"],
+    ]);
+    await waitFor(() => expect(bridge.state.credentials).toHaveLength(2));
+    expect(bridge.state.credentials.every((c) => c.alias === "tamu-primary" && bridge.hasVaultSecret(c.id))).toBe(true);
+    expect(bridge.calls.filter((c) => c.method === "TestCredential")).toHaveLength(2);
+    expect(await screen.findAllByText(/discovered models in this budget/i)).toHaveLength(2);
+    expect(document.body.textContent).not.toContain(secret);
+    expect(JSON.stringify(bridge.calls)).not.toContain(secret);
+  });
+
+  it("reuses an existing TAMU account when Quick Add sets up both buckets", async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    bridge.state.accounts = bridge.state.accounts.filter((a) => a.id === "acct-commercial");
+    bridge.state.credentials = bridge.state.credentials.filter((c) => c.account_id === "acct-commercial");
+    mount(bridge);
+    await ready();
+    await user.keyboard("2");
+    await screen.findByText("TAMU Commercial");
+    expect(screen.getByText(/One TAMU API key covers both Commercial Cloud and TAMUS Hosted/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Add API Key" }));
+    const dialog = await screen.findByRole("dialog", { name: "Quick Add API Key" });
+    expect(within(dialog).getByLabelText("Account or new preset")).toHaveValue("__new_tamu_both__");
+    expect(dialog).toHaveTextContent(/Reuses TAMU Commercial, creates TAMU Hosted/i);
+
+    const secret = "sk-canary-reuse-existing-445566";
+    await user.type(within(dialog).getByLabelText("API key"), secret);
+    await user.click(within(dialog).getByRole("button", { name: "Save API Key" }));
+
+    await waitFor(() => expect(bridge.state.accounts).toHaveLength(2));
+    expect(bridge.calls.filter((c) => c.method === "UpsertAccount")).toHaveLength(1);
+    expect(bridge.calls.filter((c) => c.method === "UpsertCredential")).toHaveLength(2);
+    expect(document.body.textContent).not.toContain(secret);
+    expect(JSON.stringify(bridge.calls)).not.toContain(secret);
+  });
+
   it("provides Quick Setup shortcuts on Overview", async () => {
     const user = userEvent.setup();
     const { bridge } = mount();

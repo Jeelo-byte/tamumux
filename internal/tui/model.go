@@ -76,6 +76,7 @@ type field struct {
 
 type form struct {
 	title    string
+	note     string
 	fields   []field
 	selected int
 	submit   func([]string) (tea.Cmd, error)
