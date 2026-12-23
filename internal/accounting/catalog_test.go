@@ -113,6 +113,9 @@ func TestLookupDefaultPriceUnknownReturnsNil(t *testing.T) {
 		"protected.unpriced-model",
 		"o100",
 		"gpt-99",
+		"protected.gpt-5.5-mini",
+		"gpt-5.4-mini",
+		"claude-opus-4-8",
 		"claude-unknown",
 		"my-llama-clone",
 	} {

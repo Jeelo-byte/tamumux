@@ -55,6 +55,8 @@ tamumux connect aider          # Aider via ~/.aider.conf.yml
 tamumux
 ```
 
+Claude Code v2.1.242 or later lists discovered chat models in `/model`. Rerun `tamumux connect claude-code` after the model list changes, then restart Claude Code. Setup preserves a custom `modelPicker` and any existing gateway discovery preference.
+
 ### Scriptable Exit Codes
 
 | Code | Meaning |

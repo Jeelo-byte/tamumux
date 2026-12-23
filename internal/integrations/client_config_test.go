@@ -2,6 +2,7 @@ package integrations
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -233,6 +234,25 @@ func TestClaudeCodeModelPickerLifecycle(t *testing.T) {
 		if !strings.Contains(content, want) {
 			t.Fatalf("missing %q after install:\n%s", want, content)
 		}
+	}
+	// An explicit --model can still set the default during an outage. It
+	// should not replace a previously discovered lineup with a single row.
+	type settings struct {
+		Model       string
+		ModelPicker json.RawMessage
+	}
+	var before, after settings
+	if err := json.Unmarshal([]byte(content), &before); err != nil {
+		t.Fatal(err)
+	}
+	res, err = m.Install(ctx, "claude-code", ipc.IntegrationActionRequest{ModelID: "manual"})
+	content = fixtureContents(t, path)
+	if err := json.Unmarshal([]byte(content), &after); err != nil {
+		t.Fatal(err)
+	}
+	if err != nil || !strings.Contains(res.Message, "picker was left unchanged") ||
+		after.Model != "manual" || string(after.ModelPicker) != string(before.ModelPicker) {
+		t.Fatalf("setup without discovery: %+v %v\n%s", res, err, content)
 	}
 	refresh := ipc.IntegrationActionRequest{ModelID: "gpt-5", ModelIDs: []string{"gpt-5"}}
 	if _, err := m.Install(ctx, "claude-code", refresh); err != nil {

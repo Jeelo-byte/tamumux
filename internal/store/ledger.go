@@ -338,48 +338,63 @@ func (s *Store) RecoverInterrupted() (int64, error) {
 // still unpriced, and non-completed or partial-token attempts, stay unknown.
 // It is idempotent: only NULL-cost rows are touched.
 func (s *Store) BackfillUnknownCosts() (int64, error) {
-	attempts, err := queryAll(s.db, scanAttempt, `SELECT `+attemptCols+` FROM attempts
-		WHERE finalized=1 AND cost IS NULL AND status=? AND token_provenance IN (?,?)`,
-		api.AttemptCompleted, api.TokenMeasured, api.TokenEstimated)
+	// Page by rowid so unpriced rows don't block later batches. Close each
+	// result set before updating it, and keep the price snapshot consistent.
+	const batchSize = 512
+	type candidate struct {
+		rowID, started, input, output, cached, reasoning int64
+		model                                            string
+		bucket                                           api.BucketKey
+		hasRates                                         bool
+	}
+	scan := func(r scanner) (a candidate, err error) {
+		err = r.Scan(&a.rowID, &a.started, &a.input, &a.output, &a.cached, &a.reasoning, &a.model, &a.bucket, &a.hasRates)
+		return
+	}
+	var n int64
+	err := s.write(func(tx *sql.Tx) error {
+		var after int64
+		for {
+			batch, err := queryAll(tx, scan, `SELECT rowid, started_at, input_tokens, output_tokens,
+				cached_tokens, reasoning_tokens, upstream_model, bucket_key,
+				EXISTS(SELECT 1 FROM model_prices WHERE model_id=attempts.upstream_model)
+				FROM attempts WHERE rowid>? AND finalized=1 AND cost IS NULL AND status=?
+				AND token_provenance IN (?,?) ORDER BY rowid LIMIT ?`,
+				after, api.AttemptCompleted, api.TokenMeasured, api.TokenEstimated, batchSize)
+			if err != nil {
+				return err
+			}
+			for _, a := range batch {
+				after = a.rowID
+				var price *api.ModelPrice
+				if a.hasRates {
+					price, err = findEffectivePriceForBucket(tx, a.model, a.bucket, fromNS(a.started))
+					if err != nil {
+						return err
+					}
+				}
+				if price == nil {
+					price = accounting.LookupDefaultPrice(a.model, a.bucket)
+				}
+				cost, prov := accounting.ComputeCost(a.input, a.output, a.cached, a.reasoning, price)
+				if cost == nil {
+					continue
+				}
+				if _, err := tx.Exec(`UPDATE attempts SET cost=?, cost_provenance=? WHERE rowid=? AND cost IS NULL`,
+					*cost, prov, a.rowID); err != nil {
+					return err
+				}
+				n++
+			}
+			if len(batch) < batchSize {
+				return nil
+			}
+		}
+	})
 	if err != nil {
 		return 0, err
 	}
-	type priced struct {
-		id   string
-		cost int64
-		prov api.CostProvenance
-	}
-	var updates []priced
-	for _, a := range attempts {
-		price, err := s.FindEffectivePriceForBucket(a.UpstreamModel, a.BucketKey, a.StartedAt)
-		if err != nil {
-			return 0, err
-		}
-		if price == nil {
-			price = accounting.LookupDefaultPrice(a.UpstreamModel, a.BucketKey)
-		}
-		cost, prov := accounting.ComputeCost(a.InputTokens, a.OutputTokens, a.CachedTokens, a.ReasoningTokens, price)
-		if cost != nil {
-			updates = append(updates, priced{a.ID, *cost, prov})
-		}
-	}
-	var n int64
-	err = s.write(func(tx *sql.Tx) error {
-		for _, u := range updates {
-			res, err := tx.Exec(`UPDATE attempts SET cost=?, cost_provenance=? WHERE id=? AND cost IS NULL`,
-				u.cost, u.prov, u.id)
-			if err != nil {
-				return err
-			}
-			m, err := res.RowsAffected()
-			if err != nil {
-				return err
-			}
-			n += m
-		}
-		return nil
-	})
-	return n, err
+	return n, nil
 }
 
 // unknownCost selects settled attempts that may have been billed an amount we do
