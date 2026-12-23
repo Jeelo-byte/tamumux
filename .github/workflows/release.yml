@@ -285,12 +285,12 @@ jobs:
 
           Per-user local Texas A&M (\`chat-api.tamu.ai\`) AI gateway, desktop app, keyboard TUI, and CLI for Windows (amd64), macOS (arm64), and Linux (amd64).
 
-          ### Highlights
-          - **Auto-Check for Updates on Launch & Direct Prompts (GUI + TUI)**: Non-blocking signed-manifest check on startup with one-click **Update now** banner in Desktop GUI and global \`U\` apply shortcut in TUI.
-          - **Opt-In Experimental Multi-Account / Multi-Key Pooling**: Optional \`experimental_multi_account_pool\` flag (with TAMU policy disclaimer) enabling simultaneous routing, load balancing, and automatic failover across multiple accounts/keys on rate limits or daily quota exhaustion.
-          - **Automatic Reference Model Pricing & Seamless Windows UX**: Built-in 55-model reference pricing catalog, zero flashing Windows consoles, bulletproof self-updater apply/rollback lifecycle, and live settings rebinding.
-          - **True One-Click IDE & CLI Auth Sync**: OpenCode (+ V2 plugin & standalone auth sync), Claude Code, Codex CLI, Zed, Aider, Continue, Cline, Roo Code / Kilo Code, and Generic clients over OpenAI (\`/v1/*\`) and Anthropic (\`/v1/messages\`).
-          - **Expanded Distribution**: Real Linux \`.AppImage\`, auto-synced Homebrew Cask (\`Casks/tamumux.rb\`), and WinGet 1.6 manifests (\`winget-manifests-${VERSION#v}.tar.gz\`).
+          ### What's fixed
+          - Claude Code v2.1.242 and later can show all discovered chat models in \`/model\`. Rerun \`tamumux connect claude-code\` and restart Claude Code to refresh the list. Setup preserves custom pickers and keeps the existing list if discovery fails.
+          - The prices view now loads reference rates on first use. Unlisted GPT-5 and Claude variants stay unpriced unless you have saved a rate for them.
+          - On startup, TamuMux estimates missing costs for completed requests using saved rates effective at the time or built-in reference prices. Existing costs stay unchanged.
+
+          **These estimates can increase reported spend and trigger an enabled budget cap.**
 
           ### Install
           - **Windows (amd64):** Run \`TamuMux-Setup-${VERSION#v}-windows-amd64.exe\` (or extract the portable \`.zip\`). If Windows SmartScreen warns about an unrecognized publisher, click **More info → Run anyway**. WinGet manifests are attached in \`winget-manifests-${VERSION#v}.tar.gz\`.

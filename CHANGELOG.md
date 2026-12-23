@@ -2,7 +2,7 @@
 
 All notable changes to TamuMux are documented in this file.
 
-## [Unreleased]
+## [2.2.3] - 2026-12-23
 
 ### Fixed
 - Claude Code setup now lists discovered chat models in `/model` on v2.1.242 and later. Rerun setup to refresh the list.
