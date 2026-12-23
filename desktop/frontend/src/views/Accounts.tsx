@@ -700,7 +700,11 @@ export function AccountsView({
             setConfirmLocalRotate(false);
             void run(async () => {
               const res = await bridge.RotateLocalKey(true);
-              onToast("warning", `Local key rotated and copied (${res.masked}). Re-sync connected IDE clients.`);
+              if (res.copied) {
+                onToast("warning", `Local key rotated and copied (${res.masked}). Update connected IDE clients.`);
+              } else {
+                onToast("warning", `Local key rotated (${res.masked}), but clipboard copy failed. Use Copy Local Key to copy it.`);
+              }
             });
           }}
         >

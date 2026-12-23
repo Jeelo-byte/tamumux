@@ -31,7 +31,7 @@ func parseYAMLMapping(source string) (*yaml.Node, map[string]any, error) {
 	return &doc, decoded, nil
 }
 
-func editAider(source string, owned *ownership, port int, model string, remove bool) (string, []string, error) {
+func editAider(source string, owned *ownership, port int, model, localKey string, remove bool) (string, []string, error) {
 	doc, decoded, err := parseYAMLMapping(source)
 	if err != nil {
 		return "", nil, err
@@ -52,6 +52,9 @@ func editAider(source string, owned *ownership, port int, model string, remove b
 	fields := []setting{{"openai-api-base", inferenceURL(port)}}
 	if model != "" || remove {
 		fields = append(fields, setting{"model", "openai/" + model})
+	}
+	if localKey != "" || remove {
+		fields = append(fields, setting{"openai-api-key", localKey})
 	}
 	var warnings []string
 	dirty := false

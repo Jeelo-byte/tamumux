@@ -90,7 +90,44 @@ func New(opts Options) *Server {
 		idle: seconds(c.IdleTimeoutSeconds, d.IdleTimeoutSeconds), ttl: seconds(c.ModelsCacheTTLSeconds, d.ModelsCacheTTLSeconds),
 		clients: map[string]time.Time{}, throttle: map[string]time.Time{}, failures: map[string]int{}, refresh: make(chan struct{}, 1)}
 }
-func (s *Server) Close() { s.client.CloseIdleConnections() }
+func (s *Server) Close() {
+	s.mu.RLock()
+	client := s.client
+	s.mu.RUnlock()
+	if client != nil {
+		client.CloseIdleConnections()
+	}
+}
+
+// UpdateSettings replaces the live gateway snapshot so allowed origins,
+// inference port, and timeouts take effect without restarting the process.
+func (s *Server) UpdateSettings(next config.Settings) {
+	if next.InferencePort <= 0 {
+		next.InferencePort = config.DefaultInferencePort
+	}
+	next.AllowedOrigins = slices.Clone(next.AllowedOrigins)
+	def := config.DefaultSettings()
+	connect := seconds(next.ConnectTimeoutSeconds, def.ConnectTimeoutSeconds)
+	tr := &http.Transport{
+		DialContext:         (&net.Dialer{Timeout: connect, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout: connect, ResponseHeaderTimeout: seconds(next.TTFBTimeoutSeconds, def.TTFBTimeoutSeconds),
+		IdleConnTimeout: 90 * time.Second, MaxIdleConns: 64, MaxIdleConnsPerHost: 8, DisableCompression: true,
+	}
+	client := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("upstream redirect refused") }}
+	idle := seconds(next.IdleTimeoutSeconds, def.IdleTimeoutSeconds)
+	ttl := seconds(next.ModelsCacheTTLSeconds, def.ModelsCacheTTLSeconds)
+
+	s.mu.Lock()
+	old := s.client
+	s.opts.Settings = next
+	s.client = client
+	s.idle = idle
+	s.ttl = ttl
+	s.mu.Unlock()
+	if old != nil {
+		old.CloseIdleConnections()
+	}
+}
 func (s *Server) ConfirmedClients() map[string]time.Time {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -125,7 +162,8 @@ func problem(w http.ResponseWriter, status int, code, msg string) {
 }
 
 func messagesPath(r *http.Request) bool {
-	return r.URL.EscapedPath() == "/v1/messages"
+	p := r.URL.EscapedPath()
+	return p == "/v1/messages" || p == "/v1/messages/count_tokens"
 }
 
 func anthropicProblem(w http.ResponseWriter, status int, msg string) {
@@ -158,7 +196,10 @@ func writeProblem(w http.ResponseWriter, r *http.Request, status int, code, msg 
 }
 
 func (s *Server) allowed(r *http.Request) bool {
+	s.mu.RLock()
 	port := ":" + strconv.Itoa(s.opts.Settings.InferencePort)
+	origins := s.opts.Settings.AllowedOrigins
+	s.mu.RUnlock()
 	if r.Host != "127.0.0.1"+port && r.Host != "localhost"+port && r.Host != "[::1]"+port {
 		return false
 	}
@@ -166,7 +207,7 @@ func (s *Server) allowed(r *http.Request) bool {
 		return false
 	}
 	origin := r.Header.Get("Origin")
-	return origin == "" || (origin != "*" && origin != "null" && !strings.ContainsAny(origin, " ,\t") && slices.Contains(s.opts.Settings.AllowedOrigins, origin))
+	return origin == "" || (origin != "*" && origin != "null" && !strings.ContainsAny(origin, " ,\t") && slices.Contains(origins, origin))
 }
 func (s *Server) authorized(r *http.Request) bool {
 	if s.opts.Vault == nil {
@@ -222,11 +263,30 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Vary", "Origin")
 	}
+	if r.Method == http.MethodOptions {
+		const allowHeaders = "Authorization, Content-Type, X-Api-Key, Anthropic-Version, Anthropic-Beta, X-TamuMux-Client, X-Title"
+		switch r.URL.EscapedPath() {
+		case "/healthz":
+			w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		case "/v1/models":
+			w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", allowHeaders)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		case "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens":
+			w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", allowHeaders)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
 	switch r.Method + " " + r.URL.EscapedPath() {
 	case "GET /healthz":
 		respond(w, 200, map[string]string{"status": "ok", "service": "tamumux", "version": version.Version})
 		return
-	case "GET /v1/models", "POST /v1/chat/completions", "POST /v1/responses", "POST /v1/messages":
+	case "GET /v1/models", "POST /v1/chat/completions", "POST /v1/responses", "POST /v1/messages", "POST /v1/messages/count_tokens":
 	default:
 		writeProblem(w, r, 404, "not_found", "Unknown inference endpoint.")
 		return
@@ -247,6 +307,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.clients[client] = s.opts.Now()
 		s.mu.Unlock()
+	}
+	if r.URL.EscapedPath() == "/v1/messages/count_tokens" {
+		s.countTokens(w, r)
+		return
 	}
 	if s.opts.Store == nil {
 		writeProblem(w, r, 503, "unavailable", "Inference storage is unavailable.")
@@ -331,15 +395,19 @@ func (s *Server) call(ctx context.Context, a api.Account, c api.Credential, path
 		req.Header.Set("Content-Type", "application/json")
 	}
 	// Include a blocked request upload in the time-to-first-byte budget.
-	tr := s.client.Transport.(*http.Transport)
+	s.mu.RLock()
+	client := s.client
+	idle := s.idle
+	s.mu.RUnlock()
+	tr := client.Transport.(*http.Transport)
 	t := time.AfterFunc(tr.ResponseHeaderTimeout+tr.TLSHandshakeTimeout, cancel)
-	resp, err := s.client.Do(req)
+	resp, err := client.Do(req)
 	t.Stop()
 	if err != nil {
 		cancel()
 		return nil, errors.New("upstream transport failed")
 	}
-	resp.Body = &idleReader{resp.Body, s.idle, cancel}
+	resp.Body = &idleReader{resp.Body, idle, cancel}
 	return resp, nil
 }
 func readLimited(r io.Reader, limit int64) ([]byte, error) {

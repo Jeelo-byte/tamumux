@@ -9,6 +9,7 @@ import (
 
 const (
 	updatePlanName   = "update-plan.json"
+	rollbackPlanName = "rollback-plan.json"
 	backupMetaName   = "backup-meta.json"
 	lastCheckName    = "last_check.json"
 	stagingDirName   = "staging"
@@ -43,6 +44,7 @@ type UpdatePlan struct {
 	HealthTimeoutSec     int          `json:"health_timeout_sec"`
 	WaitParentTimeoutSec int          `json:"wait_parent_timeout_sec"`
 	RollbackOnFailure    bool         `json:"rollback_on_failure"`
+	ConfirmDataLoss      bool         `json:"confirm_data_loss,omitempty"`
 }
 
 // BackupMeta records snapshot provenance for rollback safeguards.

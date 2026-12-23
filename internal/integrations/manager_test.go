@@ -634,3 +634,77 @@ func TestOpenCodeDescribeLimitationMessages(t *testing.T) {
 		t.Fatalf("supported 2.6.7 status: %+v, %v", st, err)
 	}
 }
+
+func TestOpenCodeProbeCacheAvoidsRepeatedSubprocessSpawns(t *testing.T) {
+	m, _ := integrationFixture(t)
+	ctx := context.Background()
+
+	fakeBin := filepath.Join(t.TempDir(), "opencode.exe")
+	if err := os.WriteFile(fakeBin, []byte("fake"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	calls := 0
+	m.findOpenCode = nil
+	m.openCodeProbe = func(context.Context) (string, string) {
+		calls++
+		return fakeBin, "v2.6.7"
+	}
+
+	for i := 0; i < 4; i++ {
+		st, err := m.Status(ctx, "opencode", "")
+		if err != nil || !st.Detected || !st.Supported {
+			t.Fatalf("call %d: unexpected status %+v, err=%v", i, st, err)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("expected OpenCode probe to be cached across repeated Status calls, got %d probes", calls)
+	}
+
+	// Explicit install invalidates the probe cache.
+	if _, err := m.Install(ctx, "opencode", ipc.IntegrationActionRequest{DryRun: true}); err != nil {
+		t.Fatalf("dry-run install: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected Install to re-probe OpenCode once, got %d probes", calls)
+	}
+
+	// Removing the binary invalidates the cached path immediately on next Status.
+	if err := os.Remove(fakeBin); err != nil {
+		t.Fatal(err)
+	}
+	m.openCodeProbe = func(context.Context) (string, string) {
+		calls++
+		return "", ""
+	}
+	st, err := m.Status(ctx, "opencode", "")
+	if err != nil || st.Detected {
+		t.Fatalf("expected removed binary to trigger fresh probe, got %+v, err=%v", st, err)
+	}
+	if calls != 3 {
+		t.Fatalf("expected fresh probe after binary removal, got %d probes", calls)
+	}
+}
+
+func TestOpenCodeAppImagePluginCandidates(t *testing.T) {
+	appDir := filepath.Join(t.TempDir(), "AppImage")
+	t.Setenv("APPDIR", appDir)
+	want := filepath.Join(appDir, "usr", "share", "tamumux", "plugins", "opencode-tamumux")
+	exe := filepath.Join(appDir, "usr", "bin", "tamumux")
+	count := 0
+	for _, candidate := range findPluginCandidates(exe, "", "linux") {
+		if candidate == want {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("AppImage bundled plugin candidate appeared %d times, want 1", count)
+	}
+	exe = filepath.Join(t.TempDir(), "tamumux")
+	for _, candidate := range findPluginCandidates(exe, "", "linux") {
+		if candidate == want {
+			return
+		}
+	}
+	t.Fatal("APPDIR fallback was missing when the executable was outside the AppImage")
+}

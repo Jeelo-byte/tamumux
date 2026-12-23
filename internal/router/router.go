@@ -362,6 +362,9 @@ func (e *Engine) finalize(res *Reservation, out AttemptOutcome, finished time.Ti
 		if err != nil {
 			return err
 		}
+		if price == nil {
+			price = accounting.LookupDefaultPrice(res.ResolvedModel, res.Bucket.BucketKey)
+		}
 		out.CostMicroUSD, out.CostProvenance = accounting.ComputeCost(out.InputTokens, out.OutputTokens, out.CachedTokens, out.ReasoningTokens, price)
 	}
 	return e.st.FinalizeAttempt(api.AttemptRecord{

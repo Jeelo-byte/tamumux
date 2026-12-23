@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jeelo-byte/tamumux/internal/api"
 	"github.com/jeelo-byte/tamumux/internal/config"
 	"github.com/jeelo-byte/tamumux/internal/ipc"
 )
@@ -24,6 +25,13 @@ type fileContents struct {
 	data   string
 	mode   os.FileMode
 	exists bool
+}
+
+func sameConfigPath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 func readConfigFile(path string) (fileContents, error) {
@@ -54,9 +62,14 @@ type editPlan struct {
 	path          string
 	before, after fileContents
 	format        previewFormat
+	private       bool
 }
 
 func (p editPlan) changed() bool {
+	return p.contentChanged() || (runtime.GOOS != "windows" && p.after.exists && p.before.mode != p.after.mode)
+}
+
+func (p editPlan) contentChanged() bool {
 	return p.before.exists != p.after.exists || p.before.data != p.after.data
 }
 
@@ -69,7 +82,7 @@ func (p editPlan) apply(backupSuffix string) (string, error) {
 		return "", fmt.Errorf("configuration changed during the operation: %s", p.path)
 	}
 	var backup string
-	if current.exists {
+	if current.exists && !p.private {
 		backup = p.path + ".tamumux-" + backupSuffix + ".bak"
 		if err := backupFile(backup, current.data); err != nil {
 			return "", err
@@ -78,7 +91,7 @@ func (p editPlan) apply(backupSuffix string) (string, error) {
 	if !p.after.exists {
 		return backup, os.Remove(p.path)
 	}
-	return backup, atomicWrite(p.path, p.after.data, p.after.mode)
+	return backup, atomicWrite(p.path, p.after.data, p.after.mode, p.private)
 }
 
 func backupFile(path, data string) error {
@@ -90,7 +103,7 @@ func backupFile(path, data string) error {
 	return errors.Join(writeErr, f.Sync(), f.Close())
 }
 
-func atomicWrite(path, data string, mode os.FileMode) error {
+func atomicWrite(path, data string, mode os.FileMode, private bool) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -103,6 +116,12 @@ func atomicWrite(path, data string, mode os.FileMode) error {
 	if err := f.Chmod(mode); err != nil {
 		_ = f.Close()
 		return err
+	}
+	if private {
+		if err := protectLocalKeyFile(f.Name()); err != nil {
+			_ = f.Close()
+			return err
+		}
 	}
 	_, writeErr := io.WriteString(f, data)
 	if err := errors.Join(writeErr, f.Sync(), f.Close()); err != nil {
@@ -117,6 +136,7 @@ type ownership struct {
 	Provider             []string
 	ProviderContainer    bool
 	Plugin               string
+	PluginValue          string `json:",omitempty"`
 	PluginContainer      bool
 	Command              bool
 	Continue             []string
@@ -125,6 +145,8 @@ type ownership struct {
 	Settings             map[string]managedValue
 	JSONContainers       map[string]bool
 	CodexTable           bool
+	OpenCodeAuthPath     string
+	OpenCodeCredentials  []string `json:",omitempty"`
 }
 
 func loadOwnership(path string) (ownership, error) {
@@ -138,14 +160,38 @@ func loadOwnership(path string) (ownership, error) {
 }
 
 func (m *Manager) Install(ctx context.Context, id string, req ipc.IntegrationActionRequest) (ipc.IntegrationActionResult, error) {
-	return m.change(ctx, id, req, false)
+	return m.change(ctx, id, req, "", 0, false)
+}
+
+// InstallWithLocalKey accepts only the loopback key retrieved by the daemon.
+// The IPC request contains configuration options only.
+func (m *Manager) InstallWithLocalKey(ctx context.Context, id string, req ipc.IntegrationActionRequest, localKey string, livePort ...int) (res ipc.IntegrationActionResult, err error) {
+	if req.DryRun {
+		localKey = ""
+	}
+	var port int
+	if len(livePort) > 0 {
+		port = livePort[0]
+	}
+	res, err = m.change(ctx, id, req, localKey, port, false)
+	if localKey != "" {
+		res.Diff = api.RedactSecrets(res.Diff, localKey)
+		res.Message = api.RedactSecrets(res.Message, localKey)
+		if err != nil {
+			err = errors.New(api.RedactSecrets(err.Error(), localKey))
+		}
+	}
+	return res, err
 }
 
 func (m *Manager) Remove(ctx context.Context, id string, req ipc.IntegrationActionRequest) (ipc.IntegrationActionResult, error) {
-	return m.change(ctx, id, req, true)
+	return m.change(ctx, id, req, "", 0, true)
 }
 
-func (m *Manager) change(ctx context.Context, id string, req ipc.IntegrationActionRequest, remove bool) (ipc.IntegrationActionResult, error) {
+func (m *Manager) change(ctx context.Context, id string, req ipc.IntegrationActionRequest, localKey string, livePort int, remove bool) (ipc.IntegrationActionResult, error) {
+	if strings.EqualFold(id, "opencode") {
+		m.invalidateOpenCodeCache()
+	}
 	status, err := m.describe(ctx, id, req.ConfigPath)
 	result := ipc.IntegrationActionResult{Status: status}
 	if err != nil {
@@ -154,6 +200,9 @@ func (m *Manager) change(ctx context.Context, id string, req ipc.IntegrationActi
 	settings, err := config.LoadSettings(m.paths)
 	if err != nil {
 		return result, err
+	}
+	if livePort > 0 && livePort <= 65535 {
+		settings.InferencePort = livePort
 	}
 	if status.ConfigPath == "" {
 		if remove {
@@ -202,12 +251,13 @@ func (m *Manager) change(ctx context.Context, id string, req ipc.IntegrationActi
 	if owned.JSONContainers == nil {
 		owned.JSONContainers = make(map[string]bool)
 	}
+	initialOwnership := canonical(owned)
 	src, err := readConfigFile(path)
 	if err != nil {
 		return result, err
 	}
 	configEdit := editPlan{path: path, before: src, after: src, format: previewJSON}
-	var commandEdit editPlan
+	var edits, openCodeAuthEdits []editPlan
 	var warnings []string
 	switch status.ID {
 	case "opencode":
@@ -228,7 +278,11 @@ func (m *Manager) change(ctx context.Context, id string, req ipc.IntegrationActi
 			return result, err
 		}
 		if src.exists || !remove || owned.Command {
-			commandEdit, err = planCommand(path, &owned, remove)
+			commandEdit, planErr := planCommand(path, &owned, remove)
+			if planErr != nil {
+				return result, planErr
+			}
+			edits = append(edits, commandEdit)
 		}
 	case "continue":
 		if continueYAML(path) {
@@ -239,16 +293,50 @@ func (m *Manager) change(ctx context.Context, id string, req ipc.IntegrationActi
 		}
 		configEdit.after.data, warnings, err = editContinue(src, path, &owned, settings.InferencePort, req.ModelID, remove)
 	case "claude-code", "zed":
-		configEdit.after.data, warnings, err = editClientJSON(status.ID, src, &owned, settings.InferencePort, req, remove)
+		configEdit.after.data, warnings, err = editClientJSON(status.ID, src, &owned, settings.InferencePort, req, localKey, remove)
 	case "codex":
 		configEdit.format = previewTOML
-		configEdit.after.data, warnings, err = editCodex(src.data, &owned, settings.InferencePort, req.ModelID, remove)
+		configEdit.after.data, warnings, err = editCodex(src.data, &owned, settings.InferencePort, req.ModelID, localKey, remove)
 	case "aider":
 		configEdit.format = previewYAML
-		configEdit.after.data, warnings, err = editAider(src.data, &owned, settings.InferencePort, req.ModelID, remove)
+		configEdit.after.data, warnings, err = editAider(src.data, &owned, settings.InferencePort, req.ModelID, localKey, remove)
 	}
 	if err != nil {
 		return result, err
+	}
+	switch status.ID {
+	case "claude-code", "codex", "aider":
+		for key := range owned.Settings {
+			if secretSetting(key) {
+				configEdit.private, configEdit.after.mode = true, 0o600
+				break
+			}
+		}
+		if localKey != "" {
+			configEdit.private, configEdit.after.mode = true, 0o600
+		}
+		if strings.Contains(src.data, "tmx_local_") {
+			configEdit.private, configEdit.after.mode = true, 0o600
+		}
+	case "opencode":
+		authEdits, authWarnings, err := m.planOpenCodeAuth(path, &owned, localKey, loopbackURL(settings.InferencePort), remove)
+		if err != nil {
+			return result, err
+		}
+		openCodeAuthEdits = authEdits
+		warnings = append(warnings, authWarnings...)
+	case "continue":
+		_, managed := owned.Settings[LocalKeyEnv]
+		if localKey != "" || (remove && managed) {
+			envEdit, warning, err := planContinueKey(path, &owned, localKey, remove)
+			if err != nil {
+				return result, err
+			}
+			edits = append(edits, envEdit)
+			if warning != "" {
+				warnings = append(warnings, warning)
+			}
+		}
 	}
 	configEdit.after.exists = src.exists || (!remove && configEdit.after.data != "")
 	if configEdit.after.exists {
@@ -258,10 +346,18 @@ func (m *Manager) change(ctx context.Context, id string, req ipc.IntegrationActi
 			return result, err
 		}
 	}
-	edits := []editPlan{commandEdit, configEdit}
+	edits = append(edits, configEdit)
+	edits = append(edits, openCodeAuthEdits...)
+	var openCodeCredential string
+	if status.ID == "opencode" && !m.isolatedProfile() && localKey != "" {
+		openCodeCredential = "cred_tamumux_" + valueHash(statePath + "\x00" + localKey)[:32]
+		owned.OpenCodeCredentials = addOwned(owned.OpenCodeCredentials, openCodeCredential)
+	}
 	for _, edit := range edits {
 		if edit.changed() {
 			result.Changed = true
+		}
+		if edit.contentChanged() {
 			result.Diff += fileDiff(edit)
 		}
 	}
@@ -275,21 +371,38 @@ func (m *Manager) change(ctx context.Context, id string, req ipc.IntegrationActi
 	if len(warnings) > 0 {
 		result.Message += " " + strings.Join(warnings, " ")
 	}
-	if !remove && !req.DryRun {
-		if setup := newClientSetup(status.ID, path, m.paths.Profile, req.ConfigPath != "", settings.InferencePort, req.ModelID); setup != "" {
-			result.Message += "\n" + setup
+	// Persist the ownership intent first so an interrupted install can be resumed.
+	if !req.DryRun && !remove {
+		if updated := canonical(owned); updated != initialOwnership {
+			if err := atomicWrite(statePath, updated+"\n", 0o600, true); err != nil {
+				return result, err
+			}
 		}
 	}
-	if !req.DryRun && result.Changed {
-		// Persist the ownership intent first so an interrupted install can be resumed.
-		if !remove {
-			if err := atomicWrite(statePath, canonical(owned)+"\n", 0o600); err != nil {
-				return result, err
+	if !req.DryRun {
+		if remove && status.ID == "opencode" && !m.isolatedProfile() && src.exists && len(owned.OpenCodeCredentials) > 0 {
+			bin, _ := m.probeOpenCode(ctx)
+			if bin != "" {
+				if err := m.removeOpenCodeAccounts(ctx, bin, path, owned.OpenCodeCredentials, ""); err != nil {
+					return result, err
+				}
 			}
 		}
 		stamp := time.Now().UTC().Format("20060102T150405.000000000Z")
 		for _, edit := range edits {
+			if openCodeCredential != "" && edit.path == owned.OpenCodeAuthPath {
+				// Initialize or update the native account before writing the legacy
+				// store so a fresh database cannot import an unmanaged duplicate.
+				if err := m.syncOpenCodeAccount(ctx, path, localKey, openCodeCredential, owned.OpenCodeCredentials); err != nil {
+					return result, err
+				}
+			}
 			if !edit.changed() {
+				if runtime.GOOS == "windows" && localKey != "" && edit.private && edit.after.exists {
+					if err := protectLocalKeyFile(edit.path); err != nil {
+						return result, err
+					}
+				}
 				continue
 			}
 			backup, err := edit.apply(stamp)
@@ -298,6 +411,30 @@ func (m *Manager) change(ctx context.Context, id string, req ipc.IntegrationActi
 			}
 			if err != nil {
 				return result, fmt.Errorf("edit %s: %w", edit.path, err)
+			}
+		}
+	}
+	if !req.DryRun {
+		envSynced, envChanged, err := m.syncClientEnv(status.ID, statePath, localKey, loopbackURL(settings.InferencePort), remove)
+		if err != nil {
+			return result, err
+		}
+		if envChanged && !result.Changed {
+			result.Changed = true
+			result.Message = strings.Replace(result.Message, "Configuration already matches the requested state.", "Configuration updated.", 1)
+		}
+		if !remove {
+			synced := localKey != "" && status.ID != "zed" || envSynced
+			if synced {
+				result.Message += " Synced the local bearer key."
+				if envSynced {
+					result.Message += " Reopen the client to pick up the Windows user environment."
+				}
+			}
+			defaultPath, _ := m.configPath(status.ID, "")
+			customPath := req.ConfigPath != "" && !sameConfigPath(path, defaultPath)
+			if setup := newClientSetup(status.ID, path, m.paths.Profile, customPath, synced, settings.InferencePort, req.ModelID); setup != "" {
+				result.Message += "\n" + setup
 			}
 		}
 	}
@@ -339,6 +476,9 @@ func findPluginCandidates(exePath, resolvedExePath, goos string) []string {
 		seenExe[p] = true
 		dir := filepath.Dir(p)
 		candidates = append(candidates, filepath.Join(dir, "plugins", "opencode-tamumux"))
+		if goos == "linux" {
+			candidates = append(candidates, filepath.Join(dir, "..", "share", "tamumux", "plugins", "opencode-tamumux"))
+		}
 		if goos == "darwin" {
 			contents := filepath.Dir(dir)
 			base := filepath.Base(dir)
@@ -351,6 +491,9 @@ func findPluginCandidates(exePath, resolvedExePath, goos string) []string {
 		candidates = append(candidates, "/Applications/TamuMux.app/Contents/PlugIns/opencode-tamumux")
 	}
 	if goos == "linux" {
+		if appDir := os.Getenv("APPDIR"); appDir != "" {
+			candidates = append(candidates, filepath.Join(appDir, "usr", "share", "tamumux", "plugins", "opencode-tamumux"))
+		}
 		candidates = append(candidates, "/usr/share/tamumux/plugins/opencode-tamumux")
 	}
 	seen := make(map[string]bool, len(candidates))
@@ -395,78 +538,35 @@ func syncOpenCodeServiceEnv(servicePath, localKey string) error {
 	if strings.TrimSpace(localKey) == "" {
 		return errors.New("local bearer key is empty")
 	}
-	src, err := readConfigFile(servicePath)
-	if err != nil {
-		return err
+	owned := ownership{Settings: make(map[string]managedValue), JSONContainers: make(map[string]bool)}
+	edit, _, err := planOpenCodeKey(servicePath, openCodeServiceKey, localKey, "", &owned, false)
+	if err == nil && edit.changed() {
+		_, err = edit.apply("")
 	}
-	doc := map[string]any{}
-	if src.exists && strings.TrimSpace(src.data) != "" {
-		if err := json.Unmarshal([]byte(src.data), &doc); err != nil {
-			return errors.New("OpenCode service.json is not valid JSON; leaving it unchanged")
-		}
-	}
-	envMap := map[string]any{}
-	if existing, ok := doc["env"]; ok && existing != nil {
-		cast, ok := existing.(map[string]any)
-		if !ok {
-			return errors.New("OpenCode service.json env field must be an object; leaving it unchanged")
-		}
-		for k, v := range cast {
-			envMap[k] = v
-		}
-	}
-	envMap[LocalKeyEnv] = localKey
-	doc["env"] = envMap
-	raw, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return err
-	}
-	return atomicWrite(servicePath, string(raw)+"\n", 0o600)
+	return err
 }
 
-// SyncOpenCodeRuntime optionally syncs TAMUMUX_LOCAL_API_KEY into OpenCode's
-// service.json (never touching opencode.jsonc with raw secrets and never placing
-// the key in argv) and best-effort restarts or reloads OpenCode.
-func (m *Manager) SyncOpenCodeRuntime(ctx context.Context, configPath, localKey string, syncEnv bool) (string, error) {
-	if (m.paths.Profile != "" && m.paths.Profile != config.DefaultProfile) || os.Getenv("TAMUMUX_HOME") != "" {
-		return "", nil
+// ReloadOpenCode refreshes OpenCode after configuration or credential changes.
+func (m *Manager) ReloadOpenCode(ctx context.Context, restartService bool) string {
+	if m.isolatedProfile() {
+		return ""
 	}
-	if configPath == "" {
-		return "", nil
-	}
-	var notes []string
-	if syncEnv {
-		if localKey == "" {
-			notes = append(notes, "OpenCode service env not updated (local bearer key unavailable).")
-		} else {
-			servicePath := filepath.Join(filepath.Dir(configPath), "service.json")
-			if err := syncOpenCodeServiceEnv(servicePath, localKey); err != nil {
-				return strings.Join(notes, " "), err
-			}
-			notes = append(notes, "Synced local key to OpenCode service env.")
-		}
-	}
-	bin, _ := m.findOpenCode(ctx)
+	bin, _ := m.probeOpenCode(ctx)
 	if bin == "" {
-		return strings.Join(notes, " "), nil
+		return ""
 	}
 	run := func(args ...string) error {
 		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		return openCodeCommand(rctx, bin, args...).Run()
 	}
-	if syncEnv && localKey != "" {
-		if err := run("service", "restart"); err == nil {
-			notes = append(notes, "Restarted OpenCode service.")
-			return strings.Join(notes, " "), nil
-		}
+	if restartService && run("service", "restart") == nil {
+		return "Restarted OpenCode service."
 	}
-	if err := run("reload"); err == nil {
-		notes = append(notes, "Reloaded OpenCode configuration.")
-	} else {
-		notes = append(notes, "Restart OpenCode to pick up the updated config.")
+	if run("reload") == nil {
+		return "Reloaded OpenCode configuration."
 	}
-	return strings.Join(notes, " "), nil
+	return "Restart OpenCode to pick up the updated config."
 }
 
 func fileDiff(p editPlan) string {
@@ -597,7 +697,7 @@ func inspectConfig(id, source, path string) (bool, bool, string, error) {
 	}
 	if plugins := root.field("plugins"); plugins != nil {
 		for _, item := range plugins.children {
-			value, _ := item.value.(string)
+			value := openCodePluginPath(item)
 			if strings.EqualFold(filepath.Base(filepath.FromSlash(value)), "opencode-tamumux") {
 				return configured, true, value, nil
 			}

@@ -50,6 +50,7 @@ export interface AppMethods {
   StopServiceAndQuit(): Promise<void>;
   SetWindowTheme(theme: string): Promise<void>;
   OpenExternalURL(url: string): Promise<void>;
+  CopyText(text: string): Promise<void>;
   // service lifecycle
   GetStatus(): Promise<ServiceStatus>;
   StartService(): Promise<ServiceStatus>;
@@ -59,6 +60,7 @@ export interface AppMethods {
   GetLocalKey(confirm: boolean): Promise<LocalKeyResult>;
   RotateLocalKey(confirm: boolean): Promise<LocalKeyResult>;
   CopyEndpointURL(): Promise<string>;
+  CopyAnthropicURL(): Promise<string>;
   RunDoctor(): Promise<DoctorReport>;
   // accounts & keys
   ListOwners(): Promise<Owner[]>;
@@ -110,9 +112,9 @@ export interface Bridge extends AppMethods {
 
 export const METHOD_NAMES: (keyof AppMethods)[] = [
   "GetConnectionState", "GetDesktopInfo", "GetVersion", "ShowWindow", "HideWindow", "QuitWindow",
-  "StopServiceAndQuit", "SetWindowTheme", "OpenExternalURL",
+  "StopServiceAndQuit", "SetWindowTheme", "OpenExternalURL", "CopyText",
   "GetStatus", "StartService", "StopService", "GetSettings", "UpdateSettings", "GetLocalKey",
-  "RotateLocalKey", "CopyEndpointURL", "RunDoctor",
+  "RotateLocalKey", "CopyEndpointURL", "CopyAnthropicURL", "RunDoctor",
   "ListOwners", "CreateOwner", "ListBuckets", "UpsertBucket", "ListAccounts", "UpsertAccount",
   "DeleteAccount", "ListCredentials", "UpsertCredential", "DeleteCredential", "TestCredential",
   "GetRoutingPolicy", "UpdateRoutingPolicy", "SimulateRoute", "ListModels", "ListModelPrices",
@@ -157,6 +159,14 @@ export function toError(e: unknown): Error {
 export function isDaemonUnreachable(e: unknown): boolean {
   const msg = toError(e).message;
   return msg.includes("daemon_unreachable") || /not running|not reachable/i.test(msg);
+}
+
+export async function copyToClipboard(text: string, copyInHost: () => Promise<unknown>): Promise<void> {
+  try {
+    await copyInHost();
+  } catch {
+    await navigator.clipboard.writeText(text);
+  }
 }
 
 export function createWailsBridge(): Bridge {

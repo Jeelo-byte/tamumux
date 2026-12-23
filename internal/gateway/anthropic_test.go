@@ -283,3 +283,189 @@ func TestAnthropicUpstreamErrorsAndPrivacy(t *testing.T) {
 	}
 	decodeAnthropicError(t, w)
 }
+
+func TestAnthropicParallelToolStreamIsSequential(t *testing.T) {
+	f := setup(t, mocktamu.Options{})
+	stream := strings.Join([]string{
+		`data: {"id":"chatcmpl_p","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_0","function":{"name":"tool_a","arguments":"{\"x\":"}}]}}]}`,
+		`data: {"id":"chatcmpl_p","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_1","function":{"name":"tool_b","arguments":"{\"y\":"}}]}}]}`,
+		`data: {"id":"chatcmpl_p","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}}]}`,
+		`data: {"id":"chatcmpl_p","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"2}"}}]}}]}`,
+		`data: {"id":"chatcmpl_p","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":8}}`,
+		`data: [DONE]`,
+		``,
+	}, "\n\n")
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, stream)
+	}))
+	defer up.Close()
+	f.accounts[0].BaseURL = up.URL
+
+	w := f.do("POST", anthPath, anthStream)
+	if w.Code != 200 {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	events := anthEvents(w.Body.String())
+	openIdx := -1
+	closed := map[int]bool{}
+	type toolRec struct {
+		id, name string
+		json     strings.Builder
+	}
+	tools := map[int]*toolRec{}
+	for _, ev := range events {
+		switch ev.Event {
+		case "content_block_start":
+			var s struct {
+				Index        int `json:"index"`
+				ContentBlock struct {
+					Type string `json:"type"`
+					ID   string `json:"id"`
+					Name string `json:"name"`
+				} `json:"content_block"`
+			}
+			if err := json.Unmarshal([]byte(ev.Data), &s); err != nil {
+				t.Fatal(err, ev.Data)
+			}
+			if openIdx != -1 {
+				t.Fatalf("opened block %d while block %d still open: %s", s.Index, openIdx, w.Body.String())
+			}
+			if closed[s.Index] {
+				t.Fatalf("re-opened closed block %d: %s", s.Index, w.Body.String())
+			}
+			openIdx = s.Index
+			tools[s.Index] = &toolRec{id: s.ContentBlock.ID, name: s.ContentBlock.Name}
+		case "content_block_delta":
+			var d struct {
+				Index int `json:"index"`
+				Delta struct {
+					Type        string `json:"type"`
+					PartialJSON string `json:"partial_json"`
+				} `json:"delta"`
+			}
+			if err := json.Unmarshal([]byte(ev.Data), &d); err != nil {
+				t.Fatal(err, ev.Data)
+			}
+			if closed[d.Index] || d.Index != openIdx {
+				t.Fatalf("delta for closed/inactive block %d (open=%d): %s", d.Index, openIdx, w.Body.String())
+			}
+			tools[d.Index].json.WriteString(d.Delta.PartialJSON)
+		case "content_block_stop":
+			var st struct {
+				Index int `json:"index"`
+			}
+			if err := json.Unmarshal([]byte(ev.Data), &st); err != nil {
+				t.Fatal(err, ev.Data)
+			}
+			if st.Index != openIdx {
+				t.Fatalf("stopped block %d while open=%d: %s", st.Index, openIdx, w.Body.String())
+			}
+			closed[st.Index] = true
+			openIdx = -1
+		}
+	}
+	if openIdx != -1 || len(tools) != 2 {
+		t.Fatalf("unexpected final state open=%d tools=%+v body=%s", openIdx, tools, w.Body.String())
+	}
+	if tools[0].id != "call_0" || tools[0].name != "tool_a" || tools[0].json.String() != `{"x":1}` {
+		t.Fatalf("tool 0 mismatch: %+v", tools[0])
+	}
+	if tools[1].id != "call_1" || tools[1].name != "tool_b" || tools[1].json.String() != `{"y":2}` {
+		t.Fatalf("tool 1 mismatch: %+v", tools[1])
+	}
+}
+
+func TestAnthropicStreamArrayDeltaAndCleanEOFWithoutDone(t *testing.T) {
+	f := setup(t, mocktamu.Options{})
+	stream := strings.Join([]string{
+		`data: {"id":"chatcmpl_arr","choices":[{"index":0,"delta":{"content":[{"type":"text","text":"Hello "},{"type":"text","text":"world"}]}}]}`,
+		`data: {"id":"chatcmpl_arr","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}`,
+		``,
+	}, "\n\n")
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, stream)
+	}))
+	defer up.Close()
+	f.accounts[0].BaseURL = up.URL
+
+	w := f.do("POST", anthPath, anthStream)
+	if w.Code != 200 {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	var text strings.Builder
+	var sawDelta, sawStop bool
+	for _, ev := range anthEvents(w.Body.String()) {
+		switch ev.Event {
+		case "content_block_delta":
+			var d struct {
+				Delta struct{ Text string } `json:"delta"`
+			}
+			_ = json.Unmarshal([]byte(ev.Data), &d)
+			text.WriteString(d.Delta.Text)
+		case "message_delta":
+			sawDelta = true
+		case "message_stop":
+			sawStop = true
+		}
+	}
+	if text.String() != "Hello world" || !sawDelta || !sawStop {
+		t.Fatalf("text=%q sawDelta=%v sawStop=%v body=%s", text.String(), sawDelta, sawStop, w.Body.String())
+	}
+	if len(f.outcomes) != 1 || f.outcomes[0].Status != api.AttemptCompleted || f.outcomes[0].TokenProvenance != api.TokenMeasured {
+		t.Fatalf("unexpected outcomes: %+v", f.outcomes)
+	}
+}
+
+func TestAnthropicRejectsUnsupportedContentBlockTypes(t *testing.T) {
+	f := setup(t, mocktamu.Options{})
+	w := f.do("POST", anthPath, `{"model":"mock-commercial","max_tokens":32,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"AAAA"}}]}]}`)
+	if w.Code != 400 || f.mock.Count() != 0 {
+		t.Fatalf("expected 400 without upstream call, got code=%d count=%d body=%s", w.Code, f.mock.Count(), w.Body.String())
+	}
+	e := decodeAnthropicError(t, w)
+	if e.Error.Type != "invalid_request_error" || !strings.Contains(e.Error.Message, "document") {
+		t.Fatalf("unexpected error: %+v", e)
+	}
+
+	w = f.do("POST", anthPath, `{"model":"mock-commercial","max_tokens":32,"messages":[{"role":"user","content":[{"type":"thinking","thinking":"nope"}]}]}`)
+	if w.Code != 400 || f.mock.Count() != 0 {
+		t.Fatalf("expected 400 for user thinking block, got code=%d body=%s", w.Code, w.Body.String())
+	}
+	decodeAnthropicError(t, w)
+}
+
+func TestAnthropicCountTokensEndpoint(t *testing.T) {
+	f := setup(t, mocktamu.Options{})
+	const countPath = "/v1/messages/count_tokens"
+	body := `{"model":"mock-commercial","system":"be concise","messages":[{"role":"user","content":"Howdy, estimate these tokens please."}]}`
+
+	unauth := f.do("POST", countPath, body, func(r *http.Request) {
+		r.Header.Del("Authorization")
+	})
+	if unauth.Code != 401 {
+		t.Fatalf("expected 401, got %d %s", unauth.Code, unauth.Body.String())
+	}
+	decodeAnthropicError(t, unauth)
+
+	ok := f.do("POST", countPath, body, func(r *http.Request) {
+		r.Header.Del("Authorization")
+		r.Header.Set("x-api-key", local)
+	})
+	if ok.Code != 200 || f.mock.Count() != 0 {
+		t.Fatalf("expected 200 with zero upstream calls, got %d count=%d body=%s", ok.Code, f.mock.Count(), ok.Body.String())
+	}
+	var resp struct {
+		InputTokens int64 `json:"input_tokens"`
+	}
+	if err := json.Unmarshal(ok.Body.Bytes(), &resp); err != nil || resp.InputTokens <= 0 {
+		t.Fatalf("unexpected response: %s err=%v", ok.Body.String(), err)
+	}
+
+	bad := f.do("POST", countPath, `{"model":"mock-commercial","messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","data":"AAAA"}}]}]}`)
+	if bad.Code != 400 || f.mock.Count() != 0 {
+		t.Fatalf("expected 400 for unsupported block, got %d body=%s", bad.Code, bad.Body.String())
+	}
+	decodeAnthropicError(t, bad)
+}

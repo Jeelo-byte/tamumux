@@ -117,6 +117,24 @@ install -m 0755 "$ROOT/packaging/linux/deb-postinst" "$DEBROOT/DEBIAN/postinst"
 install -m 0755 "$ROOT/packaging/linux/deb-prerm" "$DEBROOT/DEBIAN/prerm"
 install -m 0755 "$ROOT/packaging/linux/deb-postrm" "$DEBROOT/DEBIAN/postrm"
 
+DEB_DEPENDS="libc6"
+if [[ -e "$DEBROOT/usr/bin/tamumux-desktop" ]]; then
+  GTK_DEP="libgtk-3-0"
+  WEBKIT_DEP="libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37"
+  LINKED=""
+  if command -v ldd >/dev/null 2>&1; then
+    LINKED="$(ldd "$DEBROOT/usr/bin/tamumux-desktop" 2>/dev/null || true)"
+  elif command -v readelf >/dev/null 2>&1; then
+    LINKED="$(readelf -d "$DEBROOT/usr/bin/tamumux-desktop" 2>/dev/null || true)"
+  fi
+  if [[ "$LINKED" == *"libwebkit2gtk-4.1.so"* ]]; then
+    WEBKIT_DEP="libwebkit2gtk-4.1-0"
+  elif [[ "$LINKED" == *"libwebkit2gtk-4.0.so"* ]]; then
+    WEBKIT_DEP="libwebkit2gtk-4.0-37"
+  fi
+  DEB_DEPENDS="libc6, ${GTK_DEP}, ${WEBKIT_DEP}"
+fi
+
 cat > "$DEBROOT/DEBIAN/control" <<EOF
 Package: tamumux
 Version: ${VERSION}
@@ -124,7 +142,7 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Maintainer: TamuMux Maintainers <noreply@tamumux.local>
-Depends: libc6
+Depends: ${DEB_DEPENDS}
 Description: TamuMux local TAMU gateway, CLI, and desktop manager
  Per-user OpenAI-compatible gateway with budget accounting, OS vault storage,
  and optional desktop/TUI clients. User data lives outside the package tree.

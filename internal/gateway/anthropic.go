@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -14,7 +16,17 @@ import (
 	"github.com/jeelo-byte/tamumux/internal/api"
 )
 
-var errAnthropicRequest = errors.New("invalid anthropic request")
+var (
+	errAnthropicRequest = errors.New("invalid anthropic request")
+	safeBlockType       = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,32}$`)
+)
+
+type anthropicBadRequestError struct {
+	msg string
+}
+
+func (e anthropicBadRequestError) Error() string { return e.msg }
+func (e anthropicBadRequestError) Unwrap() error { return errAnthropicRequest }
 
 type anthropicRequest struct {
 	Model         string
@@ -57,6 +69,10 @@ type anthropicTool struct {
 }
 
 func anthropicToChat(body []byte) ([]byte, error) {
+	return anthropicToChatMode(body, true)
+}
+
+func anthropicToChatMode(body []byte, requireMaxTokens bool) ([]byte, error) {
 	var req anthropicRequest
 	if json.Unmarshal(body, &req) != nil || !validID.MatchString(req.Model) || api.RedactSecrets(req.Model) != req.Model || accounting.ContainsSecret(req.Model) {
 		return nil, errAnthropicRequest
@@ -64,14 +80,20 @@ func anthropicToChat(body []byte) ([]byte, error) {
 	if err := uniqueFields(body); err != nil {
 		return nil, err
 	}
-	if req.MaxTokens == nil || *req.MaxTokens < 1 {
+	if requireMaxTokens && (req.MaxTokens == nil || *req.MaxTokens < 1) {
+		return nil, errAnthropicRequest
+	}
+	if req.MaxTokens != nil && *req.MaxTokens < 1 {
 		return nil, errAnthropicRequest
 	}
 	var messages []anthropicMessage
 	if json.Unmarshal(req.Messages, &messages) != nil || len(messages) == 0 {
 		return nil, errAnthropicRequest
 	}
-	out := map[string]any{"model": req.Model, "max_tokens": *req.MaxTokens, "stream": req.Stream}
+	out := map[string]any{"model": req.Model, "stream": req.Stream}
+	if req.MaxTokens != nil {
+		out["max_tokens"] = *req.MaxTokens
+	}
 	chat := make([]map[string]any, 0, len(messages)+1)
 	if sys, err := anthropicSystem(req.System); err != nil {
 		return nil, err
@@ -256,9 +278,16 @@ func anthropicTurn(m anthropicMessage) ([]map[string]any, error) {
 			}
 			out = append(out, map[string]any{"role": "tool", "tool_call_id": block.ToolUseID, "content": content})
 		case "thinking", "redacted_thinking":
-			continue
+			if m.Role == "assistant" {
+				continue
+			}
+			return nil, anthropicBadRequestError{msg: "Unsupported content block type for this message role."}
 		default:
-			continue
+			msg := "Unsupported content block type."
+			if safeBlockType.MatchString(block.Type) {
+				msg = fmt.Sprintf("Unsupported content block type %q.", block.Type)
+			}
+			return nil, anthropicBadRequestError{msg: msg}
 		}
 	}
 	if len(calls) > 0 {
@@ -424,8 +453,8 @@ func chatToAnthropic(body []byte, model string, out *AttemptOutcome) ([]byte, er
 				ToolCalls []struct {
 					ID       string `json:"id"`
 					Function struct {
-						Name      string `json:"name"`
-						Arguments string `json:"arguments"`
+						Name      string          `json:"name"`
+						Arguments json.RawMessage `json:"arguments"`
 					} `json:"function"`
 				} `json:"tool_calls"`
 			} `json:"message"`
@@ -441,8 +470,8 @@ func chatToAnthropic(body []byte, model string, out *AttemptOutcome) ([]byte, er
 	}
 	for _, call := range choice.Message.ToolCalls {
 		input := map[string]any{}
-		if call.Function.Arguments != "" {
-			if json.Unmarshal([]byte(call.Function.Arguments), &input) != nil {
+		if args := rawArguments(call.Function.Arguments); args != "" {
+			if json.Unmarshal([]byte(args), &input) != nil {
 				input = map[string]any{}
 			}
 		}
@@ -473,26 +502,8 @@ func chatToAnthropic(body []byte, model string, out *AttemptOutcome) ([]byte, er
 }
 
 func chatText(raw json.RawMessage, refusal string) string {
-	if len(raw) > 0 && string(raw) != "null" {
-		if raw[0] == '"' {
-			var s string
-			if json.Unmarshal(raw, &s) == nil && s != "" {
-				return s
-			}
-		} else {
-			var parts []struct {
-				Type, Text string
-			}
-			if json.Unmarshal(raw, &parts) == nil {
-				var b strings.Builder
-				for _, p := range parts {
-					b.WriteString(p.Text)
-				}
-				if b.Len() > 0 {
-					return b.String()
-				}
-			}
-		}
+	if text := rawContentText(raw); text != "" {
+		return text
 	}
 	return refusal
 }
@@ -571,21 +582,31 @@ func (p *sseScan) endLine(emit func(event string, data []byte) error) error {
 	return nil
 }
 
+type pendingToolCall struct {
+	id   string
+	name string
+	args strings.Builder
+}
+
 type anthropicRelay struct {
-	s          *Server
-	w          http.ResponseWriter
-	rc         *http.ResponseController
-	obs        *sseObserver
-	model      string
-	estimateIn int64
-	started    bool
-	id         string
-	index      int
-	open       string
-	toolAt     map[int]int
-	stop       string
-	failed     bool
-	closed     bool
+	s             *Server
+	w             http.ResponseWriter
+	rc            *http.ResponseController
+	obs           *sseObserver
+	model         string
+	estimateIn    int64
+	started       bool
+	id            string
+	index         int
+	open          string
+	activeTool    int
+	hasActiveTool bool
+	closedTools   map[int]bool
+	pendingTools  map[int]*pendingToolCall
+	pendingOrder  []int
+	stop          string
+	failed        bool
+	closed        bool
 }
 
 func (a *anthropicRelay) writeEvent(name string, payload any) error {
@@ -638,6 +659,13 @@ func (a *anthropicRelay) closeBlock() error {
 	if a.open == "" {
 		return nil
 	}
+	if a.open == "tool" && a.hasActiveTool {
+		if a.closedTools == nil {
+			a.closedTools = map[int]bool{}
+		}
+		a.closedTools[a.activeTool] = true
+		a.hasActiveTool = false
+	}
 	err := a.writeEvent("content_block_stop", map[string]any{"type": "content_block_stop", "index": a.index})
 	a.open = ""
 	a.index++
@@ -658,25 +686,96 @@ func (a *anthropicRelay) ensureText() error {
 	})
 }
 
-func (a *anthropicRelay) ensureTool(index int, id, name string) error {
-	if a.toolAt == nil {
-		a.toolAt = map[int]int{}
+func (a *anthropicRelay) bufferToolDelta(index int, id, name, args string) {
+	if a.pendingTools == nil {
+		a.pendingTools = map[int]*pendingToolCall{}
 	}
-	if _, ok := a.toolAt[index]; ok && a.open == "tool" {
+	pt := a.pendingTools[index]
+	if pt == nil {
+		pt = &pendingToolCall{id: id, name: name}
+		a.pendingTools[index] = pt
+		a.pendingOrder = append(a.pendingOrder, index)
+	} else {
+		if pt.id == "" && id != "" {
+			pt.id = id
+		}
+		if pt.name == "" && name != "" {
+			pt.name = name
+		}
+	}
+	if args != "" {
+		pt.args.WriteString(args)
+	}
+}
+
+func (a *anthropicRelay) handleToolDelta(index int, id, name, args string) error {
+	// If another tool block is already streaming, or this upstream index was
+	// previously closed, buffer so we never emit deltas for a closed block.
+	if (a.hasActiveTool && a.activeTool != index) || (a.closedTools != nil && a.closedTools[index]) {
+		a.bufferToolDelta(index, id, name, args)
 		return nil
 	}
-	if err := a.closeBlock(); err != nil {
-		return err
+	if !a.hasActiveTool {
+		if err := a.closeBlock(); err != nil {
+			return err
+		}
+		if id == "" {
+			id = "toolu_" + name
+		}
+		a.open = "tool"
+		a.activeTool = index
+		a.hasActiveTool = true
+		if err := a.writeEvent("content_block_start", map[string]any{
+			"type": "content_block_start", "index": a.index,
+			"content_block": map[string]any{"type": "tool_use", "id": id, "name": name, "input": map[string]any{}},
+		}); err != nil {
+			return err
+		}
 	}
-	if id == "" {
-		id = "toolu_" + name
+	if args != "" {
+		return a.writeEvent("content_block_delta", map[string]any{
+			"type": "content_block_delta", "index": a.index,
+			"delta": map[string]any{"type": "input_json_delta", "partial_json": args},
+		})
 	}
-	a.toolAt[index] = a.index
-	a.open = "tool"
-	return a.writeEvent("content_block_start", map[string]any{
-		"type": "content_block_start", "index": a.index,
-		"content_block": map[string]any{"type": "tool_use", "id": id, "name": name, "input": map[string]any{}},
-	})
+	return nil
+}
+
+func (a *anthropicRelay) flushPendingTools() error {
+	if len(a.pendingOrder) == 0 {
+		return nil
+	}
+	for _, idx := range a.pendingOrder {
+		pt := a.pendingTools[idx]
+		if pt == nil {
+			continue
+		}
+		id := pt.id
+		if id == "" {
+			id = "toolu_" + pt.name
+		}
+		if err := a.writeEvent("content_block_start", map[string]any{
+			"type": "content_block_start", "index": a.index,
+			"content_block": map[string]any{"type": "tool_use", "id": id, "name": pt.name, "input": map[string]any{}},
+		}); err != nil {
+			return err
+		}
+		if pt.args.Len() > 0 {
+			if err := a.writeEvent("content_block_delta", map[string]any{
+				"type": "content_block_delta", "index": a.index,
+				"delta": map[string]any{"type": "input_json_delta", "partial_json": pt.args.String()},
+			}); err != nil {
+				return err
+			}
+		}
+		if err := a.writeEvent("content_block_stop", map[string]any{"type": "content_block_stop", "index": a.index}); err != nil {
+			return err
+		}
+		a.index++
+	}
+	a.pendingTools = nil
+	a.pendingOrder = nil
+	return nil
 }
 
 func (a *anthropicRelay) onEvent(event string, data []byte) error {
@@ -691,14 +790,14 @@ func (a *anthropicRelay) onEvent(event string, data []byte) error {
 		Choices []struct {
 			FinishReason *string `json:"finish_reason"`
 			Delta        struct {
-				Content   string `json:"content"`
-				Refusal   string `json:"refusal"`
+				Content   json.RawMessage `json:"content"`
+				Refusal   string          `json:"refusal"`
 				ToolCalls []struct {
 					Index    int    `json:"index"`
 					ID       string `json:"id"`
 					Function struct {
-						Name      string `json:"name"`
-						Arguments string `json:"arguments"`
+						Name      string          `json:"name"`
+						Arguments json.RawMessage `json:"arguments"`
 					} `json:"function"`
 				} `json:"tool_calls"`
 			} `json:"delta"`
@@ -715,11 +814,7 @@ func (a *anthropicRelay) onEvent(event string, data []byte) error {
 		return err
 	}
 	for _, choice := range chunk.Choices {
-		text := choice.Delta.Content
-		if text == "" {
-			text = choice.Delta.Refusal
-		}
-		if text != "" {
+		if text := chatText(choice.Delta.Content, choice.Delta.Refusal); text != "" {
 			if err := a.ensureText(); err != nil {
 				return err
 			}
@@ -731,20 +826,8 @@ func (a *anthropicRelay) onEvent(event string, data []byte) error {
 			}
 		}
 		for _, call := range choice.Delta.ToolCalls {
-			if err := a.ensureTool(call.Index, call.ID, call.Function.Name); err != nil {
+			if err := a.handleToolDelta(call.Index, call.ID, call.Function.Name, rawArguments(call.Function.Arguments)); err != nil {
 				return err
-			}
-			if call.Function.Arguments != "" {
-				idx := a.index
-				if mapped, ok := a.toolAt[call.Index]; ok {
-					idx = mapped
-				}
-				if err := a.writeEvent("content_block_delta", map[string]any{
-					"type": "content_block_delta", "index": idx,
-					"delta": map[string]any{"type": "input_json_delta", "partial_json": call.Function.Arguments},
-				}); err != nil {
-					return err
-				}
 			}
 		}
 		if choice.FinishReason != nil && *choice.FinishReason != "" {
@@ -762,12 +845,15 @@ func (a *anthropicRelay) finish() error {
 	if err := a.start(""); err != nil {
 		return err
 	}
-	if a.open == "" && a.index == 0 {
+	if a.open == "" && a.index == 0 && len(a.pendingOrder) == 0 {
 		if err := a.ensureText(); err != nil {
 			return err
 		}
 	}
 	if err := a.closeBlock(); err != nil {
+		return err
+	}
+	if err := a.flushPendingTools(); err != nil {
 		return err
 	}
 	var measured AttemptOutcome
@@ -823,10 +909,40 @@ func (s *Server) relayMessages(ctx context.Context, w http.ResponseWriter, body 
 			return api.AttemptCancelled, true
 		}
 		if err != nil {
+			if err == io.EOF && !o.failed && !relay.failed && !o.responses && o.sawFinish {
+				o.done = true
+				if e := relay.finish(); e != nil {
+					return api.AttemptCancelled, true
+				}
+				return api.AttemptCompleted, false
+			}
 			if o.failed && err == io.EOF {
 				return api.AttemptUncertain, false
 			}
 			return api.AttemptUncertain, true
 		}
 	}
+}
+
+func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
+	raw, err := readLimited(r.Body, maxBody)
+	if err != nil {
+		anthropicProblem(w, 413, "Request exceeds the input limit or could not be read.")
+		return
+	}
+	chat, err := anthropicToChatMode(raw, false)
+	if err != nil {
+		msg := "Supply a JSON object with a valid model and request fields."
+		var bad anthropicBadRequestError
+		if errors.As(err, &bad) {
+			msg = bad.msg
+		}
+		anthropicProblem(w, 400, msg)
+		return
+	}
+	in, _ := s.opts.Accounting.Estimate(chat, false)
+	if in < 0 {
+		in = 0
+	}
+	respond(w, 200, map[string]int64{"input_tokens": in})
 }

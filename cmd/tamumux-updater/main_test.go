@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -279,6 +281,65 @@ func TestRollbackCLIDetectsWALOnlyChange(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if code := run([]string{"--rollback", backup}, &stdout, &stderr); code == 0 {
 		t.Fatal("expected WAL-only data-loss refusal")
+	}
+}
+
+func TestRollbackPlanCLIWaitsAndRestores(t *testing.T) {
+	dir := t.TempDir()
+	install := filepath.Join(dir, "install")
+	backup := filepath.Join(dir, "backup")
+	_ = os.MkdirAll(filepath.Join(backup, "binaries"), 0o700)
+	_ = os.MkdirAll(install, 0o700)
+	name := "tamumuxd"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	_ = os.WriteFile(filepath.Join(install, name), []byte("new"), 0o700)
+	_ = os.WriteFile(filepath.Join(backup, "binaries", name), []byte("old"), 0o700)
+	db := filepath.Join(dir, "tamumux.db")
+	cfg := filepath.Join(dir, "config.json")
+	_ = os.WriteFile(db, []byte("ledger"), 0o600)
+	_ = os.WriteFile(filepath.Join(backup, "tamumux.db"), []byte("ledger"), 0o600)
+	_ = os.WriteFile(cfg, []byte("cfg"), 0o600)
+	_ = os.WriteFile(filepath.Join(backup, "config.json"), []byte("cfg"), 0o600)
+
+	plan := updater.UpdatePlan{
+		BackupDir:            backup,
+		InstallDir:           install,
+		DatabaseFile:         db,
+		ConfigFile:           cfg,
+		ConfirmDataLoss:      true,
+		WaitParentTimeoutSec: 5,
+	}
+	planPath := filepath.Join(dir, "rollback-plan.json")
+	raw, _ := json.MarshalIndent(plan, "", "  ")
+	if err := os.WriteFile(planPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"--rollback-plan", planPath}, &stdout, &stderr); code != 0 {
+		t.Fatalf("rollback-plan exit %d: %s", code, stderr.String())
+	}
+	got, _ := os.ReadFile(filepath.Join(install, name))
+	if string(got) != "old" {
+		t.Fatalf("restored binary = %q", got)
+	}
+}
+
+func TestHealthCheckCLI(t *testing.T) {
+	ok := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ok = true
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	t.Cleanup(srv.Close)
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"--health-check", "--health-url", srv.URL + "/healthz"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("health-check exit %d: %s", code, stderr.String())
+	}
+	if !ok {
+		t.Fatal("health endpoint was not called")
 	}
 }
 

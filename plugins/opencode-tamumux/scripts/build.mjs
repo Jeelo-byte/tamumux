@@ -53,7 +53,7 @@ export declare function fetchReadOnlyStatus(opts?: TamuMuxPluginOptions): Promis
 export declare function formatStatusSummary(status: Record<string, unknown>): string;
 export declare function isAdminCommandBlocked(commandText: string): boolean;
 export declare function TamuMuxPlugin(ctx?: Record<string, unknown>, opts?: TamuMuxPluginOptions): Promise<Record<string, unknown>>;
-declare const plugin: { id: string; setup(ctx: Record<string, unknown>): Promise<Record<string, unknown>> };
+declare const plugin: { id: string; setup(ctx: Record<string, unknown>): Promise<Record<string, unknown> | void> };
 export default plugin;
 `;
 await writeFile(path.join(distDir, "index.d.ts"), dts, "utf8");

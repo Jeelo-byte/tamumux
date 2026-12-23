@@ -224,6 +224,37 @@ describe("TamuMux desktop parity", () => {
     expect(screen.getByText("cli edited route")).toBeInTheDocument();
   });
 
+  it("does not re-probe integrations on routine request events while on Overview", async () => {
+    const user = userEvent.setup();
+    const { bridge } = mount();
+    await ready();
+    const initialIntegrationCalls = bridge.calls.filter((c) => c.method === "ListIntegrations").length;
+    expect(initialIntegrationCalls).toBe(1);
+
+    const statusCallsBefore = bridge.calls.filter((c) => c.method === "GetStatus").length;
+    act(() => {
+      bridge.emit({ type: "request", summary: "prompt routed" });
+    });
+    await waitFor(() =>
+      expect(bridge.calls.filter((c) => c.method === "GetStatus").length).toBeGreaterThan(statusCallsBefore),
+    );
+    expect(bridge.calls.filter((c) => c.method === "ListIntegrations").length).toBe(initialIntegrationCalls);
+
+    // Explicit integration events and navigating to Connections still refresh integrations.
+    act(() => {
+      bridge.emit({ type: "integration", summary: "integration configured: opencode" });
+    });
+    await waitFor(() =>
+      expect(bridge.calls.filter((c) => c.method === "ListIntegrations").length).toBeGreaterThan(initialIntegrationCalls),
+    );
+    const beforeConnections = bridge.calls.filter((c) => c.method === "ListIntegrations").length;
+    await user.keyboard("5");
+    await screen.findByRole("heading", { name: "Connections" });
+    await waitFor(() =>
+      expect(bridge.calls.filter((c) => c.method === "ListIntegrations").length).toBeGreaterThan(beforeConnections),
+    );
+  });
+
   it("streams redacted activity and runs doctor plus update checks", async () => {
     const user = userEvent.setup();
     const { bridge } = mount();
@@ -445,7 +476,8 @@ describe("TamuMux desktop parity", () => {
     const { bridge } = mount();
     await ready();
     await user.click(screen.getByRole("button", { name: "Copy Anthropic URL" }));
-    expect(await navigator.clipboard.readText()).toBe("http://127.0.0.1:4000");
+    await waitFor(() => expect(bridge.clipboard).toContain("http://127.0.0.1:4000"));
+    expect(bridge.calls.some((call) => call.method === "CopyAnthropicURL")).toBe(true);
     expect(bridge.calls.some((call) => call.method === "GetLocalKey")).toBe(false);
     await user.click(within(screen.getByTestId("account-acct-hosted")).getByRole("button", { name: "Record snapshot" }));
     expect(screen.getByLabelText("Budget bucket")).toHaveValue("bkt-hosted");
@@ -456,6 +488,23 @@ describe("TamuMux desktop parity", () => {
     expect(dialog).not.toHaveTextContent(/OpenAI-compatible provider/i);
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("copies connection snippets through the host and falls back when it is unavailable", async () => {
+    const user = userEvent.setup();
+    const { bridge } = mount();
+    await ready();
+    await user.keyboard("5");
+    const generic = within(screen.getByTestId("client-generic"));
+    await user.click(generic.getByRole("button", { name: "Copy snippet" }));
+    const snippet = generic.getByText(/export OPENAI_BASE_URL=/).textContent;
+    expect(bridge.calls.some((call) => call.method === "CopyText" && call.args[0] === snippet)).toBe(true);
+    expect(bridge.clipboard).toContain(snippet);
+    expect(snippet).not.toContain(bridge.state.localKey);
+
+    bridge.CopyText = async () => { throw new Error("host clipboard unavailable"); };
+    await user.click(generic.getByRole("button", { name: "Copy snippet" }));
+    expect(await navigator.clipboard.readText()).toBe(snippet);
   });
 
   it("exposes daily chart values through native range inputs and renders account and model shares", async () => {
@@ -503,6 +552,53 @@ describe("TamuMux desktop parity", () => {
     await waitFor(() => expect(claude.queryByText("Configured")).not.toBeInTheDocument());
   });
 
+  it("requests daemon-side local key sync for all automatic clients", async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    for (const client of bridge.state.integrations) {
+      client.configured = false;
+      client.plugin_installed = false;
+    }
+    mount(bridge);
+    await ready();
+    await user.keyboard("5");
+    const sync = await screen.findByRole("checkbox", { name: "Sync the local bearer key automatically" });
+    expect(sync).toBeChecked();
+    for (const [id, button] of [
+      ["opencode", "Install Plugin & Connect OpenCode"],
+      ["continue", "Configure / Connect"],
+      ["claude-code", "Set up"],
+      ["codex", "Set up"],
+      ["aider", "Set up"],
+      ["zed", "Set up"],
+    ]) {
+      const client = within(screen.getByTestId("client-" + id));
+      await user.click(client.getByRole("button", { name: "Preview diff" }));
+      const preview = await screen.findByRole("dialog");
+      expect(preview).not.toHaveTextContent(bridge.state.localKey);
+      expect(bridge.calls.filter((call) => call.method === "InstallIntegration").pop()?.args)
+        .toEqual([id, expect.objectContaining({ dry_run: true, sync_service_env: false })]);
+      await user.keyboard("{Escape}");
+
+      await user.click(client.getByRole("button", { name: button }));
+      const setup = await screen.findByRole("dialog");
+      expect(setup).not.toHaveTextContent(bridge.state.localKey);
+      expect(bridge.calls.filter((call) => call.method === "InstallIntegration").pop()?.args)
+        .toEqual([id, expect.objectContaining({ dry_run: false, sync_service_env: true })]);
+      await user.keyboard("{Escape}");
+    }
+
+    await user.click(sync);
+    await user.click(within(screen.getByTestId("client-codex")).getByRole("button", { name: "Repair" }));
+    await screen.findByRole("dialog");
+    const clientCalls = bridge.calls.filter((call) => call.method === "InstallIntegration");
+    expect(clientCalls[clientCalls.length - 1]?.args)
+      .toEqual(["codex", expect.objectContaining({ dry_run: false, sync_service_env: false })]);
+    expect(JSON.stringify(clientCalls)).not.toContain(bridge.state.localKey);
+    expect(bridge.calls.some((call) => call.method === "GetLocalKey")).toBe(false);
+    expect(within(screen.getByTestId("client-cline")).getByRole("button", { name: "Copy Local Key" })).toBeInTheDocument();
+  });
+
   it("persists both live usage preferences across incoming activity", async () => {
     const user = userEvent.setup();
     const { bridge } = mount();
@@ -543,5 +639,141 @@ describe("TamuMux desktop parity", () => {
     }
     const results = await axe.run(container, { rules: { "color-contrast": { enabled: false } } });
     expect(results.violations.map((v) => v.id)).toEqual([]);
+  });
+
+  it("asks for confirmation before menu Stop Service and only stops after confirm", async () => {
+    const user = userEvent.setup();
+    const { bridge } = mount();
+    await ready();
+    act(() => {
+      bridge.emitMenu("stop-service");
+    });
+    const dialog = await screen.findByRole("dialog", { name: "Stop service?" });
+    expect(dialog).toHaveTextContent(/Active IDE requests will drain and stop/i);
+    expect(dialog).toHaveTextContent(/desktop window stays open/i);
+    expect(bridge.calls.some((c) => c.method === "StopService")).toBe(false);
+    expect(bridge.state.running).toBe(true);
+
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog", { name: "Stop service?" })).not.toBeInTheDocument();
+    expect(bridge.calls.some((c) => c.method === "StopService")).toBe(false);
+
+    act(() => {
+      bridge.emitMenu("stop-service");
+    });
+    const confirm = await screen.findByRole("dialog", { name: "Stop service?" });
+    await user.click(within(confirm).getByRole("button", { name: "Stop service" }));
+    await waitFor(() => expect(bridge.calls.some((c) => c.method === "StopService" && c.args[0] === true)).toBe(true));
+    expect(bridge.state.running).toBe(false);
+    expect(await screen.findByText("Service stopped")).toBeInTheDocument();
+  });
+
+  it("syncs Routing inputs after SSE edits and never overwrites untouched fields on blur", async () => {
+    const user = userEvent.setup();
+    const { bridge } = mount();
+    await ready();
+    await user.keyboard("3");
+    await screen.findByRole("heading", { name: "Routing & Limits" });
+
+    const priority = screen.getByLabelText("TAMU Commercial priority");
+    const weight = screen.getByLabelText("TAMU Commercial weight");
+    const concurrency = screen.getByLabelText("TAMU Commercial concurrency");
+    const allowlist = screen.getByLabelText("TAMU Commercial allowlist");
+    const commercialBucket = () => screen.getByText("Commercial Cloud", { selector: "strong" }).closest(".setting-line") as HTMLElement;
+    const warn = within(commercialBucket()).getByLabelText("Warn at %");
+    const softCap = within(commercialBucket()).getByLabelText("Soft cap $");
+
+    expect(priority).toHaveValue(1);
+    expect(weight).toHaveValue(2);
+    expect(concurrency).toHaveValue(4);
+    expect(allowlist).toHaveValue("");
+    expect(warn).toHaveValue(80);
+    expect(softCap).toHaveValue("");
+
+    const commercial = bridge.state.accounts.find((a) => a.id === "acct-commercial")!;
+    commercial.priority = 9;
+    commercial.weight = 7;
+    commercial.max_concurrency = 3;
+    commercial.allowed_models = ["gpt-5.5"];
+    const bucket = bridge.state.buckets.find((b) => b.bucket.id === "bkt-commercial")!;
+    bucket.bucket.warn_threshold_pct = 65;
+    bucket.bucket.soft_cap_microusd = 12_000_000;
+    act(() => {
+      bridge.emit({ type: "account", summary: "cli updated routing" });
+    });
+
+    await waitFor(() => expect(screen.getByLabelText("TAMU Commercial priority")).toHaveValue(9));
+    expect(screen.getByLabelText("TAMU Commercial weight")).toHaveValue(7);
+    expect(screen.getByLabelText("TAMU Commercial concurrency")).toHaveValue(3);
+    expect(screen.getByLabelText("TAMU Commercial allowlist")).toHaveValue("gpt-5.5");
+    expect(within(commercialBucket()).getByLabelText("Warn at %")).toHaveValue(65);
+    expect(within(commercialBucket()).getByLabelText("Soft cap $")).toHaveValue("12.00");
+
+    const upsertsBefore = bridge.calls.filter((c) => c.method === "UpsertAccount" || c.method === "UpsertBucket").length;
+    await user.click(screen.getByLabelText("TAMU Commercial priority"));
+    await user.tab();
+    await user.click(within(commercialBucket()).getByLabelText("Warn at %"));
+    await user.tab();
+    await waitFor(() =>
+      expect(bridge.calls.filter((c) => c.method === "UpsertAccount" || c.method === "UpsertBucket").length).toBe(upsertsBefore),
+    );
+    expect(bridge.state.accounts.find((a) => a.id === "acct-commercial")?.priority).toBe(9);
+    expect(bridge.state.buckets.find((b) => b.bucket.id === "bkt-commercial")?.bucket.warn_threshold_pct).toBe(65);
+
+    await user.clear(screen.getByLabelText("TAMU Commercial priority"));
+    await user.type(screen.getByLabelText("TAMU Commercial priority"), "4");
+    await user.tab();
+    await waitFor(() =>
+      expect(bridge.calls.some((c) => c.method === "UpsertAccount" && (c.args[0] as { priority?: number }).priority === 4)).toBe(true),
+    );
+  });
+
+  it("toasts rotate success only when clipboard copy succeeds", async () => {
+    const user = userEvent.setup();
+    const { bridge } = mount();
+    await ready();
+    await user.keyboard("2");
+    await screen.findByTestId("local-gateway-key");
+
+    await user.click(screen.getByRole("button", { name: "Rotate Local Key" }));
+    await user.click(within(await screen.findByRole("dialog", { name: "Rotate local gateway key?" })).getByRole("button", { name: "Rotate key" }));
+    expect(await screen.findByText(/Local key rotated and copied .* Update connected IDE clients/)).toBeInTheDocument();
+
+    bridge.RotateLocalKey = async (confirm) => {
+      if (!confirm) throw new Error("rotating the local key requires explicit confirmation");
+      return { copied: false, masked: "tmx_local_••••••••fail" };
+    };
+    await user.click(screen.getByRole("button", { name: "Rotate Local Key" }));
+    await user.click(within(await screen.findByRole("dialog", { name: "Rotate local gateway key?" })).getByRole("button", { name: "Rotate key" }));
+    expect(await screen.findByText("Local key rotated (tmx_local_••••••••fail), but clipboard copy failed. Use Copy Local Key to copy it.")).toBeInTheDocument();
+    expect(screen.queryByText(/rotated and copied \(tmx_local_••••••••fail\)/)).not.toBeInTheDocument();
+  });
+
+  it("toasts update diagnostics from the menu instead of claiming the app is up to date", async () => {
+    const { bridge } = mount();
+    await ready();
+    bridge.state.updateAvailable = false;
+    act(() => {
+      bridge.emitMenu("check-updates");
+    });
+    expect(await screen.findByRole("heading", { name: "Activity & Settings" })).toBeInTheDocument();
+    expect(await screen.findByText(/Update trust not configured in this development build/)).toBeInTheDocument();
+    expect(screen.queryByText("You are up to date")).not.toBeInTheDocument();
+
+    bridge.CheckUpdate = async () => ({
+      current_version: "2.0.0-dev",
+      latest_version: "2.0.0-dev",
+      update_available: false,
+      trust_configured: true,
+      repo_configured: true,
+      package_manager: "standalone",
+      managed_externally: false,
+      checked_at: new Date().toISOString(),
+      can_rollback: false,
+    });
+    act(() => {
+      bridge.emitMenu("check-updates");
+    });
+    expect(await screen.findByText("You are up to date")).toBeInTheDocument();
   });
 });

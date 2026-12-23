@@ -271,3 +271,63 @@ func TestTerminalEventDoesNotRequireUpstreamClose(t *testing.T) {
 		wr.Close()
 	}
 }
+
+func TestNonStreamAcceptsArrayContentAndObjectArguments(t *testing.T) {
+	f := setup(t, mocktamu.Options{})
+	body := `{"id":"chatcmpl_obj","choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":[{"type":"text","text":"Checking "}],"tool_calls":[{"id":"c1","type":"function","function":{"name":"get_weather","arguments":{"city":"College Station"}}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body)
+	}))
+	defer up.Close()
+	f.accounts[0].BaseURL = up.URL
+
+	w := f.do("POST", chatPath, prompt)
+	if w.Code != 200 {
+		t.Fatalf("chat expected 200, got %d %s", w.Code, w.Body.String())
+	}
+	if len(f.outcomes) != 1 || f.outcomes[0].Status != api.AttemptCompleted {
+		t.Fatalf("unexpected outcomes: %+v", f.outcomes)
+	}
+
+	w = f.do("POST", anthPath, anthPrompt)
+	if w.Code != 200 {
+		t.Fatalf("anthropic expected 200, got %d %s", w.Code, w.Body.String())
+	}
+	var msg struct {
+		Content []struct {
+			Type  string         `json:"type"`
+			Text  string         `json:"text"`
+			Input map[string]any `json:"input"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &msg); err != nil || len(msg.Content) != 2 || msg.Content[0].Text != "Checking " || msg.Content[1].Input["city"] != "College Station" {
+		t.Fatalf("unexpected anthropic translation: %s err=%v", w.Body.String(), err)
+	}
+}
+
+func TestOpenAIStreamCleanEOFWithFinishReasonCompletes(t *testing.T) {
+	f := setup(t, mocktamu.Options{})
+	stream := strings.Join([]string{
+		`data: {"id":"chatcmpl_eof","choices":[{"index":0,"delta":{"content":"Howdy"}}]}`,
+		`data: {"id":"chatcmpl_eof","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2}}`,
+		``,
+	}, "\n\n")
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, stream)
+	}))
+	defer up.Close()
+	f.accounts[0].BaseURL = up.URL
+
+	resp := startStream(t, f)
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil || !strings.Contains(string(data), "Howdy") {
+		t.Fatalf("err=%v data=%s", err, string(data))
+	}
+	out := settled(t, f)
+	if out.Status != api.AttemptCompleted || out.TokenProvenance != api.TokenMeasured {
+		t.Fatalf("unexpected outcome: %+v", out)
+	}
+}

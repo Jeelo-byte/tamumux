@@ -584,6 +584,14 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
       clipboard.push(url);
       return url;
     },
+    CopyAnthropicURL: async () => {
+      const url = `http://127.0.0.1:${state.settings.inference_port}`;
+      clipboard.push(url);
+      return url;
+    },
+    CopyText: async (text) => {
+      clipboard.push(text);
+    },
     RunDoctor: () =>
       needRunning(() => ({
         ok: true,

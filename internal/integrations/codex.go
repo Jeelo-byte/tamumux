@@ -27,11 +27,10 @@ func codexFields(port int) []struct{ key, value string } {
 		{"name", "TamuMux"},
 		{"base_url", inferenceURL(port)},
 		{"wire_api", "responses"},
-		{"env_key", LocalKeyEnv},
 	}
 }
 
-func editCodex(source string, owned *ownership, port int, model string, remove bool) (string, []string, error) {
+func editCodex(source string, owned *ownership, port int, model, localKey string, remove bool) (string, []string, error) {
 	doc, err := parseTOML(source)
 	if err != nil {
 		return "", nil, err
@@ -41,7 +40,7 @@ func editCodex(source string, owned *ownership, port int, model string, remove b
 	if providerErr != nil && !remove {
 		return "", nil, providerErr
 	}
-	edit := func(path []string, value string) error {
+	edit := func(path []string, value *string) error {
 		var warning string
 		source, warning, err = doc.editValue(path, value, owned, remove)
 		if err != nil {
@@ -55,8 +54,37 @@ func editCodex(source string, owned *ownership, port int, model string, remove b
 	}
 	if providerErr == nil {
 		for _, field := range codexFields(port) {
-			if err := edit(append(slices.Clone(codexProvider), field.key), field.value); err != nil {
+			if err := edit(append(slices.Clone(codexProvider), field.key), &field.value); err != nil {
 				return "", nil, err
+			}
+		}
+		env := append(slices.Clone(codexProvider), "env_key")
+		bearer := append(slices.Clone(codexProvider), "experimental_bearer_token")
+		switch {
+		case remove || localKey != "":
+			if err := edit(env, nil); err != nil {
+				return "", nil, err
+			}
+			if err := edit(bearer, &localKey); err != nil {
+				return "", nil, err
+			}
+		default:
+			// A repair with key sync disabled can keep a bearer already configured.
+			key, exists := doc.value(bearer)
+			if strings.TrimSpace(key) == "" {
+				if exists {
+					if err := edit(bearer, nil); err != nil {
+						return "", nil, err
+					}
+				}
+				envName := LocalKeyEnv
+				if err := edit(env, &envName); err != nil {
+					return "", nil, err
+				}
+			} else if _, hasEnv := doc.value(env); hasEnv {
+				if err := edit(env, nil); err != nil {
+					return "", nil, err
+				}
 			}
 		}
 	} else {
@@ -66,11 +94,12 @@ func editCodex(source string, owned *ownership, port int, model string, remove b
 		// Preserve the model if the user has switched providers since setup.
 		provider, present := doc.value([]string{"model_provider"})
 		if !remove || !present || provider == "tamumux" {
-			if err := edit([]string{"model"}, model); err != nil {
+			if err := edit([]string{"model"}, &model); err != nil {
 				return "", nil, err
 			}
 		}
-		if err := edit([]string{"model_provider"}, "tamumux"); err != nil {
+		providerName := "tamumux"
+		if err := edit([]string{"model_provider"}, &providerName); err != nil {
 			return "", nil, err
 		}
 	}
@@ -88,7 +117,8 @@ func codexConfigured(source string) (bool, error) {
 	base, _ := doc.value([]string{"model_providers", "tamumux", "base_url"})
 	wire, _ := doc.value([]string{"model_providers", "tamumux", "wire_api"})
 	env, _ := doc.value([]string{"model_providers", "tamumux", "env_key"})
-	return localBase(base, "/v1") && wire == "responses" && env == LocalKeyEnv, nil
+	bearer, _ := doc.value([]string{"model_providers", "tamumux", "experimental_bearer_token"})
+	return localBase(base, "/v1") && wire == "responses" && (env == LocalKeyEnv || strings.TrimSpace(bearer) != ""), nil
 }
 
 func (d tomlDocument) checkCodexProvider() error {
@@ -113,7 +143,7 @@ func (d tomlDocument) value(path []string) (string, bool) {
 	return "", false
 }
 
-func (d tomlDocument) editValue(path []string, value string, owned *ownership, remove bool) (string, string, error) {
+func (d tomlDocument) editValue(path []string, value *string, owned *ownership, remove bool) (string, string, error) {
 	key := strings.Join(path, ".")
 	var target *tomlStatement
 	for i := range d.statements {
@@ -139,12 +169,16 @@ func (d tomlDocument) editValue(path []string, value string, owned *ownership, r
 			return d.source, preservedSetting(key), nil
 		case !ok:
 			return "", "", errors.New("Codex setting " + key + " must be a single-line string")
-		case !remove && decoded == value:
+		case !remove && value != nil && decoded == *value:
 			return d.source, "", nil
 		}
 	}
-	nextValue := tomlQuote(value)
-	next, changed, preserved := planValue(owned.Settings, key, current, &nextValue, remove)
+	var desired *string
+	if value != nil {
+		quoted := tomlQuote(*value)
+		desired = &quoted
+	}
+	next, changed, preserved := planValue(owned.Settings, key, current, desired, remove)
 	if preserved {
 		return d.source, preservedSetting(key), nil
 	}

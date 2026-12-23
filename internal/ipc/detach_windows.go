@@ -8,11 +8,13 @@ import (
 )
 
 func detachProcess(cmd *exec.Cmd) {
-	const detachedProcess = 0x00000008
+	// Use CREATE_NO_WINDOW without DETACHED_PROCESS: Win32 ignores CREATE_NO_WINDOW
+	// when combined with DETACHED_PROCESS, which leaves child processes with no
+	// hidden console and causes visible console windows to flash on Windows.
 	const createNewProcessGroup = 0x00000200
 	const createNoWindow = 0x08000000
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: detachedProcess | createNewProcessGroup | createNoWindow,
+		CreationFlags: createNewProcessGroup | createNoWindow,
 		HideWindow:    true,
 	}
 }

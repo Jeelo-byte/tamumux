@@ -2,6 +2,32 @@
 
 All notable changes to TamuMux are documented in this file.
 
+## [2.2.2] - 2026-12-23
+
+### Added
+- **Automatic Reference Model Pricing Catalog**: Built-in 55-model reference pricing catalog (`internal/accounting/catalog.go`) covering OpenAI, Anthropic, Google Gemini, and open-weights/TAMUS-hosted model families with TAMU prefix and version normalization (`protected.*`, `tamus.*`, dated tags). Enables automatic per-request USD spend estimation out of the box while keeping manual price overrides authoritative and unrecognized models honestly marked `unknown`.
+- **Copy-Paste Install Commands & Homebrew Tap**: Added copy-paste WinGet, PowerShell, Homebrew (`Casks/tamumux.rb`), Debian/Ubuntu `apt`, and AppImage install commands to the top of `README.md` and the landing page (`site/`).
+- **Project Bug Tracker & Roadmap**: Added `BUG_TRACKER.md` and `ROADMAP.md` tracking verified audit items and distribution milestones.
+
+### Fixed
+- **Eliminated Flashing Windows Console Windows**: Fixed `CREATE_NO_WINDOW` (removing conflicting `DETACHED_PROCESS`) across `tamumuxd` launch, OpenCode detection probes, and updater commands; added a 60-second OpenCode probe cache; stopped polling `ListIntegrations()` on routine prompt SSE events; built the Inno Setup daemon with `-H=windowsgui` (while preserving console output in the portable ZIP); and hid post-install `tamumux.exe init`.
+- **True One-Click Auth Sync for All 6 Native IDE Integrations**:
+  - **Codex CLI**: Syncs `experimental_bearer_token` directly in `[model_providers.tamumux]` (omitting conflicting `env_key`) to eliminate `401 Unauthorized` errors, and selects a `SupportsResponses`-capable default model.
+  - **Claude Code**: Syncs `env.ANTHROPIC_AUTH_TOKEN` alongside `env.ANTHROPIC_BASE_URL` in `~/.claude/settings.json` (`0600`, cleanly restored on Disconnect, redacted in diffs).
+  - **OpenCode**: Imports and activates the local bearer key directly in OpenCode's standalone auth DB (`opencode auth import --standalone` + `auth switch`) alongside `auth.json`, `service.json`, and Windows `HKCU\Environment`—fixing standalone OpenCode and T3 Code + OpenCode `401` errors; ported `opencode-tamumux` to V2 plugin hooks, propagated live gateway port `TAMUMUX_GATEWAY_ORIGIN`, fixed Linux AppImage plugin discovery, and fixed Windows `(x86)` / `.cmd` read-only filter matching.
+  - **Continue**: Automatically writes and cleans up `TAMUMUX_LOCAL_API_KEY` in `~/.continue/.env` (`0600`).
+  - **Aider**: Writes `openai-api-key` in `~/.aider.conf.yml` (`0600`, cleanly restored on Disconnect).
+  - **Zed**: Upgraded `available_models` to `max_tokens: 128000` with `capabilities.tools = true`, and synced `TAMUMUX_API_KEY` into Windows `HKCU\Environment`.
+- **Gateway Anthropic & OpenAI Streaming Resilience**: Fixed sequential Anthropic SSE framing for parallel `tool_calls`, decoded array `content`/`delta.content` and object `arguments` without false 502s, handled clean EOF without `[DONE]` after `finish_reason`, rejected unsupported Anthropic block types (such as PDF `document`) with HTTP 400 instead of silently stripping them, and added `OPTIONS` CORS preflight plus Claude Code `POST /v1/messages/count_tokens`.
+- **Self-Updater Apply & Rollback Lifecycle**: Configured `RestartCmd` and `HealthCheckCmd`, returned `RestartPending` and cleanly shut down `tamumuxd` after detached helper handoff for both apply and rollback so locked Windows binaries and SQLite are swapped/restored safely, and resumed the router on pre-handoff errors.
+- **Live Settings, Autostart, Packaging & Desktop UI**: Rebound `inference_port` and updated `AllowedOrigins`/timeouts live on settings save; ran `systemctl --user daemon-reload && enable/disable --now` on Linux autostart and surfaced errors; unified Windows HKCU Run value to `TamuMuxDaemon`; added GTK/WebKit runtime dependencies to desktop `.deb` packages; switched Overview/Connections copy buttons to Wails host clipboard; added confirmation to native menu **Stop Service…**; made Routing inputs controlled and SSE-synced; surfaced clipboard failures on key rotation and diagnostics on update checks; and tied Codex session pin retention to `max(7, log_retention_days)` with touch-on-use.
+
+## [2.2.1] - 2026-12-23
+
+### Fixed
+- Defaulted Quick Add API Key in Desktop GUI and TUI to configure both Commercial Cloud (`$20/day`) and TAMUS Hosted (`$100/day`) buckets automatically with one TAMU key, with clearer bucket model-filtering guidance.
+- Improved cross-platform OpenCode, Claude Code, Codex, Zed, and Aider binary and config detection on Windows, macOS, and Linux.
+
 ## [2.2.0] - 2026-12-22
 
 ### Added

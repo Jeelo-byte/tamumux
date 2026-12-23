@@ -512,8 +512,12 @@ func (a *App) RotateLocalKey(confirm bool) (LocalKeyResult, error) {
 		return LocalKeyResult{}, classifyErr(err)
 	}
 	res := LocalKeyResult{Masked: maskKey(key)}
-	if a.ctx != nil && wailsruntime.ClipboardSetText(a.ctx, key) == nil {
-		res.Copied = true
+	// Rotation already succeeded in the vault. Clipboard failure must not look
+	// like a failed rotate; Copied stays false so the UI can warn and retry copy.
+	if a.ctx != nil {
+		if err := wailsruntime.ClipboardSetText(a.ctx, key); err == nil {
+			res.Copied = true
+		}
 	}
 	return res, nil
 }
@@ -552,6 +556,14 @@ func (a *App) CopyAnthropicURL() (string, error) {
 		}
 	}
 	return url, nil
+}
+
+// CopyText writes a frontend snippet to the host clipboard.
+func (a *App) CopyText(text string) error {
+	if a.ctx == nil {
+		return errors.New("desktop clipboard unavailable")
+	}
+	return wailsruntime.ClipboardSetText(a.ctx, text)
 }
 
 func (a *App) RunDoctor() (api.DoctorReport, error) {

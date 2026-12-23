@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -49,6 +50,8 @@ type Daemon struct {
 	controlSrv   *http.Server
 	inferenceLn  net.Listener
 	inferenceSrv *http.Server
+	helperPath   string
+	installDir   string
 	startedAt    time.Time
 	shutdownOnce sync.Once
 	shutdownCh   chan struct{}
@@ -197,16 +200,23 @@ func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
 	if updateRepo == "" {
 		updateRepo = version.UpdateRepo
 	}
+	parentPID := 0
+	if helperPath != "" {
+		parentPID = os.Getpid()
+	}
+	restartCmd, healthCmd := daemonLifecycleCommands(paths.Profile, installDir, helperPath, gwSettings.InferencePort)
 	upd, err := updater.New(updater.Options{
-		Paths:        paths,
-		UpdateRepo:   updateRepo,
-		PublicKeyHex: opts.UpdatePublicKey,
-		ManifestURL:  opts.UpdateManifestURL,
-		InstallDir:   installDir,
-		HelperPath:   helperPath,
-		ParentPID:    os.Getpid(),
-		Drain:        eng.Drain,
-		Resume:       eng.Resume,
+		Paths:          paths,
+		UpdateRepo:     updateRepo,
+		PublicKeyHex:   opts.UpdatePublicKey,
+		ManifestURL:    opts.UpdateManifestURL,
+		InstallDir:     installDir,
+		HelperPath:     helperPath,
+		ParentPID:      parentPID,
+		RestartCmd:     restartCmd,
+		HealthCheckCmd: healthCmd,
+		Drain:          eng.Drain,
+		Resume:         eng.Resume,
 	})
 	if err != nil {
 		_ = ctrlLn.Close()
@@ -226,6 +236,8 @@ func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
 		lock:         lock,
 		controlLn:    ctrlLn,
 		inferenceLn:  infLn,
+		helperPath:   helperPath,
+		installDir:   installDir,
 		startedAt:    time.Now().UTC(),
 		shutdownCh:   make(chan struct{}),
 	}
@@ -296,7 +308,7 @@ func (d *Daemon) retentionLoop() {
 			days, maxRows := d.settings.LogRetentionDays, d.settings.LogMaxRows
 			d.mu.RUnlock()
 			_, _ = d.store.PruneAudit(days, maxRows)
-			_, _ = d.store.PruneSessionPins(time.Now().Add(-7 * 24 * time.Hour))
+			_, _ = d.store.PruneSessionPins(time.Now().Add(-sessionPinRetention(days)))
 		}
 	}
 }
@@ -308,16 +320,26 @@ func (d *Daemon) Wait() {
 func (d *Daemon) Paths() config.Paths { return d.paths }
 
 func (d *Daemon) InferenceAddr() string {
-	return d.inferenceLn.Addr().String()
+	d.mu.RLock()
+	ln := d.inferenceLn
+	d.mu.RUnlock()
+	if ln == nil {
+		return ""
+	}
+	return ln.Addr().String()
 }
 
 func (d *Daemon) InferencePort() int {
-	if tcp, ok := d.inferenceLn.Addr().(*net.TCPAddr); ok {
-		return tcp.Port
-	}
 	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return d.settings.InferencePort
+	ln := d.inferenceLn
+	fallback := d.settings.InferencePort
+	d.mu.RUnlock()
+	if ln != nil {
+		if tcp, ok := ln.Addr().(*net.TCPAddr); ok {
+			return tcp.Port
+		}
+	}
+	return fallback
 }
 
 func (d *Daemon) Shutdown(ctx context.Context, drain bool) error {
@@ -331,8 +353,11 @@ func (d *Daemon) Shutdown(ctx context.Context, drain bool) error {
 		}
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if d.inferenceSrv != nil {
-			_ = d.inferenceSrv.Shutdown(shutCtx)
+		d.mu.RLock()
+		inferenceSrv := d.inferenceSrv
+		d.mu.RUnlock()
+		if inferenceSrv != nil {
+			_ = inferenceSrv.Shutdown(shutCtx)
 		}
 		if d.controlSrv != nil {
 			_ = d.controlSrv.Shutdown(shutCtx)
@@ -464,4 +489,77 @@ func (d *Daemon) applyAutostart(enabled bool) error {
 
 func newCredentialID() string {
 	return "cred_" + uuid.NewString()[:8]
+}
+
+func sessionPinRetention(logRetentionDays int) time.Duration {
+	days := logRetentionDays
+	if days < 7 {
+		days = 7
+	}
+	return time.Duration(days) * 24 * time.Hour
+}
+
+func daemonLifecycleCommands(profile, installDir, helperPath string, inferencePort int) (restart, health []string) {
+	if exe, err := os.Executable(); err == nil {
+		restart = []string{exe, "--profile", profile}
+	}
+	cliName := "tamumux"
+	if runtime.GOOS == "windows" {
+		cliName += ".exe"
+	}
+	if installDir != "" {
+		cand := filepath.Join(installDir, cliName)
+		if _, err := os.Stat(cand); err == nil {
+			return restart, []string{cand, "--profile", profile, "status", "--json"}
+		}
+	}
+	if p, err := exec.LookPath(cliName); err == nil {
+		return restart, []string{p, "--profile", profile, "status", "--json"}
+	}
+	if helperPath != "" && inferencePort > 0 {
+		return restart, []string{helperPath, "--health-check", "--health-url", fmt.Sprintf("http://127.0.0.1:%d/healthz", inferencePort)}
+	}
+	return restart, nil
+}
+
+func (d *Daemon) refreshUpdaterLifecycle() {
+	if d.updater == nil {
+		return
+	}
+	restart, health := daemonLifecycleCommands(d.paths.Profile, d.installDir, d.helperPath, d.InferencePort())
+	d.updater.SetLifecycleCommands(restart, health)
+}
+
+func (d *Daemon) activateInference(ln net.Listener) {
+	srv := &http.Server{
+		Handler:           d.gateway.Handler(),
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+	d.mu.Lock()
+	oldSrv := d.inferenceSrv
+	d.inferenceLn = ln
+	d.inferenceSrv = srv
+	d.mu.Unlock()
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			_ = d.store.AppendAudit(api.AuditEvent{
+				Level:           "error",
+				Category:        "gateway",
+				ReasonCode:      "inference_serve_error",
+				MessageRedacted: api.RedactSecrets(err.Error()),
+			})
+		}
+	}()
+	if oldSrv != nil {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = oldSrv.Shutdown(shutCtx)
+		cancel()
+	}
+}
+
+func (d *Daemon) scheduleRestart() {
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		_ = d.Shutdown(context.Background(), true)
+	}()
 }

@@ -108,7 +108,12 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request, id, client str
 	if anthropic {
 		raw, err = anthropicToChat(raw)
 		if err != nil {
-			writeProblem(w, r, 400, "invalid_request", "Supply a JSON object with a valid model and request fields.")
+			msg := "Supply a JSON object with a valid model and request fields."
+			var bad anthropicBadRequestError
+			if errors.As(err, &bad) {
+				msg = bad.msg
+			}
+			writeProblem(w, r, 400, "invalid_request", msg)
 			return
 		}
 	}
@@ -301,6 +306,9 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, res *Reservati
 	out.ReasonCode = "completed"
 	if out.TokenProvenance != api.TokenPartial {
 		price, _ := s.opts.Store.FindEffectivePriceForBucket(res.ResolvedModel, res.Bucket.BucketKey, res.StartedAt)
+		if price == nil {
+			price = accounting.LookupDefaultPrice(res.ResolvedModel, res.Bucket.BucketKey)
+		}
 		out.CostMicroUSD, out.CostProvenance = s.opts.Accounting.ComputeCost(out.InputTokens, out.OutputTokens, out.CachedTokens, out.ReasoningTokens, price)
 	}
 	if responses {

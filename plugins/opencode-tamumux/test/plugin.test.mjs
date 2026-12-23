@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import {
+import plugin, {
   checkGatewayHealth,
   formatStatusSummary,
   isAdminCommandBlocked,
@@ -45,6 +45,8 @@ test("admin command guard allows only standalone read-only TamuMux invocations",
     "tamumux models refresh", "tamumux usage export", "tamumux opencode status --verify",
     "tamumux --profile test keys local-copy", "./tamumux keys local-copy",
     '"C:\\Program Files\\TamuMux\\tamumux.exe" keys local-copy',
+    '"C:\\Program Files (x86)\\TamuMux\\tamumux.exe" start',
+    "tamumux.cmd start",
     "tamumux status && tamumux keys local-copy", "tamumux status | cat",
     "tamumux status > output.json", "env tamumux status", "tamumux unknown",
   ]) {
@@ -55,10 +57,31 @@ test("admin command guard allows only standalone read-only TamuMux invocations",
     "tamumux usage --json", "tamumux usage show --range=month", 'tamumux events list --search "client ready"',
     "tamumux limits show", "tamumux routes show", "tamumux accounts list", "tamumux keys list",
     "tamumux opencode status", '"C:\\Program Files\\TamuMux\\tamumux.exe" --profile test status',
+    '"C:\\Program Files (x86)\\TamuMux\\tamumux.exe" status',
+    "tamumux.cmd status", "tamumux.bat status", "tamumux.ps1 status",
     "git status", "npm test --workspace opencode-tamumux",
   ]) {
     assert.equal(isAdminCommandBlocked(command), false, command);
   }
+});
+
+test("OpenCode V2 setup registers the shell policy for both event payloads", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response("{}"));
+  const hooks = new Map();
+  const setupResult = await plugin.setup({
+    options: { gatewayOrigin: "http://127.0.0.1:48121" },
+    tool: { hook: async (name, callback) => hooks.set(name, callback) },
+  });
+  assert.equal(setupResult, undefined);
+  assert.equal(fetch.mock.calls[0].arguments[0], "http://127.0.0.1:48121/healthz");
+  const before = hooks.get("execute.before");
+  assert.equal(typeof before, "function");
+  for (const field of ["input", "args"]) {
+    assert.throws(() => before({ tool: "shell", [field]: { command: "tamumux start" } }), /TamuMux policy/);
+    assert.doesNotThrow(() => before({ tool: "shell", [field]: { command: "tamumux.cmd status" } }));
+  }
+  assert.doesNotThrow(() => before({ tool: "read", input: { command: "tamumux start" } }));
+  assert.equal(typeof (await plugin.setup({}))["tool.execute.before"], "function");
 });
 
 test("shell hook enforces the read-only TamuMux command policy", async () => {

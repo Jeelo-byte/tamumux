@@ -72,13 +72,13 @@ Name: "{group}\Uninstall TamuMux"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\TamuMux"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "TamuMux"; ValueData: """{app}\{#MyAppDaemonName}"""; Flags: uninsdeletevalue; Tasks: startatlogin
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "TamuMuxDaemon"; ValueData: """{app}\{#MyAppDaemonName}"" --profile ""default"""; Flags: uninsdeletevalue; Tasks: startatlogin
 Root: HKCU; Subkey: "Software\TamuMux"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\TamuMux"; ValueType: string; ValueName: "PackageManager"; ValueData: "inno"; Flags: uninsdeletekey
 
 [Run]
-Filename: "{app}\{#MyAppCLIName}"; Parameters: "init"; Description: "Launch guided setup"; Flags: postinstall nowait skipifsilent
-Filename: "{app}\{#MyAppExeName}"; Description: "Open TamuMux"; Flags: postinstall nowait skipifsilent unchecked
+Filename: "{app}\{#MyAppCLIName}"; Parameters: "init"; Flags: runhidden
+Filename: "{app}\{#MyAppExeName}"; Description: "Open TamuMux"; Flags: postinstall nowait skipifsilent
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\plugins\opencode-tamumux"
@@ -151,10 +151,17 @@ begin
     RegWriteStringValue(HKEY_CURRENT_USER, EnvironmentKey, 'Path', Rebuilt);
 end;
 
+procedure DeleteLegacyRunValue;
+begin
+  { Older installers registered the daemon under TamuMux; in-app autostart uses TamuMuxDaemon. }
+  RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'TamuMux');
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
+    DeleteLegacyRunValue;
     if WizardIsTaskSelected('addtopath') then
     begin
       if EnvAddPath(ExpandConstant('{app}')) then
@@ -183,6 +190,8 @@ var
 begin
   if CurUninstallStep = usUninstall then
   begin
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'TamuMux');
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'TamuMuxDaemon');
     AddedToPath := '';
     if RegQueryStringValue(HKEY_CURRENT_USER, 'Software\TamuMux', 'AddedToPath', AddedToPath) then
     begin

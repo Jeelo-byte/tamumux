@@ -231,8 +231,8 @@ func TestHardCapCannotBeBypassed(t *testing.T) {
 	}
 	_, err = st.UpsertAccount(api.Account{ID: "a", Name: "a", OwnerID: store.DefaultOwnerID, BudgetBucketID: store.DefaultCommercialBucketID, ProviderType: api.ProviderTAMU,
 		BaseURL: upstream.URL(), UpstreamPrefix: "/openai", Enabled: true, SupportsStreaming: true, SupportsTools: true,
-		AllowedModels: []string{"mock-commercial", "protected.gpt-4.1"},
-		ModelAliases:  map[string]string{"cheap": "mock-commercial", "free": "protected.gpt-4.1"}})
+		AllowedModels: []string{"mock-commercial", "protected.unpriced-model"},
+		ModelAliases:  map[string]string{"cheap": "mock-commercial", "free": "protected.unpriced-model"}})
 	check(err)
 	_, err = st.UpsertCredential(api.Credential{ID: "a", AccountID: "a", Alias: "a", Enabled: true, HasSecret: true, VaultRef: "cred_a"})
 	check(err)

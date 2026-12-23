@@ -20,19 +20,17 @@ func ApplyPlan(ctx context.Context, plan UpdatePlan) error {
 		_ = rollbackPlan(plan)
 		return fmt.Errorf("swap binaries: %w", err)
 	}
+	restarted := false
 	if len(plan.RestartCmd) > 0 {
-		if err := runCmd(ctx, plan.RestartCmd, 15*time.Second); err != nil {
+		if err := startRestart(plan.RestartCmd); err != nil {
 			_ = rollbackPlan(plan)
 			_ = restartAfterRollback(ctx, plan)
 			return fmt.Errorf("restart after update: %w", err)
 		}
+		restarted = true
 	}
 	if len(plan.HealthCheckCmd) > 0 {
-		timeout := time.Duration(plan.HealthTimeoutSec) * time.Second
-		if timeout <= 0 {
-			timeout = defaultHealthSec * time.Second
-		}
-		if err := runCmd(ctx, plan.HealthCheckCmd, timeout); err != nil {
+		if err := checkHealth(ctx, plan, restarted); err != nil {
 			_ = rollbackPlan(plan)
 			_ = restartAfterRollback(ctx, plan)
 			return fmt.Errorf("health-check failed, rolled back: %w", err)
@@ -41,9 +39,44 @@ func ApplyPlan(ctx context.Context, plan UpdatePlan) error {
 	return nil
 }
 
-// RollbackPlan restores binaries, database, and config from a backup directory.
+// RollbackPlan waits for the parent process when requested, restores the
+// snapshot, restarts the daemon, and health-checks. Direct --rollback CLI
+// invocations with ParentPID 0 skip the wait for offline recovery.
 func RollbackPlan(plan UpdatePlan) error {
-	return rollbackPlan(plan)
+	return ExecuteRollback(context.Background(), plan)
+}
+
+// ExecuteRollback restores a snapshot after the live daemon has exited.
+func ExecuteRollback(ctx context.Context, plan UpdatePlan) error {
+	timeout := time.Duration(plan.WaitParentTimeoutSec) * time.Second
+	if err := waitForPID(plan.ParentPID, timeout); err != nil {
+		return err
+	}
+	if !plan.ConfirmDataLoss && plan.DatabaseFile != "" && plan.BackupDir != "" {
+		newer, err := databaseHasNewerRecords(plan.DatabaseFile, filepath.Join(plan.BackupDir, "tamumux.db"))
+		if err != nil {
+			return fmt.Errorf("compare database to backup: %w", err)
+		}
+		if newer {
+			return ErrDataLossUnconfirmed
+		}
+	}
+	if err := rollbackPlan(plan); err != nil {
+		return err
+	}
+	restarted := false
+	if len(plan.RestartCmd) > 0 {
+		if err := startRestart(plan.RestartCmd); err != nil {
+			return fmt.Errorf("restart after rollback: %w", err)
+		}
+		restarted = true
+	}
+	if len(plan.HealthCheckCmd) > 0 {
+		if err := checkHealth(ctx, plan, restarted); err != nil {
+			return fmt.Errorf("health-check after rollback: %w", err)
+		}
+	}
+	return nil
 }
 
 func rollbackPlan(plan UpdatePlan) error {
@@ -53,11 +86,50 @@ func rollbackPlan(plan UpdatePlan) error {
 	return restoreSnapshot(plan.BackupDir, plan.DatabaseFile, plan.ConfigFile, plan.InstallDir)
 }
 
-func restartAfterRollback(ctx context.Context, plan UpdatePlan) error {
+func restartAfterRollback(_ context.Context, plan UpdatePlan) error {
 	if len(plan.RestartCmd) == 0 {
 		return nil
 	}
-	return runCmd(ctx, plan.RestartCmd, 15*time.Second)
+	return startRestart(plan.RestartCmd)
+}
+
+func startRestart(args []string) error {
+	if len(args) == 0 {
+		return nil
+	}
+	return spawnDetached(args[0], args[1:]...)
+}
+
+func checkHealth(ctx context.Context, plan UpdatePlan, poll bool) error {
+	timeout := time.Duration(plan.HealthTimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = defaultHealthSec * time.Second
+	}
+	if !poll {
+		return runCmd(ctx, plan.HealthCheckCmd, timeout)
+	}
+	deadline := time.Now().Add(timeout)
+	var last error
+	for {
+		attempt := 5 * time.Second
+		if remain := time.Until(deadline); remain < attempt {
+			attempt = remain
+		}
+		if attempt <= 0 {
+			if last == nil {
+				last = fmt.Errorf("health-check timed out")
+			}
+			return last
+		}
+		last = runCmd(ctx, plan.HealthCheckCmd, attempt)
+		if last == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return last
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
 
 func swapBinaries(plan UpdatePlan) error {
@@ -144,6 +216,7 @@ func runCmd(ctx context.Context, args []string, timeout time.Duration) error {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, args[0], args[1:]...)
+	hideWindow(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s: %w (%s)", args[0], err, trimOut(out))

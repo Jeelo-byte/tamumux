@@ -2,6 +2,7 @@ package integrations
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"os/exec"
@@ -22,16 +23,20 @@ func describeNewClient(s *api.IntegrationStatus) {
 	switch s.ID {
 	case "claude-code":
 		s.Name, s.Detected = "Claude Code", detectBinary("claude")
-		s.Notes = "Set ANTHROPIC_AUTH_TOKEN to the local bearer key before launching Claude Code. Check for conflicting auth settings."
+		s.Notes = "Setup syncs the local bearer key to Claude Code settings."
 	case "codex":
 		s.Name, s.Detected = "Codex CLI", detectBinary("codex")
-		s.Notes = "Set TAMUMUX_LOCAL_API_KEY in the Codex environment. Choose a gateway model that supports the Responses API."
+		s.Notes = "Setup syncs the local bearer key and selects a model that supports the Responses API."
 	case "zed":
 		s.Name, s.Detected = "Zed", detectZed()
-		s.Notes = "Set TAMUMUX_API_KEY in the Zed environment or store the local bearer key in Zed's AI settings for the tamumux provider."
+		if runtime.GOOS == "windows" {
+			s.Notes = "Setup syncs the local bearer key to the Windows user environment. Reopen Zed after setup."
+		} else {
+			s.Notes = "Set TAMUMUX_API_KEY in the Zed environment or enter the local bearer key in Zed's AI settings."
+		}
 	case "aider":
 		s.Name, s.Detected = "Aider", detectBinary("aider")
-		s.Notes = "Set OPENAI_API_KEY to the local bearer key before launching Aider."
+		s.Notes = "Setup syncs the local bearer key to Aider settings."
 	case "roo-code":
 		s.Name = "Roo Code / Kilo Code"
 		s.Notes = "Configure the OpenAI Compatible provider with the local base URL and bearer key."
@@ -250,52 +255,75 @@ func keyExport(env string) string {
 	return fmt.Sprintf("export %s=\"$(tamumux keys local-copy)\"", env)
 }
 
-func newClientSetup(id, path, profile string, customPath bool, port int, model string) string {
+func newClientSetup(id, path, profile string, customPath, synced bool, port int, model string) string {
+	var snippet string
 	switch id {
 	case "claude-code", "codex", "zed", "aider":
+		if !synced {
+			snippet = Snippet(id, port, model)
+		}
+	case "continue", "opencode":
+		if synced {
+			return ""
+		}
+		return Snippet(id, port, model)
 	default:
 		return ""
 	}
-	snippet := Snippet(id, port, model)
-	if profile != "" && profile != config.DefaultProfile {
+	if !synced && profile != "" && profile != config.DefaultProfile {
 		snippet = "export TAMUMUX_PROFILE=" + shellQuote(profile) + "\n" + snippet
 	}
 	if !customPath && (profile == "" || profile == config.DefaultProfile) && os.Getenv("TAMUMUX_HOME") == "" {
 		return snippet
 	}
+	var activation string
 	switch id {
 	case "claude-code":
-		return snippet + "\nActivate this file with: claude --settings " + shellQuote(path)
+		activation = "Activate this file with: claude --settings " + shellQuote(path)
 	case "codex":
 		if filepath.Base(path) == "config.toml" {
-			return snippet + "\nActivate this config directory with:\nexport CODEX_HOME=" + shellQuote(filepath.Dir(path))
+			activation = "Activate this config directory with:\nexport CODEX_HOME=" + shellQuote(filepath.Dir(path))
+		} else {
+			activation = "Codex loads the file named config.toml in CODEX_HOME."
 		}
-		return snippet + "\nCodex loads the file named config.toml in CODEX_HOME."
 	case "zed":
 		if runtime.GOOS == "linux" && filepath.Base(filepath.Dir(path)) == "zed" && filepath.Base(path) == "settings.json" {
-			return snippet + "\nActivate this settings directory with:\nXDG_CONFIG_HOME=" + shellQuote(filepath.Dir(filepath.Dir(path))) + " zed"
+			activation = "Activate this settings directory with:\nXDG_CONFIG_HOME=" + shellQuote(filepath.Dir(filepath.Dir(path))) + " zed"
+		} else {
+			activation = "Merge this provider into the settings Zed loads."
 		}
-		return snippet + "\nMerge this provider into the settings Zed loads."
 	case "aider":
-		return snippet + "\nActivate this file with: aider --config " + shellQuote(path)
+		activation = "Activate this file with: aider --config " + shellQuote(path)
 	}
-	return snippet
+	return strings.TrimSpace(snippet + "\n" + activation)
 }
 
 func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
 }
 
-// Store values only for settings we explicitly manage. Keep prior generated
-// values so an install interrupted after writing ownership can be retried.
 type managedValue struct {
-	Original *string
-	Written  []string
+	Original      *string
+	Written       []string
+	WrittenAbsent bool     `json:",omitempty"`
+	WrittenHashes []string `json:",omitempty"`
+}
+
+func (entry managedValue) matches(current *string) bool {
+	if current == nil {
+		return entry.WrittenAbsent
+	}
+	return slices.Contains(entry.Written, *current) ||
+		(len(entry.WrittenHashes) > 0 && slices.Contains(entry.WrittenHashes, valueHash(*current)))
+}
+
+func valueHash(value string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(value)))
 }
 
 func planValue(owned map[string]managedValue, key string, current, desired *string, remove bool) (next *string, changed, preserved bool) {
 	entry, recorded := owned[key]
-	matches := current != nil && slices.Contains(entry.Written, *current)
+	matches := entry.matches(current)
 	if remove {
 		if matches {
 			return entry.Original, !sameValue(current, entry.Original), false
@@ -308,9 +336,30 @@ func planValue(owned map[string]managedValue, key string, current, desired *stri
 	if !recorded || (!matches && !sameValue(current, entry.Original)) {
 		entry = managedValue{Original: current}
 	}
-	entry.Written = addOwned(entry.Written, *desired)
+	switch {
+	case desired == nil:
+		entry.WrittenAbsent = true
+	case secretSetting(key):
+		// Keep fingerprints of generated credentials so interrupted syncs can
+		// be retried without copying the local key into ownership metadata.
+		entry.WrittenHashes = addOwned(entry.WrittenHashes, valueHash(*desired))
+	default:
+		entry.Written = addOwned(entry.Written, *desired)
+	}
 	owned[key] = entry
 	return desired, true, false
+}
+
+const zedKeyEnv = "TAMUMUX_API_KEY"
+
+func secretSetting(key string) bool {
+	switch key {
+	case "model_providers.tamumux.experimental_bearer_token", "env.ANTHROPIC_AUTH_TOKEN",
+		"openai-api-key", LocalKeyEnv, "env." + LocalKeyEnv, "tamumux", zedKeyEnv:
+		return true
+	default:
+		return false
+	}
 }
 
 func sameValue(a, b *string) bool {

@@ -1,11 +1,9 @@
 import { useEffect, useState } from "react";
 import type { Bridge } from "../lib/bridge";
-import { toError } from "../lib/bridge";
+import { copyToClipboard, toError } from "../lib/bridge";
 import { anthropicURL, formatDateTime, matchesQuery } from "../lib/format";
 import type { IntegrationStatus, ModelInfo, ServiceStatus } from "../lib/types";
 import { Badge, Empty, Modal } from "../ui";
-
-const SHELL_EXPORT_SNIPPET = 'export TAMUMUX_LOCAL_API_KEY="$(tamumux keys local-copy 2>/dev/null)"';
 
 export function ConnectionsView({
   onCopyKey,
@@ -29,7 +27,7 @@ export function ConnectionsView({
   const [preview, setPreview] = useState<{ title: string; text: string } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [openCodeModelChoice, setOpenCodeModelChoice] = useState("__all__");
-  const [syncServiceEnv, setSyncServiceEnv] = useState(true);
+  const [syncLocalKey, setSyncLocalKey] = useState(true);
   const [continueModel, setContinueModel] = useState("");
 
   const chatModels = models.filter((m) => m.supports_chat);
@@ -47,6 +45,9 @@ export function ConnectionsView({
     { name: "Localhost limitations", clients: list.filter((i) => !i.supported) },
   ];
   const inferenceURL = status?.inference_url || "http://127.0.0.1:4000/v1";
+  const manualSnippet = (id: string) => id === "generic"
+    ? `export OPENAI_BASE_URL="${inferenceURL}"\nexport OPENAI_API_KEY="$TAMUMUX_LOCAL_API_KEY"\ncurl -sS "$OPENAI_BASE_URL/models" -H "Authorization: Bearer $OPENAI_API_KEY"`
+    : `API Provider: OpenAI Compatible\nBase URL: ${inferenceURL}\nAPI Key: <local key from Copy Local Key>`;
 
   const run = async (id: string, fn: () => Promise<void>) => {
     setBusy(id);
@@ -69,7 +70,7 @@ export function ConnectionsView({
       config_path: client.config_path,
       model_id: id === "continue" ? continueModel || undefined : undefined,
       model_ids: (id === "opencode" || id === "zed") && ids.length ? ids : undefined,
-      sync_service_env: id === "opencode" && !dryRun && syncServiceEnv,
+      sync_service_env: !manual(id) && !dryRun && syncLocalKey,
     });
     if (dryRun || manual(id)) {
       setPreview({
@@ -79,15 +80,6 @@ export function ConnectionsView({
     } else {
       onToast("success", name + " setup complete");
       if (res.message) setPreview({ title: name + " setup", text: res.message });
-    }
-  };
-
-  const copyText = async (text: string, label: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      onToast("success", `${label} copied`);
-    } catch {
-      onToast("warning", `Could not copy ${label} automatically; copy from the snippet box.`);
     }
   };
 
@@ -105,6 +97,12 @@ export function ConnectionsView({
           clients.length > 0 && (
             <section className="stack" key={name}>
               <h3>{name}</h3>
+              {name === "Automatic configuration" && (
+                <label className="inline">
+                  <input type="checkbox" checked={syncLocalKey} onChange={(e) => setSyncLocalKey(e.target.checked)} />
+                  Sync the local bearer key automatically
+                </label>
+              )}
               <div className="grid clients">
                 {clients.map((i) => (
                   <article key={i.id} className="card stack client" data-testid={`client-${i.id}`}>
@@ -170,33 +168,17 @@ export function ConnectionsView({
 
                     {i.id === "opencode" ? (
                       <div className="stack" style={{ marginTop: 8, marginBottom: 8 }}>
-                        <div className="grid two">
-                          <label>
-                            Models to sync
-                            <select value={openCodeModelChoice} onChange={(e) => setOpenCodeModelChoice(e.target.value)}>
-                              <option value="__all__">All discovered models ({chatModels.length})</option>
-                              {chatModels.map((m) => (
-                                <option key={m.id} value={m.id}>
-                                  {m.id}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
-                          <label className="inline" style={{ alignSelf: "end" }}>
-                            <input
-                              type="checkbox"
-                              checked={syncServiceEnv}
-                              onChange={(e) => setSyncServiceEnv(e.target.checked)}
-                            />
-                            Sync local key to OpenCode service &amp; reload
-                          </label>
-                        </div>
-                        <div className="row">
-                          <code style={{ flex: 1, overflow: "auto" }}>{SHELL_EXPORT_SNIPPET}</code>
-                          <button type="button" onClick={() => void copyText(SHELL_EXPORT_SNIPPET, "Shell export snippet")}>
-                            Copy shell snippet
-                          </button>
-                        </div>
+                        <label>
+                          Models to sync
+                          <select value={openCodeModelChoice} onChange={(e) => setOpenCodeModelChoice(e.target.value)}>
+                            <option value="__all__">All discovered models ({chatModels.length})</option>
+                            {chatModels.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.id}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
                       </div>
                     ) : null}
 
@@ -246,12 +228,22 @@ export function ConnectionsView({
                           <button type="button" onClick={onCopyKey}>
                             Copy Local Key
                           </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const snippet = manualSnippet(i.id);
+                              try {
+                                await copyToClipboard(snippet, () => bridge.CopyText(snippet));
+                                onToast("success", "Setup snippet copied");
+                              } catch {
+                                onToast("warning", "Clipboard unavailable. Select and copy the setup snippet.");
+                              }
+                            }}
+                          >
+                            Copy snippet
+                          </button>
                         </div>
-                        {i.id === "generic" ? (
-                          <pre>{`export OPENAI_BASE_URL="${inferenceURL}"\nexport OPENAI_API_KEY="$TAMUMUX_LOCAL_API_KEY"\ncurl -sS "$OPENAI_BASE_URL/models" -H "Authorization: Bearer $OPENAI_API_KEY"`}</pre>
-                        ) : (
-                          <pre>{`API Provider: OpenAI Compatible\nBase URL: ${inferenceURL}\nAPI Key: <local key from Copy Local Key>`}</pre>
-                        )}
+                        <pre>{manualSnippet(i.id)}</pre>
                       </div>
                     ) : null}
 

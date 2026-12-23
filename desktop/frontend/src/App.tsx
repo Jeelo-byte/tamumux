@@ -56,12 +56,14 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
   const toastSeq = useRef(1);
   const themeHydrated = useRef(false);
 
+  const viewRef = useRef<ViewId>("overview");
   const [view, setView] = useState<ViewId>("overview");
   const [query, setQuery] = useState("");
   const [themePref, setThemePref] = useState("dark");
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [helpOpen, setHelpOpen] = useState(false);
   const [keyConfirm, setKeyConfirm] = useState(false);
+  const [stopServiceConfirm, setStopServiceConfirm] = useState(false);
   const [stopQuitConfirm, setStopQuitConfirm] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -70,6 +72,7 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
   const navigate = useCallback((id: ViewId, target: Destination = {}) => {
     setQuery(target.search ?? "");
     setDestination(target);
+    viewRef.current = id;
     setView(id);
     const main = document.getElementById("main");
     if (main) main.scrollTop = 0;
@@ -107,7 +110,8 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
     [bridge],
   );
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (opts?: { includeIntegrations?: boolean }) => {
+    const includeIntegrations = opts?.includeIntegrations ?? true;
     setError(null);
     try {
       const [st, conn, info, ver] = await Promise.all([
@@ -133,7 +137,7 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
         bridge.ListModels(false),
         bridge.ListRequests(50),
         bridge.ListAuditEvents(200, ""),
-        bridge.ListIntegrations(),
+        includeIntegrations ? bridge.ListIntegrations() : Promise.resolve(null),
         bridge.GetSettings(),
       ]);
       setOwners(own ?? []);
@@ -144,7 +148,9 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
       setModels(mods ?? []);
       setRequests(reqs ?? []);
       setAudit(logs ?? []);
-      setIntegrations(ints ?? []);
+      if (ints !== null) {
+        setIntegrations(ints ?? []);
+      }
       setSettings(sett);
       if (sett?.theme && !themeHydrated.current) {
         themeHydrated.current = true;
@@ -170,8 +176,19 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
   }, [refresh]);
 
   useEffect(() => {
-    const offEvent = bridge.onEvent(() => {
-      void refresh();
+    if (view === "connections" && status?.running) {
+      void bridge
+        .ListIntegrations()
+        .then((ints) => setIntegrations(ints ?? []))
+        .catch(() => undefined);
+    }
+  }, [bridge, status?.running, view]);
+
+  useEffect(() => {
+    const offEvent = bridge.onEvent((ev) => {
+      const includeIntegrations =
+        ev.type === "integration" || ev.type === "resync" || viewRef.current === "connections";
+      void refresh({ includeIntegrations });
     });
     const offConn = bridge.onConnection((st) => {
       setConnection(st);
@@ -195,13 +212,7 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
           .then(() => toast("success", "Service started"))
           .catch((e) => toast("error", toError(e).message));
       }
-      if (action === "stop-service") {
-        void bridge
-          .StopService(true)
-          .then(() => refresh())
-          .then(() => toast("warning", "Service stopped"))
-          .catch((e) => toast("error", toError(e).message));
-      }
+      if (action === "stop-service") setStopServiceConfirm(true);
       if (action === "stop-service-quit") setStopQuitConfirm(true);
       if (action === "export:csv" || action === "export:json") {
         const format = action.endsWith("json") ? "json" : "csv";
@@ -216,7 +227,17 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
       }
       if (action === "check-updates") {
         navigate("activity");
-        void bridge.CheckUpdate().then((r) => toast(r.update_available ? "info" : "success", r.update_available ? `Update ${r.latest_version} available` : "You are up to date"));
+        void bridge.CheckUpdate().then((r) => {
+          if (r.update_available) {
+            toast("info", `Update ${r.latest_version} available`);
+            return;
+          }
+          if (r.diagnostic) {
+            toast("warning", r.diagnostic);
+            return;
+          }
+          toast("success", "You are up to date");
+        });
       }
     });
     return () => {
@@ -236,6 +257,7 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
         }
         setHelpOpen(false);
         setKeyConfirm(false);
+        setStopServiceConfirm(false);
         setStopQuitConfirm(false);
         return;
       }
@@ -448,6 +470,25 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
           }}
         >
           <p>Copying the local key is a deliberate action. Anyone with this key can send requests through your gateway. The full key goes to the OS clipboard and never appears here.</p>
+        </ConfirmDialog>
+      ) : null}
+
+      {stopServiceConfirm ? (
+        <ConfirmDialog
+          title="Stop service?"
+          confirmLabel="Stop service"
+          danger
+          onCancel={() => setStopServiceConfirm(false)}
+          onConfirm={() => {
+            setStopServiceConfirm(false);
+            void bridge
+              .StopService(true)
+              .then(() => refresh())
+              .then(() => toast("warning", "Service stopped"))
+              .catch((e) => toast("error", toError(e).message));
+          }}
+        >
+          <p>Active IDE requests will drain and stop. The desktop window stays open.</p>
         </ConfirmDialog>
       ) : null}
 

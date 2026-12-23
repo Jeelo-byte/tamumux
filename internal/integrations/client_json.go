@@ -10,10 +10,11 @@ import (
 
 var (
 	claudeBasePath  = []string{"env", "ANTHROPIC_BASE_URL"}
+	claudeTokenPath = []string{"env", "ANTHROPIC_AUTH_TOKEN"}
 	zedProviderPath = []string{"language_models", "openai_compatible", "tamumux"}
 )
 
-func editClientJSON(id string, src fileContents, owned *ownership, port int, req ipc.IntegrationActionRequest, remove bool) (string, []string, error) {
+func editClientJSON(id string, src fileContents, owned *ownership, port int, req ipc.IntegrationActionRequest, localKey string, remove bool) (string, []string, error) {
 	if !src.exists && remove {
 		return src.data, nil, nil
 	}
@@ -23,11 +24,24 @@ func editClientJSON(id string, src fileContents, owned *ownership, port int, req
 	}
 	var paths [][]string
 	var values []any
+	var warnings []string
 	switch id {
 	case "claude-code":
 		paths, values = [][]string{claudeBasePath}, []any{loopbackURL(port)}
 		if req.ModelID != "" || remove {
 			paths, values = append(paths, []string{"model"}), append(values, req.ModelID)
+		}
+		if localKey != "" || remove {
+			paths, values = append(paths, claudeTokenPath), append(values, localKey)
+		}
+		if !remove {
+			root, err := parseObject(source, false)
+			if err != nil {
+				return "", nil, err
+			}
+			if jsonField(root, "env", "ANTHROPIC_API_KEY") != nil {
+				warnings = append(warnings, "If Claude Code reports an authentication conflict, clear ANTHROPIC_API_KEY from its settings or environment.")
+			}
 		}
 	case "zed":
 		modelIDs := []string{}
@@ -36,12 +50,6 @@ func editClientJSON(id string, src fileContents, owned *ownership, port int, req
 				modelIDs = addOwned(modelIDs, model)
 			}
 		}
-		available := make([]any, 0, len(modelIDs))
-		for _, model := range modelIDs {
-			// Zed requires a token limit. Gateway model discovery has no context-window field.
-			available = append(available, map[string]any{"name": model, "display_name": model, "max_tokens": 4096})
-		}
-		provider := map[string]any{"api_url": inferenceURL(port), "available_models": available}
 		if len(modelIDs) == 0 && !remove {
 			root, err := parseObject(source, true)
 			if err != nil {
@@ -49,13 +57,24 @@ func editClientJSON(id string, src fileContents, owned *ownership, port int, req
 			}
 			if existing := jsonField(root, zedProviderPath...); existing != nil {
 				if models := existing.field("available_models"); models != nil && models.kind == '[' {
-					provider["available_models"] = models.value
+					for _, item := range models.children {
+						if name := jsonField(item, "name"); name != nil && name.kind == '"' {
+							modelIDs = addOwned(modelIDs, name.value.(string))
+						}
+					}
 				}
 			}
 		}
+		available := make([]any, 0, len(modelIDs))
+		for _, model := range modelIDs {
+			available = append(available, map[string]any{
+				"name": model, "display_name": model, "max_tokens": 128000,
+				"capabilities": map[string]bool{"tools": true, "chat_completions": true},
+			})
+		}
+		provider := map[string]any{"api_url": inferenceURL(port), "available_models": available}
 		paths, values = [][]string{zedProviderPath}, []any{provider}
 	}
-	var warnings []string
 	for i, path := range paths {
 		var warning string
 		var err error
@@ -100,7 +119,7 @@ func editJSONField(source string, jsonc bool, path []string, value any, owned *o
 	}
 	var current *string
 	if field != nil {
-		if !jsonc && field.kind != '"' {
+		if _, wantsString := value.(string); wantsString && field.kind != '"' {
 			if remove {
 				return source, preservedSetting(key), nil
 			}

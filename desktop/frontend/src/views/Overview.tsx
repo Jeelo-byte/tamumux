@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { Destination, ViewId } from "../App";
-import { toError, type Bridge } from "../lib/bridge";
+import { copyToClipboard, toError, type Bridge } from "../lib/bridge";
 import {
   anthropicURL,
   bucketLabel,
@@ -358,7 +358,7 @@ export function OverviewView({
               title="Copy Anthropic URL"
               onClick={async () => {
                 try {
-                  await navigator.clipboard.writeText(anthropic);
+                  await copyToClipboard(anthropic, () => bridge.CopyAnthropicURL());
                   onToast("success", "Anthropic URL copied");
                 } catch {
                   onToast("warning", "Clipboard unavailable. Select and copy the Anthropic URL.");

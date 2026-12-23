@@ -428,6 +428,23 @@ func TestSessionPinOutlivesAccount(t *testing.T) {
 	}
 }
 
+func TestSessionPinTouchOnReuse(t *testing.T) {
+	s, _ := openTest(t)
+	must(t, s.SetSessionPin("resp-live", "a", "c", "m"))
+	time.Sleep(15 * time.Millisecond)
+	cutoff := time.Now()
+	time.Sleep(15 * time.Millisecond)
+	if _, _, _, ok, err := s.GetSessionPin("resp-live"); err != nil || !ok {
+		t.Fatalf("reuse lookup: ok=%v err=%v", ok, err)
+	}
+	if n, err := s.PruneSessionPins(cutoff); n != 0 || err != nil {
+		t.Fatalf("touched pin pruned: n=%d err=%v", n, err)
+	}
+	if _, _, _, ok, err := s.GetSessionPin("resp-live"); err != nil || !ok {
+		t.Fatalf("pin missing after prune: ok=%v err=%v", ok, err)
+	}
+}
+
 func TestAuditSearchAndPrune(t *testing.T) {
 	s, _ := openTest(t)
 	must(t, s.AppendAudit(api.AuditEvent{Timestamp: time.Now().AddDate(0, 0, -40), Category: "route", MessageRedacted: "old"}))

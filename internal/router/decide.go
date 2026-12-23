@@ -198,10 +198,14 @@ func (rs *routingState) price(model string, key api.BucketKey) (*api.ModelPrice,
 		return p, nil
 	}
 	p, err := rs.e.st.FindEffectivePriceForBucket(model, key, rs.now)
-	if err == nil {
-		rs.prices[k] = p
+	if err != nil {
+		return nil, err
 	}
-	return p, err
+	if p == nil {
+		p = accounting.LookupDefaultPrice(model, key)
+	}
+	rs.prices[k] = p
+	return p, nil
 }
 
 // estimate prices a request for one candidate. priced is false when its cost

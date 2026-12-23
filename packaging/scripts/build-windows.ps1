@@ -68,6 +68,10 @@ if ($UpdatePublicKeyHex) {
 }
 
 Write-Host "Building Windows amd64 binaries ($Version)..."
+# Portable ZIP keeps the console subsystem so interactive `tamumuxd.exe -version`
+# prints in PowerShell. Desktop/CLI start the daemon with CREATE_NO_WINDOW, so
+# users do not see an extra console. Inno Setup rebuilds tamumuxd.exe with
+# -H=windowsgui below so HKCU Run login autostart never flashes a window.
 $targets = [ordered]@{
     "tamumuxd.exe"         = @{ Pkg = "./cmd/tamumuxd"; ExtraLd = ""; Tags = "" }
     "tamumux.exe"          = @{ Pkg = "./cmd/tamumux"; ExtraLd = ""; Tags = "" }
@@ -97,6 +101,7 @@ if (Test-Path $pluginSrc) {
     Copy-Item -Recurse -Force (Join-Path $pluginSrc "*") $pluginDst
 }
 
+# Zip the portable console-subsystem tamumuxd.exe before the Inno GUI rebuild.
 $zipName = "TamuMux-$Version-windows-amd64-portable.zip"
 $zipPath = Join-Path $outDir $zipName
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
@@ -111,7 +116,8 @@ if (-not $SkipInstaller) {
     } else {
         $iss = Join-Path $Root "packaging\windows\tamumux.iss"
         $numericVer = ($Version -replace '-.*$', '') + ".0"
-        $innoPmLd = $ldflags -replace "PackageManager=$PackageManager", "PackageManager=inno"
+        # GUI subsystem: installed login autostart must not flash a console window.
+        $innoPmLd = "-H=windowsgui " + ($ldflags -replace "PackageManager=$PackageManager", "PackageManager=inno")
         & go build -trimpath -ldflags $innoPmLd -o (Join-Path $dist "tamumuxd.exe") "./cmd/tamumuxd"
         if ($LASTEXITCODE -ne 0) { throw "go build inno tamumuxd failed" }
         & $iscc "/DMyAppVersion=$Version" "/DMyAppNumericVersion=$numericVer" "/DDistDir=$dist" "/DOutputDir=$outDir" $iss

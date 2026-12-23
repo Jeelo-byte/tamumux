@@ -38,7 +38,12 @@ export async function checkGatewayHealth(
   origin = process.env.TAMUMUX_GATEWAY_ORIGIN || "http://127.0.0.1:4000",
   timeoutMs = 2500
 ): Promise<HealthResult> {
-  const parsed = new URL(origin);
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return { reachable: false, origin, error: "Invalid TamuMux gateway origin" };
+  }
   if (parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost" && parsed.hostname !== "[::1]") {
     return {
       reachable: false,
@@ -146,12 +151,12 @@ const READ_ONLY_COMMANDS = new Map<string, readonly string[]>([
 ]);
 
 const TAMUMUX_REFERENCE = /(?:^|[\s/\\'"`;&|()<>=!])tamumux(?:\.(?:exe|com|bat|cmd|ps1|sh))?(?=$|[\s'"`;&|()<>=!])/i;
-const TAMUMUX_EXECUTABLE = /(?:^|[/\\])tamumux(?:\.exe)?$/i;
+const TAMUMUX_EXECUTABLE = /(?:^|[/\\])tamumux(?:\.(?:exe|com|bat|cmd|ps1|sh))?$/i;
 
 function isReadOnlyInvocation(command: string): boolean {
   // A direct invocation may use literal words and paths, with quotes for spaces.
   // The sticky match stops at the first piece of shell syntax or unsupported word.
-  const word = /(?:^|[ \t]+)("[a-z0-9_./\\:@=+ ,\-]+"|'[a-z0-9_./\\:@=+ ,\-]+'|[a-z0-9_./\\:@=+,\-]+)(?=[ \t]|$)/giy;
+  const word = /(?:^|[ \t]+)("[a-z0-9_./\\:@=+ (),\-]+"|'[a-z0-9_./\\:@=+ (),\-]+'|[a-z0-9_./\\:@=+,\-]+)(?=[ \t]|$)/giy;
   const words = [...command.matchAll(word)];
   const last = words.at(-1);
   if (!last || last.index + last[0].length !== command.length) return false;
@@ -189,7 +194,26 @@ export function isAdminCommandBlocked(commandText: string): boolean {
   return !isReadOnlyInvocation(commandText.trim());
 }
 
+type ShellToolEvent = {
+  tool?: string;
+  input?: { command?: unknown };
+  args?: { command?: unknown };
+};
+
+function enforceReadOnlyShell(tool: string | undefined, command: unknown): void {
+  if ((tool === "bash" || tool === "shell" || tool === "terminal") &&
+      typeof command === "string" && isAdminCommandBlocked(command)) {
+    throw new Error(
+      "TamuMux policy: model-callable shell tools may only run standalone read-only TamuMux commands. Run other TamuMux commands directly in the CLI/TUI/GUI."
+    );
+  }
+}
+
 export interface OpenCodePluginContext {
+  options?: { gatewayOrigin?: unknown };
+  tool?: {
+    hook?: (name: "execute.before", callback: (event: ShellToolEvent) => void) => void | Promise<void>;
+  };
   client?: {
     app?: { log?: (entry: { level: string; message: string }) => Promise<void> | void };
   };
@@ -203,6 +227,12 @@ export interface OpenCodePluginContext {
  * - Allows only read-only TamuMux commands in model-callable shell tools.
  */
 export async function TamuMuxPlugin(ctx: OpenCodePluginContext = {}, opts: TamuMuxPluginOptions = {}) {
+  if (ctx.tool?.hook) {
+    await ctx.tool.hook("execute.before", (event) => {
+      const command = event.input?.command;
+      enforceReadOnlyShell(event.tool, typeof command === "string" ? command : event.args?.command);
+    });
+  }
   const health = await checkGatewayHealth(opts.gatewayOrigin, opts.timeoutMs);
   if (ctx.storage?.set) {
     await ctx.storage.set("tamumux.health", health);
@@ -227,17 +257,10 @@ export async function TamuMuxPlugin(ctx: OpenCodePluginContext = {}, opts: TamuM
       }
     },
     "tool.execute.before": async (
-      input: { tool?: string; args?: Record<string, unknown> },
-      output?: { args?: Record<string, unknown> }
+      input: ShellToolEvent,
+      output?: { args?: { command?: unknown } }
     ) => {
-      if (input.tool === "bash" || input.tool === "shell" || input.tool === "terminal") {
-        const command = output?.args?.command ?? input.args?.command;
-        if (typeof command === "string" && isAdminCommandBlocked(command)) {
-          throw new Error(
-            "TamuMux policy: model-callable shell tools may only run standalone read-only TamuMux commands. Run other TamuMux commands directly in the CLI/TUI/GUI."
-          );
-        }
-      }
+      enforceReadOnlyShell(input.tool, output?.args?.command ?? input.args?.command);
     },
   };
 }
@@ -245,6 +268,8 @@ export async function TamuMuxPlugin(ctx: OpenCodePluginContext = {}, opts: TamuM
 export default {
   id: "opencode-tamumux",
   async setup(ctx: OpenCodePluginContext) {
-    return TamuMuxPlugin(ctx);
+    const configuredOrigin = ctx.options?.gatewayOrigin;
+    const hooks = await TamuMuxPlugin(ctx, { gatewayOrigin: typeof configuredOrigin === "string" ? configuredOrigin : undefined });
+    if (!ctx.tool?.hook) return hooks;
   },
 };

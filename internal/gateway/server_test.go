@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jeelo-byte/tamumux/internal/api"
+	"github.com/jeelo-byte/tamumux/internal/config"
 	"github.com/jeelo-byte/tamumux/internal/mocktamu"
 )
 
@@ -252,5 +253,73 @@ func TestDiscoverAcceptsOpenWebUIModelsWithoutObjectField(t *testing.T) {
 	res, err := f.TestCredential(context.Background(), f.creds[0].ID)
 	if err != nil || !res.OK || res.ModelsCount != 2 {
 		t.Fatalf("expected Open WebUI envelope to pass discovery, got res=%+v err=%v", res, err)
+	}
+}
+
+func TestCORSPreflightOptions(t *testing.T) {
+	f := setup(t, mocktamu.Options{})
+	for _, tc := range []struct {
+		path, origin string
+		wantStatus   int
+		wantMethods  string
+	}{
+		{"/healthz", "https://approved.example", http.StatusNoContent, "GET, OPTIONS"},
+		{"/v1/models", "https://approved.example", http.StatusNoContent, "GET, OPTIONS"},
+		{"/v1/chat/completions", "https://approved.example", http.StatusNoContent, "POST, OPTIONS"},
+		{"/v1/responses", "https://approved.example", http.StatusNoContent, "POST, OPTIONS"},
+		{"/v1/messages", "https://approved.example", http.StatusNoContent, "POST, OPTIONS"},
+		{"/v1/messages/count_tokens", "https://approved.example", http.StatusNoContent, "POST, OPTIONS"},
+		{"/v1/messages", "https://evil.example", http.StatusForbidden, ""},
+		{"/v1/unknown", "https://approved.example", http.StatusNotFound, ""},
+	} {
+		w := f.do(http.MethodOptions, tc.path, "", func(r *http.Request) {
+			r.Header.Del("Authorization")
+			r.Header.Set("Origin", tc.origin)
+		})
+		if w.Code != tc.wantStatus {
+			t.Errorf("OPTIONS %s origin=%s: got %d, want %d", tc.path, tc.origin, w.Code, tc.wantStatus)
+		}
+		if tc.wantMethods != "" {
+			if got := w.Header().Get("Access-Control-Allow-Methods"); got != tc.wantMethods {
+				t.Errorf("OPTIONS %s Allow-Methods=%q, want %q", tc.path, got, tc.wantMethods)
+			}
+			if got := w.Header().Get("Access-Control-Allow-Origin"); got != tc.origin {
+				t.Errorf("OPTIONS %s Allow-Origin=%q, want %q", tc.path, got, tc.origin)
+			}
+		}
+	}
+}
+
+func TestUpdateSettingsLiveOriginsAndTimeouts(t *testing.T) {
+	f := setup(t, mocktamu.Options{})
+	if w := f.do("GET", "/healthz", "", func(r *http.Request) {
+		r.Header.Set("Origin", "https://later.example")
+	}); w.Code != 403 {
+		t.Fatalf("origin should start forbidden, got %d", w.Code)
+	}
+	next := config.DefaultSettings()
+	next.InferencePort = 4000
+	next.AllowedOrigins = []string{"https://later.example"}
+	next.IdleTimeoutSeconds = 7
+	next.ConnectTimeoutSeconds = 3
+	next.TTFBTimeoutSeconds = 9
+	next.ModelsCacheTTLSeconds = 11
+	f.UpdateSettings(next)
+	if w := f.do("GET", "/healthz", "", func(r *http.Request) {
+		r.Header.Set("Origin", "https://later.example")
+	}); w.Code != 200 {
+		t.Fatalf("updated origin should be allowed, got %d %s", w.Code, w.Body.String())
+	}
+	if w := f.do("GET", "/healthz", "", func(r *http.Request) {
+		r.Header.Set("Origin", "https://approved.example")
+	}); w.Code != 403 {
+		t.Fatalf("previous origin should be revoked, got %d", w.Code)
+	}
+	f.mu.RLock()
+	idle, ttl := f.idle, f.ttl
+	port := f.opts.Settings.InferencePort
+	f.mu.RUnlock()
+	if idle != 7*time.Second || ttl != 11*time.Second || port != 4000 {
+		t.Fatalf("live snapshot idle=%s ttl=%s port=%d", idle, ttl, port)
 	}
 }

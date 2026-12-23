@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"github.com/jeelo-byte/tamumux/internal/accounting"
 	"github.com/jeelo-byte/tamumux/internal/api"
 	"github.com/jeelo-byte/tamumux/internal/config"
+	"github.com/jeelo-byte/tamumux/internal/gateway"
 	"github.com/jeelo-byte/tamumux/internal/integrations"
 	"github.com/jeelo-byte/tamumux/internal/ipc"
 	"github.com/jeelo-byte/tamumux/internal/store"
@@ -59,6 +61,7 @@ func (d *Daemon) controlMux() http.Handler {
 			d.mu.RLock()
 			s := d.settings
 			d.mu.RUnlock()
+			s.InferencePort = d.InferencePort()
 			writeJSON(w, http.StatusOK, s)
 		case http.MethodPut:
 			var next config.Settings
@@ -77,16 +80,49 @@ func (d *Daemon) controlMux() http.Handler {
 				writeErr(w, http.StatusBadRequest, "invalid timezone: "+next.DefaultResetTimezone)
 				return
 			}
+			livePort := d.InferencePort()
+			var pendingLn net.Listener
+			if next.InferencePort != livePort {
+				ln, err := gateway.Listen(next.InferencePort)
+				if err != nil {
+					writeErr(w, http.StatusConflict, err.Error())
+					return
+				}
+				pendingLn = ln
+			}
 			d.mu.Lock()
-			prevAutostart := d.settings.StartAtLogin
+			prev := d.settings
+			prevAutostart := prev.StartAtLogin
 			d.settings = next
 			d.mu.Unlock()
 			if err := config.SaveSettings(d.paths, next); err != nil {
+				if pendingLn != nil {
+					_ = pendingLn.Close()
+				}
+				d.mu.Lock()
+				d.settings = prev
+				d.mu.Unlock()
 				writeErr(w, http.StatusInternalServerError, err.Error())
 				return
 			}
+			gwSettings := next
+			if pendingLn != nil {
+				if tcp, ok := pendingLn.Addr().(*net.TCPAddr); ok && tcp.Port > 0 {
+					gwSettings.InferencePort = tcp.Port
+				}
+			} else {
+				gwSettings.InferencePort = livePort
+			}
+			d.gateway.UpdateSettings(gwSettings)
+			if pendingLn != nil {
+				d.activateInference(pendingLn)
+			}
+			d.refreshUpdaterLifecycle()
 			if prevAutostart != next.StartAtLogin {
-				_ = d.applyAutostart(next.StartAtLogin)
+				if err := d.applyAutostart(next.StartAtLogin); err != nil {
+					writeErr(w, http.StatusInternalServerError, err.Error())
+					return
+				}
 			}
 			d.bus.Publish("settings", "settings updated", nil)
 			writeJSON(w, http.StatusOK, next)
@@ -490,10 +526,13 @@ func (d *Daemon) controlMux() http.Handler {
 				stale = false
 			}
 		}
-		// Mark whether each model has a known price.
+		// Mark whether each model has a known price (user override or built-in reference rate).
 		now := time.Now().UTC()
 		for i := range models {
 			p, _ := d.store.FindEffectivePriceForBucket(models[i].ID, models[i].BucketKey, now)
+			if p == nil {
+				p = accounting.LookupDefaultPrice(models[i].ID, models[i].BucketKey)
+			}
 			models[i].HasKnownPrice = p != nil
 			models[i].Stale = stale
 		}
@@ -508,7 +547,8 @@ func (d *Daemon) controlMux() http.Handler {
 				writeErr(w, http.StatusInternalServerError, err.Error())
 				return
 			}
-			writeJSON(w, http.StatusOK, list)
+			models, _ := d.gateway.CachedModels()
+			writeJSON(w, http.StatusOK, accounting.MergeEffectivePrices(list, models))
 		case http.MethodPut:
 			var p api.ModelPrice
 			if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
@@ -660,6 +700,21 @@ func (d *Daemon) controlMux() http.Handler {
 		writeJSON(w, http.StatusOK, d.runDoctor(r.Context()))
 	})
 
+	redactIntegrationStatus := func(status *api.IntegrationStatus, key string) {
+		status.ID = api.RedactSecrets(status.ID, key)
+		status.ConfigPath = api.RedactSecrets(status.ConfigPath, key)
+		status.PluginPath = api.RedactSecrets(status.PluginPath, key)
+		status.Version = api.RedactSecrets(status.Version, key)
+		status.Notes = api.RedactSecrets(status.Notes, key)
+		status.Limitation = api.RedactSecrets(status.Limitation, key)
+	}
+	redactIntegrationResult := func(res *ipc.IntegrationActionResult, key string) {
+		redactIntegrationStatus(&res.Status, key)
+		res.Diff = api.RedactSecrets(res.Diff, key)
+		res.Message = api.RedactSecrets(res.Message, key)
+		res.BackupPath = api.RedactSecrets(res.BackupPath, key)
+	}
+
 	mux.HandleFunc("/control/v1/integrations", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -686,6 +741,9 @@ func (d *Daemon) controlMux() http.Handler {
 				}
 			}
 		}
+		for i := range list {
+			redactIntegrationStatus(&list[i], "")
+		}
 		writeJSON(w, http.StatusOK, list)
 	})
 
@@ -701,82 +759,62 @@ func (d *Daemon) controlMux() http.Handler {
 			return
 		}
 		id, _ := url.PathUnescape(parts[0])
+		id = strings.ToLower(id)
 		action := parts[1]
 		switch action {
 		case "install":
 			var req ipc.IntegrationActionRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			if !req.DryRun {
-				if (id == "opencode" || id == "zed") && req.ModelID == "" && len(req.ModelIDs) == 0 {
-					models, _ := d.gateway.CachedModels()
-					if len(models) == 0 {
-						rctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-						if fresh, ferr := d.gateway.RefreshModels(rctx); ferr == nil {
-							models = fresh
-						}
-						cancel()
-					}
-					for _, m := range models {
-						if m.SupportsChat {
-							req.ModelIDs = append(req.ModelIDs, m.ID)
-						}
-					}
-				} else if (id == "continue" || id == "claude-code" || id == "codex" || id == "aider") && req.ModelID == "" {
-					models, _ := d.gateway.CachedModels()
-					if len(models) == 0 {
-						rctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-						if fresh, ferr := d.gateway.RefreshModels(rctx); ferr == nil {
-							models = fresh
-						}
-						cancel()
-					}
-					for _, m := range models {
-						if !m.SupportsChat {
-							continue
-						}
-						if id == "claude-code" && strings.Contains(strings.ToLower(m.ID), "claude") {
-							req.ModelID = m.ID
-							break
-						}
-						if req.ModelID == "" {
-							req.ModelID = m.ID
-						}
-					}
+			if integrations.FileBacked(id) && req.ModelID == "" && len(req.ModelIDs) == 0 {
+				models, _ := d.gateway.CachedModels()
+				if len(models) == 0 && !req.DryRun {
+					rctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+					models, _ = d.gateway.RefreshModels(rctx)
+					cancel()
+				}
+				integrations.FillModelSelection(id, &req, models)
+			}
+			var localKey string
+			if !req.DryRun && req.SyncServiceEnv && integrations.FileBacked(id) {
+				var err error
+				localKey, err = d.vault.Get(localKeyVaultRef)
+				if err != nil || localKey == "" {
+					writeErr(w, http.StatusServiceUnavailable, "The local bearer key is unavailable from the vault.")
+					return
 				}
 			}
-			res, err := d.integrations.Install(r.Context(), id, req)
+			res, err := d.integrations.InstallWithLocalKey(r.Context(), id, req, localKey, d.InferencePort())
 			if err != nil {
-				writeErr(w, http.StatusBadRequest, err.Error())
+				writeErr(w, http.StatusBadRequest, api.RedactSecrets(err.Error(), localKey))
 				return
 			}
 			if !req.DryRun && id == "opencode" && res.Status.Configured {
-				var localKey string
-				if req.SyncServiceEnv {
-					localKey, _ = d.vault.Get(localKeyVaultRef)
-				}
-				if note, serr := d.integrations.SyncOpenCodeRuntime(r.Context(), res.Status.ConfigPath, localKey, req.SyncServiceEnv); serr != nil {
-					if res.Message != "" {
-						res.Message += " "
-					}
-					res.Message += "OpenCode runtime sync note: " + api.RedactSecrets(serr.Error(), localKey)
-				} else if note != "" {
-					if res.Message != "" {
-						res.Message += " "
-					}
-					res.Message += api.RedactSecrets(note, localKey)
+				if note := d.integrations.ReloadOpenCode(r.Context(), localKey != ""); note != "" {
+					res.Message += " " + note
 				}
 			}
-			d.bus.Publish("integration", "integration configured: "+id, res.Status)
+			redactIntegrationResult(&res, localKey)
+			if !req.DryRun {
+				d.bus.Publish("integration", "integration configured: "+id, res.Status)
+			}
 			writeJSON(w, http.StatusOK, res)
 		case "remove":
 			var req ipc.IntegrationActionRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			res, err := d.integrations.Remove(r.Context(), id, req)
 			if err != nil {
-				writeErr(w, http.StatusBadRequest, err.Error())
+				writeErr(w, http.StatusBadRequest, api.RedactSecrets(err.Error()))
 				return
 			}
-			d.bus.Publish("integration", "integration removed: "+id, res.Status)
+			if !req.DryRun && id == "opencode" && res.Changed {
+				if note := d.integrations.ReloadOpenCode(r.Context(), true); note != "" {
+					res.Message += " " + note
+				}
+			}
+			redactIntegrationResult(&res, "")
+			if !req.DryRun {
+				d.bus.Publish("integration", "integration removed: "+id, res.Status)
+			}
 			writeJSON(w, http.StatusOK, res)
 		case "verify":
 			localKey, _ := d.vault.Get(localKeyVaultRef)
@@ -786,9 +824,10 @@ func (d *Daemon) controlMux() http.Handler {
 				ClientTraffic: d.gateway.ConfirmedClients(),
 			})
 			if err != nil {
-				writeErr(w, http.StatusBadRequest, err.Error())
+				writeErr(w, http.StatusBadRequest, api.RedactSecrets(err.Error(), localKey))
 				return
 			}
+			redactIntegrationStatus(&st, localKey)
 			d.bus.Publish("integration", "integration verified: "+id, st)
 			writeJSON(w, http.StatusOK, st)
 		default:
@@ -814,12 +853,20 @@ func (d *Daemon) controlMux() http.Handler {
 			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
+		d.refreshUpdaterLifecycle()
+		handoff := d.updater.HandoffPending()
 		if err := d.updater.Apply(r.Context()); err != nil {
 			status := http.StatusBadRequest
 			if errors.Is(err, updater.ErrTrustUnconfigured) || errors.Is(err, updater.ErrManagedExternally) {
 				status = http.StatusPreconditionFailed
 			}
 			writeErr(w, status, err.Error())
+			return
+		}
+		if handoff {
+			d.bus.Publish("update", "update staged; restarting", nil)
+			writeJSON(w, http.StatusOK, ipc.UpdateActionResult{OK: true, RestartPending: true, Message: "Update staged; restarting TamuMux service to apply..."})
+			d.scheduleRestart()
 			return
 		}
 		d.bus.Publish("update", "update applied", nil)
@@ -833,8 +880,16 @@ func (d *Daemon) controlMux() http.Handler {
 		}
 		var req ipc.UpdateRollbackRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		d.refreshUpdaterLifecycle()
+		handoff := d.updater.HandoffPending()
 		if err := d.updater.Rollback(r.Context(), req.ConfirmDataLoss); err != nil {
 			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		if handoff {
+			d.bus.Publish("update", "rollback staged; restarting", nil)
+			writeJSON(w, http.StatusOK, ipc.UpdateActionResult{OK: true, RestartPending: true, Message: "Rollback staged; restarting TamuMux service to apply..."})
+			d.scheduleRestart()
 			return
 		}
 		d.bus.Publish("update", "rollback completed", nil)

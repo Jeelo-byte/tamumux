@@ -311,10 +311,15 @@ func (u *Updater) Apply(ctx context.Context) error {
 
 	drained := false
 	if u.opts.Drain != nil {
+		// Drain marks the router as draining even when it later times out, so
+		// Resume must run on any failure before a successful helper handoff.
+		drained = true
 		if err := u.opts.Drain(ctx); err != nil {
+			if u.opts.Resume != nil {
+				u.opts.Resume()
+			}
 			return fmt.Errorf("drain active streams: %w", err)
 		}
-		drained = true
 	}
 	failAfterDrain := func(err error) error {
 		if drained && u.opts.Resume != nil {
@@ -373,13 +378,14 @@ func (u *Updater) Apply(ctx context.Context) error {
 		}
 		return nil
 	}
-	if u.opts.ParentPID == os.Getpid() {
+	if u.HandoffPending() {
 		if err := spawnDetached(u.opts.HelperPath, "--apply-plan", planPath); err != nil {
 			return failAfterDrain(fmt.Errorf("tamumux-updater: %w", err))
 		}
 		return nil
 	}
 	cmd := exec.CommandContext(ctx, u.opts.HelperPath, "--apply-plan", planPath)
+	hideWindow(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return failAfterDrain(fmt.Errorf("tamumux-updater: %w (%s)", err, trimOut(out)))
@@ -392,6 +398,19 @@ func validateChannel(manifestChannel, configured string) error {
 		return fmt.Errorf("%w: release channel %q does not match configured channel %q", ErrChannelMismatch, manifestChannel, configured)
 	}
 	return nil
+}
+
+// HandoffPending reports whether Apply/Rollback will spawn a detached helper
+// that waits for this process to exit before swapping or restoring files.
+func (u *Updater) HandoffPending() bool {
+	return !u.opts.ApplyInProcess && strings.TrimSpace(u.opts.HelperPath) != "" && u.opts.ParentPID > 0 && u.opts.ParentPID == os.Getpid()
+}
+
+// SetLifecycleCommands updates restart and health-check commands used by the
+// next apply or rollback plan.
+func (u *Updater) SetLifecycleCommands(restartCmd, healthCheckCmd []string) {
+	u.opts.RestartCmd = append([]string{}, restartCmd...)
+	u.opts.HealthCheckCmd = append([]string{}, healthCheckCmd...)
 }
 
 // Rollback restores the latest snapshot. If the live database differs from the
@@ -408,36 +427,62 @@ func (u *Updater) Rollback(ctx context.Context, confirmDataLoss bool) error {
 	if newer && !confirmDataLoss {
 		return fmt.Errorf("%w: live database has changed since backup of %s", ErrDataLossUnconfirmed, meta.OldVersion)
 	}
+	drained := false
 	if u.opts.Drain != nil {
+		drained = true
 		if err := u.opts.Drain(ctx); err != nil {
+			if u.opts.Resume != nil {
+				u.opts.Resume()
+			}
 			return fmt.Errorf("drain active streams: %w", err)
 		}
 	}
+	failAfterDrain := func(err error) error {
+		if drained && u.opts.Resume != nil {
+			u.opts.Resume()
+		}
+		return err
+	}
 	plan := UpdatePlan{
-		OldVersion:   meta.OldVersion,
-		InstallDir:   u.opts.InstallDir,
-		BackupDir:    backupDir,
-		DatabaseFile: u.opts.Paths.DatabaseFile,
-		ConfigFile:   u.opts.Paths.ConfigFile,
-		RestartCmd:   u.opts.RestartCmd,
-		ParentPID:    u.opts.ParentPID,
+		OldVersion:           meta.OldVersion,
+		InstallDir:           u.opts.InstallDir,
+		BackupDir:            backupDir,
+		DatabaseFile:         u.opts.Paths.DatabaseFile,
+		ConfigFile:           u.opts.Paths.ConfigFile,
+		RestartCmd:           u.opts.RestartCmd,
+		HealthCheckCmd:       u.opts.HealthCheckCmd,
+		ParentPID:            u.opts.ParentPID,
+		HealthTimeoutSec:     int(u.opts.HealthTimeout / time.Second),
+		WaitParentTimeoutSec: defaultWaitSec,
+		// The live daemon already enforced the data-loss check. After shutdown
+		// the database may contain extra audit rows, so the helper must not
+		// re-evaluate data loss against the post-exit snapshot.
+		ConfirmDataLoss: true,
 	}
 	if u.opts.ApplyInProcess || strings.TrimSpace(u.opts.HelperPath) == "" {
 		if err := RollbackPlan(plan); err != nil {
-			return err
-		}
-		if len(plan.RestartCmd) > 0 {
-			return runCmd(ctx, plan.RestartCmd, 15*time.Second)
+			return failAfterDrain(err)
 		}
 		return nil
 	}
-	cmd := exec.CommandContext(ctx, u.opts.HelperPath, "--rollback", backupDir, "--install-dir", u.opts.InstallDir, "--database", u.opts.Paths.DatabaseFile, "--config", u.opts.Paths.ConfigFile)
-	if confirmDataLoss {
-		cmd.Args = append(cmd.Args, "--confirm-data-loss")
+	if err := u.opts.Paths.EnsureDirs(); err != nil {
+		return failAfterDrain(err)
 	}
+	planPath := filepath.Join(u.opts.Paths.UpdatesDir, rollbackPlanName)
+	if err := writeJSONFile(planPath, plan); err != nil {
+		return failAfterDrain(err)
+	}
+	if u.HandoffPending() {
+		if err := spawnDetached(u.opts.HelperPath, "--rollback-plan", planPath); err != nil {
+			return failAfterDrain(fmt.Errorf("tamumux-updater rollback: %w", err))
+		}
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, u.opts.HelperPath, "--rollback-plan", planPath)
+	hideWindow(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("tamumux-updater rollback: %w (%s)", err, trimOut(out))
+		return failAfterDrain(fmt.Errorf("tamumux-updater rollback: %w (%s)", err, trimOut(out)))
 	}
 	return nil
 }

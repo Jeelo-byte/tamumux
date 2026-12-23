@@ -27,6 +27,7 @@ type previewFormat int
 const (
 	previewText previewFormat = iota
 	previewJSON
+	previewAuthJSON
 	previewYAML
 	previewTOML
 )
@@ -46,10 +47,16 @@ func previewLines(format previewFormat, source string) []previewLine {
 		spans = tomlPreviewSpans(source)
 	case previewYAML:
 		spans = yamlPreviewSpans(source)
-	case previewJSON:
+	case previewJSON, previewAuthJSON:
 		root, err := parseObject(source, true)
 		if err != nil {
 			spans = []previewSpan{{0, len(source)}}
+		} else if format == previewAuthJSON {
+			// OpenCode credentials can use different field names for API keys
+			// and OAuth tokens. Only expose provider IDs in auth-store diffs.
+			for _, provider := range root.children {
+				spans = append(spans, previewSpan{provider.start, provider.end})
+			}
 		} else {
 			jsonPreviewSpans(root, &spans)
 		}

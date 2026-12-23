@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -27,21 +28,29 @@ type usage struct {
 	OutputDetails     tokenDetails `json:"output_tokens_details"`
 }
 type message struct {
-	Content   string
+	Content   json.RawMessage
 	Refusal   string
 	Reasoning string `json:"reasoning_content"`
 	Calls     []struct {
-		Function struct{ Name, Arguments string }
+		Function struct {
+			Name      string
+			Arguments json.RawMessage
+		}
 	} `json:"tool_calls"`
 }
 type payload struct {
 	ID, Type, Status string
 	Usage            *usage
 	Error            json.RawMessage
-	Choices          []struct{ Message, Delta message }
-	Output           []struct {
-		Arguments, Name string
-		Content         []struct{ Text, Refusal string }
+	Choices          []struct {
+		Message      message
+		Delta        message
+		FinishReason *string `json:"finish_reason"`
+	}
+	Output []struct {
+		Arguments json.RawMessage
+		Name      string
+		Content   []struct{ Text, Refusal string }
 	}
 	Response *payload
 	Delta    string
@@ -50,13 +59,13 @@ type payload struct {
 // sseObserver is read-only with respect to the forwarded wire bytes. Only
 // incomplete event data and numeric counters are retained between reads.
 type sseObserver struct {
-	responses, done, failed, partial bool
-	line, data                       []byte
-	event                            string
-	skipLF, overflow                 bool
-	id                               string
-	measured                         *usage
-	runes                            int64
+	responses, done, sawFinish, failed, partial bool
+	line, data                                  []byte
+	event                                       string
+	skipLF, overflow                            bool
+	id                                          string
+	measured                                    *usage
+	runes                                       int64
 }
 
 const eventLimit = 2 << 20
@@ -115,10 +124,54 @@ func (o *sseObserver) count(ss ...string) {
 		o.runes += int64(utf8.RuneCountInString(s))
 	}
 }
+func rawContentText(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	switch trimmed[0] {
+	case '"':
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			return s
+		}
+	case '[':
+		var parts []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(trimmed, &parts) == nil {
+			var b strings.Builder
+			for _, p := range parts {
+				b.WriteString(p.Text)
+			}
+			return b.String()
+		}
+	default:
+		return string(trimmed)
+	}
+	return ""
+}
+
+func rawArguments(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			return s
+		}
+		return ""
+	}
+	return string(trimmed)
+}
+
 func (o *sseObserver) countMessage(m message) {
-	o.count(m.Content, m.Refusal, m.Reasoning)
+	o.count(rawContentText(m.Content), m.Refusal, m.Reasoning)
 	for _, tool := range m.Calls {
-		o.count(tool.Function.Name, tool.Function.Arguments)
+		o.count(tool.Function.Name, rawArguments(tool.Function.Arguments))
 	}
 }
 func (o *sseObserver) observe(b []byte, event string) {
@@ -163,13 +216,16 @@ func (o *sseObserver) observe(b []byte, event string) {
 		}
 		for _, choice := range p.Choices {
 			o.countMessage(choice.Delta)
+			if choice.FinishReason != nil && *choice.FinishReason != "" {
+				o.sawFinish = true
+			}
 		}
 	}
 }
 func hasError(p payload) bool { return len(p.Error) > 0 && string(p.Error) != "null" }
 func (o *sseObserver) countResponse(p payload) {
 	for _, item := range p.Output {
-		o.count(item.Name, item.Arguments)
+		o.count(item.Name, rawArguments(item.Arguments))
 		for _, part := range item.Content {
 			o.count(part.Text, part.Refusal)
 		}
@@ -251,6 +307,10 @@ func (s *Server) relay(ctx context.Context, w http.ResponseWriter, body io.Reade
 			return api.AttemptCancelled, true
 		}
 		if err != nil {
+			if err == io.EOF && !o.failed && !o.responses && o.sawFinish {
+				o.done = true
+				return api.AttemptCompleted, false
+			}
 			if o.failed && err == io.EOF {
 				return api.AttemptUncertain, false
 			}

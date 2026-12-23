@@ -1,9 +1,51 @@
-import { useState } from "react";
+import { useEffect, useRef, useState, type InputHTMLAttributes } from "react";
 import type { Bridge } from "../lib/bridge";
 import { toError } from "../lib/bridge";
 import { bucketLabel, dollarsToMicro, matchesQuery, microToDollarsInput, strategyLabel } from "../lib/format";
 import type { Account, BucketStatus, ModelInfo, RoutingPolicy, SimulateRouteResponse } from "../lib/types";
 import { Badge, Empty } from "../ui";
+
+function SyncedBlurInput({
+  serverValue,
+  onCommit,
+  ...rest
+}: {
+  serverValue: string;
+  onCommit: (next: string) => void;
+} & Omit<InputHTMLAttributes<HTMLInputElement>, "value" | "defaultValue" | "onChange" | "onBlur" | "onFocus">) {
+  const [draft, setDraft] = useState(serverValue);
+  const focused = useRef(false);
+  const dirty = useRef(false);
+
+  useEffect(() => {
+    if (!focused.current) {
+      setDraft(serverValue);
+      dirty.current = false;
+    }
+  }, [serverValue]);
+
+  return (
+    <input
+      {...rest}
+      value={draft}
+      onFocus={() => {
+        focused.current = true;
+      }}
+      onChange={(e) => {
+        dirty.current = true;
+        setDraft(e.target.value);
+      }}
+      onBlur={() => {
+        focused.current = false;
+        const next = draft;
+        const shouldSave = dirty.current && next !== serverValue;
+        dirty.current = false;
+        if (shouldSave) onCommit(next);
+        else setDraft(serverValue);
+      }}
+    />
+  );
+}
 
 export function RoutingView({
   query,
@@ -166,22 +208,37 @@ export function RoutingView({
                 <tr key={a.id}>
                   <td>{a.name}</td>
                   <td>
-                    <input type="number" defaultValue={a.priority} aria-label={`${a.name} priority`} onBlur={(e) => void saveAccount({ ...a, priority: Number(e.target.value) })} />
+                    <SyncedBlurInput
+                      type="number"
+                      serverValue={String(a.priority)}
+                      aria-label={`${a.name} priority`}
+                      onCommit={(next) => void saveAccount({ ...a, priority: Number(next) })}
+                    />
                   </td>
                   <td>
-                    <input type="number" defaultValue={a.weight} aria-label={`${a.name} weight`} onBlur={(e) => void saveAccount({ ...a, weight: Number(e.target.value) })} />
+                    <SyncedBlurInput
+                      type="number"
+                      serverValue={String(a.weight)}
+                      aria-label={`${a.name} weight`}
+                      onCommit={(next) => void saveAccount({ ...a, weight: Number(next) })}
+                    />
                   </td>
                   <td>
-                    <input type="number" defaultValue={a.max_concurrency} aria-label={`${a.name} concurrency`} onBlur={(e) => void saveAccount({ ...a, max_concurrency: Number(e.target.value) })} />
+                    <SyncedBlurInput
+                      type="number"
+                      serverValue={String(a.max_concurrency)}
+                      aria-label={`${a.name} concurrency`}
+                      onCommit={(next) => void saveAccount({ ...a, max_concurrency: Number(next) })}
+                    />
                   </td>
                   <td>
-                    <input
-                      defaultValue={(a.allowed_models ?? []).join(", ")}
+                    <SyncedBlurInput
+                      serverValue={(a.allowed_models ?? []).join(", ")}
                       aria-label={`${a.name} allowlist`}
-                      onBlur={(e) =>
+                      onCommit={(next) =>
                         void saveAccount({
                           ...a,
-                          allowed_models: e.target.value
+                          allowed_models: next
                             .split(",")
                             .map((s) => s.trim())
                             .filter(Boolean),
@@ -206,21 +263,21 @@ export function RoutingView({
             </strong>
             <label>
               Warn at %
-              <input
+              <SyncedBlurInput
                 type="number"
-                defaultValue={bs.bucket.warn_threshold_pct}
-                onBlur={(e) => void saveBucket(bs, { warn_threshold_pct: Number(e.target.value) })}
+                serverValue={String(bs.bucket.warn_threshold_pct)}
+                onCommit={(next) => void saveBucket(bs, { warn_threshold_pct: Number(next) })}
               />
             </label>
             <label>
               Soft cap $
-              <input
-                defaultValue={microToDollarsInput(bs.bucket.soft_cap_microusd ?? undefined)}
-                onBlur={(e) => void saveBucket(bs, { soft_cap_microusd: e.target.value ? dollarsToMicro(e.target.value) : null })}
+              <SyncedBlurInput
+                serverValue={microToDollarsInput(bs.bucket.soft_cap_microusd ?? undefined)}
+                onCommit={(next) => void saveBucket(bs, { soft_cap_microusd: next ? dollarsToMicro(next) : null })}
               />
             </label>
             <label className="inline">
-              <input type="checkbox" defaultChecked={bs.bucket.hard_cap_enabled} onChange={(e) => void saveBucket(bs, { hard_cap_enabled: e.target.checked })} />
+              <input type="checkbox" checked={bs.bucket.hard_cap_enabled} onChange={(e) => void saveBucket(bs, { hard_cap_enabled: e.target.checked })} />
               Opt-in hard cap
             </label>
           </div>
@@ -238,22 +295,22 @@ export function RoutingView({
               </span>
               <label>
                 Daily cap $
-                <input
-                  defaultValue={microToDollarsInput(cap.daily_cap_microusd ?? undefined)}
-                  onBlur={(e) => {
-                    const next = { ...caps, [m.id]: { ...cap, model_id: m.id, daily_cap_microusd: e.target.value ? dollarsToMicro(e.target.value) : null } };
-                    setDraft({ ...p, per_model_caps: next });
+                <SyncedBlurInput
+                  serverValue={microToDollarsInput(cap.daily_cap_microusd ?? undefined)}
+                  onCommit={(next) => {
+                    const updated = { ...caps, [m.id]: { ...cap, model_id: m.id, daily_cap_microusd: next ? dollarsToMicro(next) : null } };
+                    setDraft({ ...p, per_model_caps: updated });
                   }}
                 />
               </label>
               <label>
                 Max concurrency
-                <input
+                <SyncedBlurInput
                   type="number"
-                  defaultValue={cap.max_concurrency ?? ""}
-                  onBlur={(e) => {
-                    const next = { ...caps, [m.id]: { ...cap, model_id: m.id, max_concurrency: e.target.value ? Number(e.target.value) : undefined } };
-                    setDraft({ ...p, per_model_caps: next });
+                  serverValue={cap.max_concurrency == null ? "" : String(cap.max_concurrency)}
+                  onCommit={(next) => {
+                    const updated = { ...caps, [m.id]: { ...cap, model_id: m.id, max_concurrency: next ? Number(next) : undefined } };
+                    setDraft({ ...p, per_model_caps: updated });
                   }}
                 />
               </label>

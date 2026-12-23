@@ -804,3 +804,144 @@ func TestResumeCalledAfterDrainFailure(t *testing.T) {
 		t.Fatal("expected Resume after failure following Drain")
 	}
 }
+
+func TestApplyHandoffWritesRestartPlanWithoutSwapping(t *testing.T) {
+	env := newTestEnv(t, "2.0.0")
+	env.publish(t, "2.1.0", env.zipBytes(t, "tamumuxd-v2"), true)
+	helper := buildExitHelper(t)
+	resumed := false
+	u, err := New(Options{
+		Paths:          env.paths,
+		CurrentVersion: "2.0.0",
+		Channel:        "stable",
+		PublicKeyHex:   env.pubHex,
+		ManifestURL:    env.server.URL + "/release-manifest.json",
+		InstallDir:     env.installDir,
+		PackageType:    env.packageType,
+		PackageManager: "standalone",
+		OS:             runtime.GOOS,
+		Arch:           runtime.GOARCH,
+		BinaryNames:    []string{exeName("tamumuxd")},
+		HelperPath:     helper,
+		ParentPID:      os.Getpid(),
+		RestartCmd:     []string{filepath.Join(env.installDir, exeName("tamumuxd")), "--profile", "default"},
+		HealthCheckCmd: healthOKCmd(),
+		Drain:          func(ctx context.Context) error { return nil },
+		Resume:         func() { resumed = true },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !u.HandoffPending() {
+		t.Fatal("expected helper handoff")
+	}
+	if err := u.Apply(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if resumed {
+		t.Fatal("successful handoff must not resume the drained router")
+	}
+	assertFileContains(t, filepath.Join(env.installDir, exeName("tamumuxd")), "tamumuxd-v1")
+	planPath := filepath.Join(env.paths.UpdatesDir, stagingDirName, "2.1.0", updatePlanName)
+	var plan UpdatePlan
+	if err := readJSONFile(planPath, &plan); err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.RestartCmd) < 2 || plan.RestartCmd[1] != "--profile" {
+		t.Fatalf("restart cmd: %v", plan.RestartCmd)
+	}
+	if len(plan.HealthCheckCmd) == 0 {
+		t.Fatal("missing health check cmd")
+	}
+	if plan.ParentPID != os.Getpid() {
+		t.Fatalf("parent pid %d", plan.ParentPID)
+	}
+}
+
+func TestRollbackHandoffWaitsForParent(t *testing.T) {
+	env := newTestEnv(t, "2.0.0")
+	env.publish(t, "2.1.0", env.zipBytes(t, "tamumuxd-v2"), true)
+	u := env.updater(t)
+	if err := u.Apply(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	assertFileContains(t, filepath.Join(env.installDir, exeName("tamumuxd")), "tamumuxd-v2")
+
+	helper := buildExitHelper(t)
+	u.opts.ApplyInProcess = false
+	u.opts.HelperPath = helper
+	u.opts.ParentPID = os.Getpid()
+	u.opts.RestartCmd = []string{filepath.Join(env.installDir, exeName("tamumuxd")), "--profile", "default"}
+	if err := u.Rollback(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	assertFileContains(t, filepath.Join(env.installDir, exeName("tamumuxd")), "tamumuxd-v2")
+	planPath := filepath.Join(env.paths.UpdatesDir, rollbackPlanName)
+	var plan UpdatePlan
+	if err := readJSONFile(planPath, &plan); err != nil {
+		t.Fatal(err)
+	}
+	if plan.ParentPID != os.Getpid() || !plan.ConfirmDataLoss {
+		t.Fatalf("rollback plan: %+v", plan)
+	}
+
+	child := startIdleProcess(t)
+	plan.ParentPID = child.Process.Pid
+	plan.WaitParentTimeoutSec = 8
+	plan.RestartCmd = nil
+	plan.HealthCheckCmd = nil
+	done := make(chan error, 1)
+	go func() { done <- ExecuteRollback(context.Background(), plan) }()
+	time.Sleep(250 * time.Millisecond)
+	assertFileContains(t, filepath.Join(env.installDir, exeName("tamumuxd")), "tamumuxd-v2")
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = child.Process.Wait()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("rollback did not finish after parent exit")
+	}
+	assertFileContains(t, filepath.Join(env.installDir, exeName("tamumuxd")), "tamumuxd-v1")
+}
+
+func buildHelper(t *testing.T, name, code string) string {
+	t.Helper()
+	dir := t.TempDir()
+	src := filepath.Join(dir, name+".go")
+	if err := os.WriteFile(src, []byte(code), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, exeName(name))
+	cmd := exec.Command("go", "build", "-o", out, src)
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if b, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build %s: %v (%s)", name, err, b)
+	}
+	return out
+}
+
+func buildExitHelper(t *testing.T) string {
+	t.Helper()
+	return buildHelper(t, "exit-helper", "package main\nfunc main() {}\n")
+}
+
+func startIdleProcess(t *testing.T) *exec.Cmd {
+	t.Helper()
+	helper := buildHelper(t, "idle-helper", "package main\nimport \"time\"\nfunc main() { time.Sleep(20 * time.Second) }\n")
+	cmd := exec.Command(helper)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+	})
+	return cmd
+}

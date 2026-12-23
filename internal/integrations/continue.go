@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -12,6 +13,94 @@ import (
 )
 
 const continueSecret = "${{ secrets." + LocalKeyEnv + " }}"
+
+var (
+	continueEnvAssignment = regexp.MustCompile(`^[ \t]*(?:export[ \t]+)?` + LocalKeyEnv + `[ \t]*=[ \t]*`)
+	continueEnvQuoted     = regexp.MustCompile(`^(?:"(?:[^"\\]|\\.)*"|'[^']*')`)
+	continueEnvComment    = regexp.MustCompile(`(?:^|[ \t]+)#`)
+)
+
+func planContinueKey(configPath string, owned *ownership, localKey string, remove bool) (editPlan, string, error) {
+	path := filepath.Join(filepath.Dir(configPath), ".env")
+	if sameConfigPath(path, configPath) {
+		return editPlan{}, "", errors.New("Continue configuration and .env paths must be distinct")
+	}
+	src, err := readConfigFile(path)
+	if err != nil {
+		return editPlan{}, "", err
+	}
+	p := editPlan{path: path, before: src, after: src, format: previewText, private: true}
+	lines := diffLines(src.data)
+	index := -1
+	var current *string
+	var prefix, suffix string
+	for i, line := range lines {
+		line = strings.TrimPrefix(line, "\ufeff")
+		match := continueEnvAssignment.FindStringIndex(line)
+		if match == nil {
+			continue
+		}
+		raw := strings.TrimRight(line[match[1]:], "\r\n")
+		value, valid := continueEnvValue(raw)
+		if index >= 0 || !valid {
+			if remove {
+				return p, preservedSetting(LocalKeyEnv), nil
+			}
+			return p, "", errors.New("Continue .env must use a single, single-line " + LocalKeyEnv + " assignment")
+		}
+		prefix = lines[i][:len(lines[i])-len(line)+match[1]]
+		suffix = line[match[1]+len(value):]
+		index, current = i, &value
+	}
+	if !remove {
+		p.after.mode = 0o600
+	}
+	next, changed, preserved := planValue(owned.Settings, LocalKeyEnv, current, &localKey, remove)
+	if preserved {
+		return p, preservedSetting(LocalKeyEnv), nil
+	}
+	if !changed {
+		return p, "", nil
+	}
+	switch {
+	case next == nil:
+		comment := strings.TrimLeft(suffix, " \t")
+		if strings.HasPrefix(comment, "#") {
+			lines[index] = comment
+		} else {
+			lines[index] = ""
+		}
+		p.after.data = strings.Join(lines, "")
+	case index >= 0:
+		// An empty value followed immediately by a comment needs a delimiter.
+		if strings.HasPrefix(suffix, "#") && *next != "" {
+			suffix = " " + suffix
+		}
+		lines[index] = prefix + *next + suffix
+		p.after.data = strings.Join(lines, "")
+	default:
+		p.after.data = src.data
+		nl := newline(src.data)
+		if src.data != "" && !strings.HasSuffix(src.data, "\n") {
+			p.after.data += nl
+		}
+		p.after.data += LocalKeyEnv + "=" + *next + nl
+		p.after.exists = true
+	}
+	return p, "", nil
+}
+
+func continueEnvValue(raw string) (string, bool) {
+	if strings.HasPrefix(raw, "'") || strings.HasPrefix(raw, `"`) {
+		value := continueEnvQuoted.FindString(raw)
+		rest := strings.TrimSpace(raw[len(value):])
+		return value, value != "" && (rest == "" || strings.HasPrefix(rest, "#"))
+	}
+	if comment := continueEnvComment.FindStringIndex(raw); comment != nil {
+		raw = raw[:comment[0]]
+	}
+	return strings.TrimRight(raw, " \t"), true
+}
 
 func continueYAML(path string) bool {
 	switch strings.ToLower(filepath.Ext(path)) {

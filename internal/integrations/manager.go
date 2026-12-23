@@ -38,14 +38,94 @@ func FileBacked(id string) bool {
 	return false
 }
 
+const openCodeProbeTTL = 60 * time.Second
+
+type openCodeProbeCache struct {
+	mu      sync.Mutex
+	valid   bool
+	at      time.Time
+	bin     string
+	version string
+	modTime time.Time
+	size    int64
+}
+
 type Manager struct {
-	paths        config.Paths
-	mu           sync.Mutex
-	findOpenCode func(context.Context) (string, string)
+	paths         config.Paths
+	mu            sync.Mutex
+	findOpenCode  func(context.Context) (string, string)
+	openCodeProbe func(context.Context) (string, string)
+	openCodeRun   func(context.Context, string, string, string, ...string) ([]byte, error)
+	userEnv       func(string, func(*string) (*string, error)) (bool, error)
+	probeCache    openCodeProbeCache
+	probeTTL      time.Duration
 }
 
 func NewManager(paths config.Paths) *Manager {
-	return &Manager{paths: paths, findOpenCode: detectOpenCode}
+	m := &Manager{
+		paths:         paths,
+		openCodeProbe: detectOpenCode,
+		openCodeRun:   runOpenCodeAccountCommand,
+		probeTTL:      openCodeProbeTTL,
+	}
+	if runtime.GOOS == "windows" {
+		m.userEnv = updateUserEnv
+	}
+	return m
+}
+
+func (m *Manager) invalidateOpenCodeCache() {
+	m.probeCache.mu.Lock()
+	m.probeCache.valid = false
+	m.probeCache.mu.Unlock()
+}
+
+func (m *Manager) probeOpenCode(ctx context.Context) (string, string) {
+	// Tests may override findOpenCode directly; bypass the cache when set.
+	if m.findOpenCode != nil {
+		return m.findOpenCode(ctx)
+	}
+	probe := m.openCodeProbe
+	if probe == nil {
+		probe = detectOpenCode
+	}
+	ttl := m.probeTTL
+	if ttl <= 0 {
+		ttl = openCodeProbeTTL
+	}
+	now := time.Now()
+	m.probeCache.mu.Lock()
+	if m.probeCache.valid && now.Sub(m.probeCache.at) < ttl {
+		bin, ver, mod, sz := m.probeCache.bin, m.probeCache.version, m.probeCache.modTime, m.probeCache.size
+		m.probeCache.mu.Unlock()
+		if bin == "" {
+			return "", ""
+		}
+		if info, err := os.Stat(bin); err == nil && !info.IsDir() && info.ModTime().Equal(mod) && info.Size() == sz {
+			return bin, ver
+		}
+	} else {
+		m.probeCache.mu.Unlock()
+	}
+
+	bin, ver := probe(ctx)
+	var mod time.Time
+	var sz int64
+	if bin != "" {
+		if info, err := os.Stat(bin); err == nil && !info.IsDir() {
+			mod = info.ModTime()
+			sz = info.Size()
+		}
+	}
+	m.probeCache.mu.Lock()
+	m.probeCache.valid = true
+	m.probeCache.at = time.Now()
+	m.probeCache.bin = bin
+	m.probeCache.version = ver
+	m.probeCache.modTime = mod
+	m.probeCache.size = sz
+	m.probeCache.mu.Unlock()
+	return bin, ver
 }
 
 func (m *Manager) List(ctx context.Context) []api.IntegrationStatus {
@@ -79,7 +159,7 @@ func (m *Manager) describe(ctx context.Context, id, configPath string) (api.Inte
 	case "opencode":
 		s.Name = "OpenCode"
 		s.SupportsStreaming, s.SupportsTools = true, true
-		bin, v := m.findOpenCode(ctx)
+		bin, v := m.probeOpenCode(ctx)
 		s.Detected, s.Version = bin != "", v
 		s.Supported = supportedVersion(v)
 		switch {
@@ -93,7 +173,7 @@ func (m *Manager) describe(ctx context.Context, id, configPath string) (api.Inte
 	case "continue":
 		s.Name, s.Supported = "Continue", true
 		s.SupportsStreaming, s.SupportsTools = true, true
-		s.Notes = "Continue YAML resolves the local key from its .env secret sources. Use a private, untracked .env file for IDE setup."
+		s.Notes = "Setup syncs the local bearer key to Continue's private .env file."
 	case "cline":
 		s.Name, s.Supported = "Cline", true
 		s.SupportsStreaming, s.SupportsTools = true, true
@@ -117,21 +197,28 @@ func (m *Manager) describe(ctx context.Context, id, configPath string) (api.Inte
 		return s, err
 	}
 	s.ConfigPath = path
+	if s.ID == "zed" && m.isolatedProfile() {
+		s.Notes = "Set TAMUMUX_API_KEY in the Zed environment or enter the local bearer key in Zed's AI settings."
+	}
 	if s.ID == "continue" {
 		_, err := os.Stat(path)
 		s.Detected = err == nil
 		if !continueYAML(path) {
-			s.Notes = "Continue's legacy JSON loader resolves the local key from its env array and private .env. Reload the selected Continue configuration after changing it."
+			s.Notes += " Reload the selected configuration if you're using Continue's legacy JSON format."
 		}
 	}
 	return s, nil
+}
+
+func (m *Manager) isolatedProfile() bool {
+	return (m.paths.Profile != "" && m.paths.Profile != config.DefaultProfile) || os.Getenv("TAMUMUX_HOME") != ""
 }
 
 func (m *Manager) configPath(id, explicit string) (string, error) {
 	if explicit != "" {
 		return filepath.Abs(explicit)
 	}
-	if (m.paths.Profile != "" && m.paths.Profile != config.DefaultProfile) || os.Getenv("TAMUMUX_HOME") != "" {
+	if m.isolatedProfile() {
 		if m.paths.RootDir == "" {
 			return "", errors.New("an isolated profile requires a root directory")
 		}
@@ -158,6 +245,9 @@ func (m *Manager) configPath(id, explicit string) (string, error) {
 	case "claude-code":
 		return chooseConfig(filepath.Join(root, ".claude"), id), nil
 	case "codex":
+		if dir := os.Getenv("CODEX_HOME"); dir != "" {
+			return filepath.Abs(chooseConfig(dir, id))
+		}
 		return chooseConfig(filepath.Join(root, ".codex"), id), nil
 	case "zed":
 		return filepath.Abs(chooseConfig(zedConfigDir(runtime.GOOS, root, os.Getenv), id))
@@ -202,6 +292,9 @@ func (m *Manager) VerifyConfig(ctx context.Context, id, configPath string) (api.
 }
 
 func (m *Manager) verify(ctx context.Context, id, configPath string, options ...VerifyOptions) (api.IntegrationStatus, error) {
+	if strings.EqualFold(id, "opencode") {
+		m.invalidateOpenCodeCache()
+	}
 	status, err := m.Status(ctx, id, configPath)
 	if err != nil {
 		return status, err

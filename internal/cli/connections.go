@@ -27,12 +27,13 @@ func (a *app) integration(group string, args []string) error {
 	}
 	f := options(group + " " + op)
 	var req ipc.IntegrationActionRequest
-	var verify bool
+	var verify, noSyncKey bool
 	f.StringVar(&req.ConfigPath, "config", "", "client configuration path")
 	if op == "install" || op == "connect" {
 		f.StringVar(&req.ModelID, "model", "", "gateway model ID")
-		if id == "opencode" {
-			f.BoolVar(&req.SyncServiceEnv, "sync-env", true, "sync local key to OpenCode service and reload")
+		if integrations.FileBacked(id) {
+			f.BoolVar(&req.SyncServiceEnv, "sync-env", true, "sync the local bearer key to the client")
+			f.BoolVar(&noSyncKey, "no-sync-key", false, "skip local bearer key sync")
 		}
 	}
 	if op != "demo" && op != "status" {
@@ -78,7 +79,14 @@ func (a *app) integration(group string, args []string) error {
 	}
 
 	remove := op == "remove" || op == "disconnect"
+	req.SyncServiceEnv = req.SyncServiceEnv && !noSyncKey && !req.DryRun
 	online := a.client.Ping(a.ctx) == nil
+	if !online && req.SyncServiceEnv {
+		if err := a.client.EnsureRunning(a.ctx); err != nil {
+			return a.control(err, api.ExitDaemonDown)
+		}
+		online = true
+	}
 	action := m.Install
 	if remove {
 		action = m.Remove
@@ -89,9 +97,6 @@ func (a *app) integration(group string, args []string) error {
 			action = a.client.RemoveIntegration
 		}
 	}
-	if req.DryRun {
-		req.SyncServiceEnv = false
-	}
 	if !remove && online && req.ModelID == "" && integrations.FileBacked(id) {
 		if models, err := a.client.ListModels(a.ctx, false); err == nil {
 			integrations.FillModelSelection(id, &req, models)
@@ -100,6 +105,7 @@ func (a *app) integration(group string, args []string) error {
 	if !req.DryRun && !a.machine {
 		preview := req
 		preview.DryRun = true
+		preview.SyncServiceEnv = false
 		change, err := action(a.ctx, id, preview)
 		if err != nil {
 			return err
@@ -118,12 +124,6 @@ func (a *app) integration(group string, args []string) error {
 	}
 	if result.BackupPath != "" {
 		message += "\nBackup: " + result.BackupPath
-	}
-	if !remove && !req.DryRun && (id == "opencode" || id == "continue") && result.Status.Configured {
-		message += "\n" + result.Status.Notes
-		if id == "opencode" {
-			message += "\nSet " + integrations.LocalKeyEnv + " in the OpenCode server environment. Obtain the local key with tamumux keys local-copy."
-		}
 	}
 	return a.emit(result, strings.TrimSpace(message))
 }

@@ -415,7 +415,23 @@ func (s *Store) GetSessionPin(responseID string) (accountID, credID, model strin
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", "", false, nil
 	}
-	return accountID, credID, model, err == nil, err
+	if err != nil {
+		return "", "", "", false, err
+	}
+	_ = s.TouchSessionPin(responseID)
+	return accountID, credID, model, true, nil
+}
+
+// TouchSessionPin refreshes created_at so an active session is not pruned while
+// the client is still reusing the pin.
+func (s *Store) TouchSessionPin(responseID string) error {
+	if responseID == "" {
+		return invalid("session pin needs a response")
+	}
+	return s.write(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE session_pins SET created_at=? WHERE response_id=?`, time.Now().UnixNano(), responseID)
+		return err
+	})
 }
 
 // PruneSessionPins drops pins created before the cutoff.
