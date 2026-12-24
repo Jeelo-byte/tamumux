@@ -2,6 +2,15 @@
 
 All notable changes to TamuMux are documented in this file.
 
+## [2.3.0] - 2026-12-24
+
+### Added
+- **Live Online + Embedded 97-Model Reference Pricing Catalog**: Expanded the built-in pricing catalog (`internal/accounting/pricing.json`) to cover the live Texas A&M (`chat-api.tamu.ai`) model catalog (Claude 4.5–5.6, GPT-4.1/5.x/6.x, Gemini 2.5–4.x, and open-weights/TAMUS-hosted reference rates) alongside legacy families, mirrored to GitHub Pages (`site/pricing.json` → `https://jeelo-byte.github.io/tamumux/pricing.json`).
+- **Two-Copy Online Pricing Sync & Custom Override Precedence**: Added SQLite schema v2 (`catalog_prices` and `catalog_meta` tables with automatic `v1 → v2` migration), serialized ETag-aware background and on-demand sync (`POST /control/v1/prices/sync`, `GET /control/v1/prices/catalog`, CLI `tamumux models price-list|price-sync|price-reset`), and strict 3-tier precedence (**User custom overrides → Synced online catalog → Embedded built-in catalog**).
+- **Token & Prompt-Cache Breakdown + Estimated Cache Savings**: Added per-attempt `cache_savings` accounting (`ComputeCacheSavings`) with automatic historical backfill, uncached input (`input - cached`), processed tokens (`input + output`), cache hit %, and estimated USD savings across SQLite, Usage reports, CSV/JSON exports, CLI `tamumux usage show`, Overview today metrics, and a live SSE-refreshed **Token & cache breakdown** card with stacked bar and breakdown columns in the Desktop Usage view.
+- **Desktop Model Pricing Editor**: Added a searchable **Model pricing & online catalog** section in the Usage view with live sync status, one-click **Sync online prices**, USD/1M token rate editing, and custom override **Reset** back to catalog defaults.
+- **Anthropic-Style Usage Fallback**: Added `cache_read_input_tokens` fallback parsing in `internal/gateway/stream.go` alongside OpenAI `prompt_tokens_details.cached_tokens` / `input_tokens_details.cached_tokens`.
+
 ## [2.2.4] - 2026-12-24
 
 ### Fixed
