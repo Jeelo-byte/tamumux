@@ -2,6 +2,15 @@
 
 All notable changes to TamuMux are documented in this file.
 
+## [2.3.1] - 2026-12-24
+
+### Added
+- **Streaming `include_usage` Auto-Injection (`/v1/chat/completions`)**: Automatically injects `stream_options: {"include_usage": true}` on streaming chat completion requests when clients omit `stream_options` (preserving explicit client settings and `/v1/responses`), and enables `includeUsage: true` in generated OpenCode provider configs so upstream providers emit measured token & cache usage.
+- **OpenCode Auto-Adopt & `--adopt` Repair Flow**: Automatically adopts unmodified stale TamuMux-generated loopback provider blocks in `opencode.jsonc` (such as after a profile reset) while keeping customized providers protected unless `--adopt` is explicitly passed (`tamumux opencode install --adopt` / `tamumux connect opencode --adopt`).
+- **Long-Context Tiered Pricing (SQLite v3)**: Added optional long-context threshold and tiered input/cached/output rates (`long_context_threshold_tokens`, `long_input_microusd_per_mtok`, `long_output_microusd_per_mtok`, `long_cached_input_microusd_per_mtok`) with automatic `v1/v2 → v3` migration, verified `>100k`/`>272k` tiers across 14 models in `pricing.json` + `site/pricing.json`, automatic tier selection in `ComputeCost` and `ComputeCacheSavings`, and optional long-context rate editing + tier badges in the Desktop Usage pricing UI.
+- **TUI & macOS Menu Bar / Atoll Cache Parity**: Added today's cache hit % and estimated cache savings to the TUI Overview, Usage header/model rows, macOS menu bar, and Atoll Dynamic Island summary, plus a `y` hotkey in the TUI Models view to sync online reference prices.
+- **Online Pricing Catalog URL Setting**: Added an **Online pricing catalog URL** field in Desktop Activity & Settings (`pricing_catalog_url`, blank for default GitHub Pages feed or `disabled` for offline built-in catalog only).
+
 ## [2.3.0] - 2026-12-24
 
 ### Added

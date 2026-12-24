@@ -309,7 +309,7 @@ jobs:
               "version": version,
               "channel": "stable",
               "published_at": datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-              "release_notes": f"TamuMux {version} adds a 97-model online+embedded pricing catalog with custom overrides and T3 Code-style token & prompt-cache savings tracking.",
+              "release_notes": f"TamuMux {version} adds a 97-model online+embedded pricing catalog with long-context tiers, streaming usage injection, OpenCode auto-adopt repair, and full GUI/TUI/menu-bar cache savings telemetry.",
               "artifacts": artifacts,
           }
           (dist / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -360,8 +360,9 @@ jobs:
           Older updaters may stop after downloading the installer. On macOS, choose **File > Stop Service & Quit**, open the ${VERSION} DMG, drag **TamuMux** into **Applications** and choose **Replace**. Reopen TamuMux and click **Start Service** if needed. For Homebrew, run **brew upgrade --cask tamumux**.
 
           ### Highlights
-          - **Live Online + Embedded 97-Model Pricing Catalog**: Covers the live Texas A&M (\`chat-api.tamu.ai\`) model catalog (Claude 4.5–5.6, GPT-4.1/5.x/6.x, Gemini 2.5–4.x, and open-weights reference rates) with automatic ETag sync from GitHub Pages (\`https://jeelo-byte.github.io/tamumux/pricing.json\`), offline embedded fallback, and full custom override editing/reset in the Desktop UI and CLI.
-          - **Token & Prompt-Cache Breakdown + Estimated Savings**: Tracks processed tokens, uncached vs. cached input, cache hit rate %, output/reasoning tokens, and estimated USD cache savings (with automatic backfill on upgrade) across Overview, Usage tables/charts, CSV/JSON exports, and CLI (\`tamumux usage show\`).
+          - **Live Online + Embedded 97-Model Pricing Catalog with Long-Context Tiers**: Covers the live Texas A&M (\`chat-api.tamu.ai\`) model catalog (Claude 4.5–5.6, GPT-4.1/5.x/6.x, Gemini 2.5–4.x, and open-weights reference rates) including verified \`>100k\`/\`>272k\` long-context pricing tiers, automatic ETag sync from GitHub Pages (\`https://jeelo-byte.github.io/tamumux/pricing.json\`), configurable catalog URL in Settings, offline embedded fallback, and full custom override editing/reset in the Desktop UI and CLI.
+          - **Token & Prompt-Cache Breakdown + Estimated Savings (GUI, TUI, Menu Bar & CLI)**: Tracks processed tokens, uncached vs. cached input, cache hit rate %, output/reasoning tokens, and estimated USD cache savings (with automatic backfill on upgrade and automatic \`stream_options.include_usage\` injection on streaming chat completions).
+          - **Smarter OpenCode Repair & Auto-Adopt**: Automatically adopts stale TamuMux loopback provider blocks after profile resets and supports explicit \`--adopt\` while protecting manually customized configs.
           - **Full Bundled Updates & Recovery**: One confirmation updates the service, CLI/TUI, updater, bundled desktop app and OpenCode plugin together with automatic desktop reopen and recovery guidance.
 
           ### Install

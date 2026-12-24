@@ -24,13 +24,13 @@
 **WinGet** *(uses the release's WinGet 1.6 manifests; run `winget settings --enable LocalManifestFiles` once in an elevated terminal until `Jeelo-byte.TamuMux` is published to `microsoft/winget-pkgs`)*:
 
 ```powershell
-$d="$env:TEMP\tamumux-wg"; mkdir $d -Force | Out-Null; curl.exe -fsSLo "$d.tgz" https://github.com/Jeelo-byte/tamumux/releases/download/v2.3.0/winget-manifests-2.3.0.tar.gz; tar -xzf "$d.tgz" -C $d; winget install --manifest $d
+$d="$env:TEMP\tamumux-wg"; mkdir $d -Force | Out-Null; curl.exe -fsSLo "$d.tgz" https://github.com/Jeelo-byte/tamumux/releases/download/v2.3.1/winget-manifests-2.3.1.tar.gz; tar -xzf "$d.tgz" -C $d; winget install --manifest $d
 ```
 
 **PowerShell** *(direct per-user installer, no admin required)*:
 
 ```powershell
-$f="$env:TEMP\TamuMux-Setup.exe"; curl.exe -fsSLo $f https://github.com/Jeelo-byte/tamumux/releases/download/v2.3.0/TamuMux-Setup-2.3.0-windows-amd64.exe; & $f /SILENT /NORESTART
+$f="$env:TEMP\TamuMux-Setup.exe"; curl.exe -fsSLo $f https://github.com/Jeelo-byte/tamumux/releases/download/v2.3.1/TamuMux-Setup-2.3.1-windows-amd64.exe; & $f /SILENT /NORESTART
 ```
 
 ### macOS (Apple Silicon / arm64)
@@ -52,13 +52,13 @@ xattr -dr com.apple.quarantine /Applications/TamuMux.app
 **Debian / Ubuntu (`.deb` via `apt`)**:
 
 ```bash
-curl -fsSLo /tmp/tamumux.deb https://github.com/Jeelo-byte/tamumux/releases/download/v2.3.0/tamumux_2.3.0_amd64.deb && sudo apt install -y /tmp/tamumux.deb
+curl -fsSLo /tmp/tamumux.deb https://github.com/Jeelo-byte/tamumux/releases/download/v2.3.1/tamumux_2.3.1_amd64.deb && sudo apt install -y /tmp/tamumux.deb
 ```
 
 **AppImage** *(any x64 distro)*:
 
 ```bash
-curl -fsSLO https://github.com/Jeelo-byte/tamumux/releases/download/v2.3.0/TamuMux-2.3.0-linux-amd64.AppImage && chmod +x TamuMux-2.3.0-linux-amd64.AppImage && ./TamuMux-2.3.0-linux-amd64.AppImage
+curl -fsSLO https://github.com/Jeelo-byte/tamumux/releases/download/v2.3.1/TamuMux-2.3.1-linux-amd64.AppImage && chmod +x TamuMux-2.3.1-linux-amd64.AppImage && ./TamuMux-2.3.1-linux-amd64.AppImage
 ```
 
 > Direct installers, portable ZIPs, headless CLI tarballs, `SHA256SUMS.txt`, and Ed25519-signed manifests are on **[GitHub Releases](https://github.com/Jeelo-byte/tamumux/releases/latest)**.
