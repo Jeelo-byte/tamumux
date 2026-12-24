@@ -1,7 +1,7 @@
-# Homebrew Cask for TamuMux 2.2.4 (generated; do not hand-edit in CI output).
+# Homebrew Cask for TamuMux 2.3.1 (generated; do not hand-edit in CI output).
 cask "tamumux" do
-  version "2.2.4"
-  sha256 "c81f0186fa64d8504d5faedd2532a1eb8f69f95bb064ccd06b7eeb3d31378c71"
+  version "2.3.1"
+  sha256 "13ccc879749f7420e78113600a0e23703754d692584b5052ddc7fddf42cafa50"
 
   url "https://github.com/Jeelo-byte/tamumux/releases/download/v#{version}/TamuMux-#{version}-macos-arm64.dmg",
       verified: "github.com/Jeelo-byte/tamumux/"
