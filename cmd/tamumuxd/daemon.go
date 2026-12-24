@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -43,6 +44,7 @@ type Daemon struct {
 	gateway      *gateway.Server
 	integrations *integrations.Manager
 	updater      *updater.Updater
+	updating     atomic.Bool
 	bus          *ipc.EventBus
 
 	lock         *ipc.InstanceLock
@@ -202,6 +204,9 @@ func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
 	helperPath := ""
 	installDir := ""
 	if exe, err := os.Executable(); err == nil {
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
 		installDir = filepath.Dir(exe)
 		cand := filepath.Join(installDir, helperName)
 		if _, statErr := os.Stat(cand); statErr == nil {

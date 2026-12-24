@@ -253,6 +253,14 @@ func (a *app) update(args []string) error {
 		if info.LatestVersion != "" {
 			text += "\nLatest version: " + info.LatestVersion
 		}
+		if info.LastFailure != "" {
+			text += "\nPrevious update: " + info.LastFailure
+		}
+		if info.UpdateAvailable {
+			text += "\nRun tamumux update apply to update all installed components."
+		} else if info.Diagnostic == "" {
+			text += "\nTamuMux is up to date."
+		}
 		if info.Diagnostic != "" {
 			text += "\n" + info.Diagnostic
 		}

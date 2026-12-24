@@ -35,7 +35,15 @@
 - Run `tamumux opencode status` to inspect configuration and plugin state, `tamumux opencode install` to repair idempotently, or `tamumux opencode remove` to cleanly remove only TamuMux-owned entries.
 
 ## 7. Failed Updates & Rollback
-- Development builds (`Channel=dev`) have no pinned Ed25519 public key and intentionally refuse `update apply` with a clear diagnostic.
-- If an official signed upgrade fails health checks after swapping binaries, `tamumux-updater` automatically restores the previous verified binaries and SQLite/config snapshot.
-- To roll back manually: run `tamumux update rollback` (add `--confirm-data-loss` if new usage records were written since the backup).
-- If installed via `.deb`, Homebrew, or WinGet, TamuMux respects package-manager ownership and directs you to upgrade via `apt`, `brew upgrade --cask tamumux`, or `winget upgrade Jeelo-byte.TamuMux`.
+
+Run `tamumux update check` to see the current service version and any previous installation error. If the service is offline, choose **Start Service** or run `tamumux start`. The desktop app can show the previous error even while the service is stopped.
+
+When an automatic install cannot finish, TamuMux tries to show the verified download in Finder, File Explorer or the Linux file manager. If no file manager is available, follow the path and instructions in the error. An unverified download is never offered for manual installation.
+
+- **macOS direct install**. Choose **File > Stop Service & Quit**. Open the DMG, drag TamuMux to Applications, choose **Replace**, then reopen TamuMux and start the service if needed. If an older version reports `native package cannot be applied by binary swap`, use **Shift+Command+G** in Finder and enter `~/Library/Application Support/TamuMux/updates/staging/`. Open the version folder for the verified DMG. Older releases need a one-time manual upgrade to a build containing the new updater.
+- **macOS trust**. The release workflow ad-hoc signs the app. The DMG has no Apple Developer ID signature or notarization. TamuMux verifies the publisher's Ed25519 signature on the release manifest, checks the DMG size and SHA-256 and verifies the app's code signature before replacing the bundle. Allow any macOS approval prompt you trust. For a verified manual download blocked by Gatekeeper, use **System Settings > Privacy & Security > Open Anyway**.
+- **Windows**. Close any other open TamuMux sessions before running the verified Setup file. If using the portable ZIP, stop the service and extract into the same folder.
+- **Linux**. Approve the system prompt for the Debian package. On a headless system, run the displayed `sudo apt install` command with the verified local file. For an AppImage, make the download executable and replace the original file at the same path.
+- **Package managers**. Homebrew and WinGet upgrades may lag the release. Retry with `brew upgrade --cask tamumux` or `winget upgrade Jeelo-byte.TamuMux` when available. Restart TamuMux afterwards.
+
+Direct macOS bundle, AppImage and portable updates restore the previous installation and data snapshot if the new service fails its health check. If rollback is available, use `tamumux update rollback --confirm-data-loss` only after accepting that newer records can be lost. Installer-managed installations require their own recovery tools. Development builds without a pinned update key cannot install signed updates.

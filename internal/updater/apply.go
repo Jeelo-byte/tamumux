@@ -2,41 +2,85 @@ package updater
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 )
 
-// ApplyPlan waits for the parent process, swaps binaries, health-checks, and
-// automatically restores the previous snapshot if swap, restart, or health-check fails.
-func ApplyPlan(ctx context.Context, plan UpdatePlan) error {
+// ApplyPlan waits for the daemon and requesting GUI, installs the verified
+// release, then checks the restarted service. System installers own recovery.
+func ApplyPlan(ctx context.Context, plan UpdatePlan) (result error) {
+	defer func() {
+		if result != nil && plan.FailureFile != "" {
+			result = guidedFailure(plan.PackageType, plan.Payload, plan.PayloadSHA256, result, plan.ParentPID > 0)
+			_ = writeJSONFile(plan.FailureFile, result.Error())
+		}
+		if len(plan.DesktopCmd) > 0 {
+			if err := reopenDesktop(plan.DesktopCmd); err != nil && plan.FailureFile != "" && result == nil {
+				_ = writeJSONFile(plan.FailureFile, fmt.Sprintf("Reopen TamuMux to continue. %v", err))
+			}
+		}
+	}()
 	if err := waitForPID(plan.ParentPID, time.Duration(plan.WaitParentTimeoutSec)*time.Second); err != nil {
 		return err
 	}
-	if err := swapBinaries(plan); err != nil {
-		_ = rollbackPlan(plan)
-		return fmt.Errorf("swap binaries: %w", err)
+	if err := waitForDesktop(plan); err != nil {
+		_ = startRestart(plan.RestartCmd)
+		return err
 	}
-	restarted := false
-	if len(plan.RestartCmd) > 0 {
-		if err := startRestart(plan.RestartCmd); err != nil {
-			_ = rollbackPlan(plan)
-			_ = restartAfterRollback(ctx, plan)
-			return fmt.Errorf("restart after update: %w", err)
+	native := plan.PackageType == "dmg" || systemInstaller(plan.PackageType)
+	if native {
+		if err := installNative(ctx, plan); err != nil {
+			// The DMG exchange is atomic. Native installers own their recovery.
+			_ = startRestart(plan.RestartCmd)
+			return fmt.Errorf("install %s: %w", plan.PackageType, err)
 		}
-		restarted = true
+	} else if err := swapBinaries(plan); err != nil {
+		return recoverUpdate(plan, fmt.Errorf("swap binaries: %w", err))
+	}
+
+	var child *exec.Cmd
+	if len(plan.RestartCmd) > 0 {
+		child = detachedCommand(plan.RestartCmd[0], plan.RestartCmd[1:]...)
+		if err := child.Start(); err != nil {
+			return recoverUpdate(plan, fmt.Errorf("restart after update: %w", err))
+		}
 	}
 	if len(plan.HealthCheckCmd) > 0 {
-		if err := checkHealth(ctx, plan, restarted); err != nil {
-			_ = rollbackPlan(plan)
-			_ = restartAfterRollback(ctx, plan)
-			return fmt.Errorf("health-check failed, rolled back: %w", err)
+		if err := checkHealth(ctx, plan, child != nil); err != nil {
+			failure := fmt.Errorf("health-check failed: %w", err)
+			if systemInstaller(plan.PackageType) {
+				return failure
+			}
+			// Do not restore SQLite or a running executable under the new daemon.
+			if err := stopForRestore(ctx, plan, child); err != nil {
+				return fmt.Errorf("%w. Could not stop the new service for rollback: %v", failure, err)
+			}
+			return recoverUpdate(plan, failure)
 		}
 	}
+	if child != nil {
+		_ = child.Process.Release()
+	}
 	return nil
+}
+
+func recoverUpdate(plan UpdatePlan, failure error) error {
+	if systemInstaller(plan.PackageType) {
+		return failure
+	}
+	if err := rollbackPlan(plan); err != nil {
+		failure = fmt.Errorf("%w. Restore also failed: %v", failure, err)
+	}
+	if err := startRestart(plan.RestartCmd); err != nil {
+		return fmt.Errorf("%w. Reopen TamuMux to restart the service: %v", failure, err)
+	}
+	return failure
 }
 
 // RollbackPlan waits for the parent process when requested, restores the
@@ -52,6 +96,13 @@ func ExecuteRollback(ctx context.Context, plan UpdatePlan) error {
 	if err := waitForPID(plan.ParentPID, timeout); err != nil {
 		return err
 	}
+	if err := waitForDesktop(plan); err != nil {
+		_ = startRestart(plan.RestartCmd)
+		return err
+	}
+	if len(plan.DesktopCmd) > 0 {
+		defer reopenDesktop(plan.DesktopCmd)
+	}
 	if !plan.ConfirmDataLoss && plan.DatabaseFile != "" && plan.BackupDir != "" {
 		newer, err := databaseHasNewerRecords(plan.DatabaseFile, filepath.Join(plan.BackupDir, "tamumux.db"))
 		if err != nil {
@@ -62,6 +113,7 @@ func ExecuteRollback(ctx context.Context, plan UpdatePlan) error {
 		}
 	}
 	if err := rollbackPlan(plan); err != nil {
+		_ = startRestart(plan.RestartCmd)
 		return err
 	}
 	restarted := false
@@ -84,13 +136,6 @@ func rollbackPlan(plan UpdatePlan) error {
 		return ErrNoBackup
 	}
 	return restoreSnapshot(plan.BackupDir, plan.DatabaseFile, plan.ConfigFile, plan.InstallDir)
-}
-
-func restartAfterRollback(_ context.Context, plan UpdatePlan) error {
-	if len(plan.RestartCmd) == 0 {
-		return nil
-	}
-	return startRestart(plan.RestartCmd)
 }
 
 func startRestart(args []string) error {
@@ -121,7 +166,7 @@ func checkHealth(ctx context.Context, plan UpdatePlan, poll bool) error {
 			}
 			return last
 		}
-		last = runCmd(ctx, plan.HealthCheckCmd, attempt)
+		last = runHealthProbe(ctx, plan, attempt)
 		if last == nil {
 			return nil
 		}
@@ -205,6 +250,36 @@ func replaceFile(src, dest string) error {
 	if err := os.Rename(tmp, dest); err != nil {
 		_ = os.Remove(tmp)
 		return err
+	}
+	return nil
+}
+
+func runHealthProbe(ctx context.Context, plan UpdatePlan, timeout time.Duration) error {
+	args := plan.HealthCheckCmd
+	if len(args) < 2 || args[len(args)-2] != "status" || args[len(args)-1] != "--json" {
+		return runCmd(ctx, args, timeout)
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	hideWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return err
+	}
+	var status struct {
+		Running bool
+		Version string
+	}
+	if err := json.Unmarshal(out, &status); err != nil {
+		return err
+	}
+	want := plan.Version
+	if want == "" {
+		want = plan.OldVersion
+	}
+	if !status.Running || strings.TrimPrefix(status.Version, "v") != strings.TrimPrefix(want, "v") {
+		return fmt.Errorf("expected service %s, found %s", want, status.Version)
 	}
 	return nil
 }

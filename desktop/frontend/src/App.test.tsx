@@ -820,6 +820,23 @@ describe("TamuMux desktop parity", () => {
     expect(screen.queryByTestId("update-banner")).not.toBeInTheDocument();
   });
 
+  it("confirms the same full update from Activity and keeps recovery steps visible", async () => {
+    const user = userEvent.setup();
+    const { bridge } = mount();
+    await ready();
+    await user.keyboard("6");
+    await user.click(await screen.findByRole("button", { name: "Check for updates" }));
+    bridge.ApplyUpdate = async () => { throw new Error("control API (400): Open the DMG and choose Replace in Applications."); };
+    await user.click(screen.getByRole("button", { name: "Apply update" }));
+    const dialog = await screen.findByRole("dialog", { name: "Update TamuMux to v2.0.1?" });
+    expect(dialog).toHaveTextContent("CLI/TUI");
+    expect(dialog).toHaveTextContent("desktop app");
+    await user.click(within(dialog).getByRole("button", { name: "Update now" }));
+    const guidance = await screen.findByText("Open the DMG and choose Replace in Applications.");
+    expect(guidance.closest('[role="alert"]')).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Apply update" })).toBeEnabled();
+  });
+
   it("dismisses the launch update banner for the current session", async () => {
     const user = userEvent.setup();
     const bridge = createMockBridge();

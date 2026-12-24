@@ -30,6 +30,13 @@ type BinarySwap struct {
 
 // UpdatePlan is written before invoking tamumux-updater.
 type UpdatePlan struct {
+	SystemdUnit          string       `json:"systemd_unit,omitempty"`
+	PackageType          string       `json:"package_type,omitempty"`
+	Payload              string       `json:"payload,omitempty"`
+	PayloadSHA256        string       `json:"payload_sha256,omitempty"`
+	DesktopPID           int          `json:"desktop_pid,omitempty"`
+	DesktopCmd           []string     `json:"desktop_cmd,omitempty"`
+	FailureFile          string       `json:"failure_file,omitempty"`
 	Version              string       `json:"version"`
 	OldVersion           string       `json:"old_version"`
 	InstallDir           string       `json:"install_dir"`
@@ -49,6 +56,8 @@ type UpdatePlan struct {
 
 // BackupMeta records snapshot provenance for rollback safeguards.
 type BackupMeta struct {
+	PackageType    string            `json:"package_type,omitempty"`
+	BundleSHA256   string            `json:"bundle_sha256,omitempty"`
 	OldVersion     string            `json:"old_version"`
 	NewVersion     string            `json:"new_version,omitempty"`
 	CreatedAt      string            `json:"created_at"`

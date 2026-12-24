@@ -4,7 +4,7 @@ import "strings"
 
 func nativePackageType(packageType string) bool {
 	switch strings.ToLower(strings.TrimSpace(packageType)) {
-	case "inno", "dmg", "pkg":
+	case "inno", "dmg", "pkg", "deb", "appimage":
 		return true
 	default:
 		return false

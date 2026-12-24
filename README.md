@@ -117,6 +117,14 @@ flowchart LR
 
 ---
 
+## Updating TamuMux
+
+Choose **Service > Check for Updates** in the desktop app, press **U** when the terminal dashboard offers an update, or run `tamumux update apply`. Automatic checks announce a release. Installation starts after you confirm.
+
+One update covers the running service's installation, including its CLI/TUI, updater, bundled desktop app and OpenCode plugin. The service waits for active requests, then restarts. A desktop window that started the update reopens automatically. Reopen other sessions to load the new code. A separate CLI-only installation has its own update path.
+
+If the operating system requires help, TamuMux tries to reveal the verified download in your file manager. See [update recovery](docs/TROUBLESHOOTING.md#7-failed-updates--rollback) for platform-specific steps.
+
 ## Quick Start
 
 ### 1. Install
@@ -175,7 +183,7 @@ export TAMUMUX_LOCAL_API_KEY="$(tamumux keys local-copy)"
 - **Zero prompt or secret persistence**: Prompts, outputs, raw upstream 422 inputs, and API keys are never written to SQLite, WAL, audit logs, diagnostics, or CSV/JSON exports.
 - **Single-owner isolation by default (opt-in experimental pooling)**: By default, TAMU profiles are isolated per owner and multiple keys pointing to the same bucket share one budget without inflating weight or allowance. An opt-in **Experimental Multi-Account Pooling** flag (`experimental_multi_account_pool`) allows balancing and failing over across multiple accounts and keys simultaneously, with an explicit warning that pooling keys across multiple TAMU accounts may violate Texas A&M acceptable-use policies.
 - **Read-only OpenCode plugin**: The bundled `opencode-tamumux` plugin provides gateway health checks and `/tamumux-status` while enforcing a strict read-only command allowlist so model-callable tools can never mutate keys, accounts, or updates.
-- **Verified updates**: Official releases pin an Ed25519 public key at build time and verify manifest signature, semver anti-downgrade, platform target, byte size, and SHA-256 checksum before swapping binaries, with automatic rollback on failed health checks.
+- **Verified updates**: Official releases pin an Ed25519 public key at build time and verify manifest signature, semver anti-downgrade, platform target, byte size, and SHA-256 checksum before installing. Portable archives, AppImages and directly updated macOS bundles support automatic rollback on failed health checks. Native package managers handle their own recovery.
 
 ---
 

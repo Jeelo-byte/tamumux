@@ -12,6 +12,8 @@ export function ActivityView({
   version,
   update,
   onUpdateChange,
+  onApply,
+  applying,
   query,
   onToast,
   onRefresh,
@@ -21,6 +23,8 @@ export function ActivityView({
   settings: Settings | null;
   version: VersionInfo | null;
   update: UpdateCheckResult | null;
+  onApply: () => void;
+  applying: boolean;
   onUpdateChange: (next: UpdateCheckResult | null) => void;
   query: string;
   onToast: (level: string, message: string) => void;
@@ -189,7 +193,7 @@ export function ActivityView({
           <span className="spacer" />
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || applying}
             onClick={() => {
               setBusy(true);
               bridge
@@ -210,6 +214,7 @@ export function ActivityView({
           Signature trust:{" "}
           <Badge tone={update?.trust_configured ? "ok" : "warn"}>{update ? (update.trust_configured ? "pinned key configured" : "trust not configured") : "unknown"}</Badge>
         </p>
+        {update && !update.update_available && !update.diagnostic ? <p>TamuMux is up to date.</p> : null}
         {update?.diagnostic ? <p className="muted">{update.diagnostic}</p> : null}
         {update?.release_notes ? (
           <pre style={{ whiteSpace: "pre-wrap" }}>{update.release_notes}</pre>
@@ -217,19 +222,12 @@ export function ActivityView({
         <div className="row">
           <button
             type="button"
-            disabled={!update?.update_available || busy}
-            onClick={() => {
-              setBusy(true);
-              bridge
-                .ApplyUpdate({ version: update?.latest_version })
-                .then((r) => onToast(r.ok ? "success" : "warning", r.message || r.warning || "Update applied"))
-                .catch((e) => onToast("error", toError(e).message))
-                .finally(() => setBusy(false));
-            }}
+            disabled={!update?.update_available || busy || applying}
+            onClick={onApply}
           >
-            Apply update
+            {applying ? "Updating..." : "Apply update"}
           </button>
-          <button type="button" disabled={!update?.can_rollback} onClick={() => setConfirmRollback(true)}>
+          <button type="button" disabled={!update?.can_rollback || busy || applying} onClick={() => setConfirmRollback(true)}>
             Rollback
           </button>
         </div>

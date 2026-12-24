@@ -806,7 +806,7 @@ func TestAutoUpdateCheckOnLaunchAndDirectApply(t *testing.T) {
 	if m.dialog.title != "Apply update v0.6.0?" {
 		t.Fatalf("unexpected dialog title: %q", m.dialog.title)
 	}
-	wantWarning := "TamuMux will back up state, verify the signed package, replace tamumuxd/tamumux binaries, and restart the service."
+	wantWarning := "TamuMux will verify the signed download, back up your data, update the service, CLI/TUI, updater and bundled desktop app together, then restart the service."
 	if m.dialog.warning != wantWarning {
 		t.Fatalf("unexpected dialog warning: %q", m.dialog.warning)
 	}

@@ -432,6 +432,7 @@ export interface DoctorReport {
 }
 
 export interface UpdateCheckResult {
+  last_failure?: string;
   current_version: string;
   latest_version?: string;
   update_available: boolean;
@@ -510,6 +511,7 @@ export interface ConnectionState {
 }
 
 export interface DesktopInfo {
+  update_failure?: string;
   profile: string;
   root_dir: string;
   control_endpoint: string;

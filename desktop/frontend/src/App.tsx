@@ -109,6 +109,16 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [updateConfirmOpen, setUpdateConfirmOpen] = useState(false);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
+  const [updateFailure, setUpdateFailure] = useState("");
+  const seenFailure = useRef("");
+
+  const showUpdate = useCallback((result: UpdateCheckResult | null) => {
+    setUpdateInfo(result);
+    if (result?.last_failure && result.last_failure !== seenFailure.current) {
+      seenFailure.current = result.last_failure;
+      setUpdateFailure(result.last_failure);
+    }
+  }, []);
 
   const toast = useCallback((level: string, message: string) => {
     const id = toastSeq.current++;
@@ -140,6 +150,10 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
       setStatus(st);
       setConnection(conn);
       setDesktop(info);
+      if (info.update_failure && info.update_failure !== seenFailure.current) {
+        seenFailure.current = info.update_failure;
+        setUpdateFailure(info.update_failure);
+      }
       setVersion(ver);
       if (!st.running) {
         setLoading(false);
@@ -200,10 +214,10 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
     void bridge
       .CheckUpdate()
       .then((res) => {
-        setUpdateInfo(res);
+        showUpdate(res);
       })
       .catch(() => undefined);
-  }, [bridge, demo, loading, settings, status?.running, version]);
+  }, [bridge, demo, loading, settings, showUpdate, status?.running, version]);
 
   useEffect(() => {
     if (view === "connections" && status?.running) {
@@ -260,7 +274,7 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
         void bridge
           .CheckUpdate()
           .then((r) => {
-            setUpdateInfo(r);
+            showUpdate(r);
             setUpdateDismissed(false);
             if (r.update_available) {
               toast("info", `Update ${r.latest_version} available`);
@@ -281,7 +295,7 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
       offNotice();
       offMenu();
     };
-  }, [applyTheme, bridge, refresh, theme, toast, navigate]);
+  }, [applyTheme, bridge, refresh, showUpdate, theme, toast, navigate]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -403,6 +417,13 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
 
         {loading ? <div className="content muted">Loading TamuMux…</div> : null}
 
+        {updateFailure ? (
+          <div className="banner warn" role="alert">
+            <div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{updateFailure}</div>
+            <button type="button" onClick={() => setUpdateFailure("")}>Dismiss</button>
+          </div>
+        ) : null}
+
         {updateInfo?.update_available && !updateDismissed ? (
           <div className="banner info" role="status" data-testid="update-banner">
             <div>
@@ -486,7 +507,9 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
               settings={settings}
               version={version}
               update={updateInfo}
-              onUpdateChange={setUpdateInfo}
+              onUpdateChange={showUpdate}
+              onApply={() => setUpdateConfirmOpen(true)}
+              applying={applyingUpdate}
               query={query}
               onToast={toast}
               onRefresh={refresh}
@@ -580,18 +603,27 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
           onConfirm={() => {
             setUpdateConfirmOpen(false);
             setApplyingUpdate(true);
+            setUpdateFailure("");
             void bridge
               .ApplyUpdate({ version: updateInfo.latest_version })
               .then((res) => {
-                toast(res.ok ? "success" : "warning", res.message || res.warning || "Update applied");
-                if (res.ok) setUpdateDismissed(true);
+                if (!res.ok) {
+                  setUpdateFailure(res.warning || res.message || "Update could not start. Try again.");
+                  return;
+                }
+                toast("success", res.message || "Update verified. Restarting TamuMux...");
+                setUpdateDismissed(true);
+                setUpdateInfo(null);
               })
-              .catch((e) => toast("error", toError(e).message))
+              .catch((e) => setUpdateFailure(toError(e).message.replace(/^control API \(\d+\): /, "")))
               .finally(() => setApplyingUpdate(false));
           }}
         >
           <p>
-            TamuMux will back up your local state, verify the release Ed25519 signature, replace the binaries, and restart <code>tamumuxd</code>.
+            TamuMux will verify the Ed25519 signature and download, back up your data and update the service (<code>tamumuxd</code>), CLI/TUI, updater and bundled desktop app together.
+          </p>
+          <p>
+            Active requests will finish first. The service will briefly pause and this window will reopen after installation.
           </p>
           {updateInfo.diagnostic ? <p className="muted">{updateInfo.diagnostic}</p> : null}
         </ConfirmDialog>

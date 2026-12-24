@@ -1,6 +1,7 @@
 package updater
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -12,12 +13,13 @@ import (
 )
 
 func (u *Updater) snapshot(oldVersion, newVersion string) (string, error) {
-	stamp := u.now().UTC().Format("20060102T150405Z")
+	stamp := u.now().UTC().Format("20060102T150405.000000000Z")
 	dir := filepath.Join(u.opts.Paths.BackupsDir, stamp+"-"+sanitizeVersion(oldVersion))
 	if err := os.MkdirAll(filepath.Join(dir, binariesDirName), 0o700); err != nil {
 		return "", err
 	}
 	meta := BackupMeta{
+		PackageType:  u.installKind(),
 		OldVersion:   oldVersion,
 		NewVersion:   newVersion,
 		CreatedAt:    u.now().UTC().Format(time.RFC3339),
@@ -40,7 +42,19 @@ func (u *Updater) snapshot(oldVersion, newVersion string) (string, error) {
 	if sum, _, err := fileSHA256(filepath.Join(dir, "config.json")); err == nil {
 		meta.ConfigSHA256 = sum
 	}
-	for _, name := range u.binaryNames() {
+	names := u.binaryNames()
+	if meta.PackageType == "dmg" {
+		sum, err := backupBundle(u.opts.InstallDir, dir)
+		if err != nil {
+			return "", err
+		}
+		meta.BundleSHA256 = sum
+		names = nil
+	} else if systemInstaller(meta.PackageType) {
+		// Never restore loose binaries into a package-manager-owned install.
+		names = nil
+	}
+	for _, name := range names {
 		src := filepath.Join(u.opts.InstallDir, name)
 		dest := filepath.Join(dir, binariesDirName, name)
 		if err := copyIfExists(src, dest); err != nil {
@@ -110,7 +124,34 @@ func latestBackup(backupsDir string) (string, BackupMeta, error) {
 	return dir, meta, nil
 }
 
+func (u *Updater) canRestore(meta BackupMeta) bool {
+	kind := u.installKind()
+	if systemInstaller(kind) || meta.PackageType != "" && meta.PackageType != kind || meta.InstallDir != "" && meta.InstallDir != u.opts.InstallDir {
+		return false
+	}
+	if kind == "dmg" {
+		return meta.BundleSHA256 != ""
+	}
+	if kind == "appimage" {
+		return u.opts.ImagePath != "" && meta.BinarySHA256[filepath.Base(u.opts.ImagePath)] != ""
+	}
+	return true
+}
+
 func restoreSnapshot(backupDir, databaseFile, configFile, installDir string) error {
+	var meta BackupMeta
+	metaErr := readJSONFile(filepath.Join(backupDir, backupMetaName), &meta)
+	if systemInstaller(meta.PackageType) {
+		return ErrManagedExternally
+	}
+	if meta.PackageType == "dmg" {
+		if meta.BundleSHA256 == "" {
+			return ErrHashMismatch
+		}
+		if err := exchangeBundle(context.Background(), installDir, filepath.Join(backupDir, "TamuMux.app"), meta.BundleSHA256); err != nil {
+			return fmt.Errorf("restore TamuMux.app: %w", err)
+		}
+	}
 	if err := copyIfExists(filepath.Join(backupDir, "tamumux.db"), databaseFile); err != nil {
 		return fmt.Errorf("restore database: %w", err)
 	}
@@ -120,35 +161,30 @@ func restoreSnapshot(backupDir, databaseFile, configFile, installDir string) err
 		return fmt.Errorf("restore config: %w", err)
 	}
 	binDir := filepath.Join(backupDir, binariesDirName)
-	entries, err := os.ReadDir(binDir)
-	if err != nil {
-		if os.IsNotExist(err) {
+	if meta.PackageType == "dmg" {
+		return nil
+	}
+	return filepath.WalkDir(binDir, func(src string, entry os.DirEntry, err error) error {
+		if os.IsNotExist(err) && src == binDir {
 			return nil
 		}
-		return err
-	}
-	var meta BackupMeta
-	metaErr := readJSONFile(filepath.Join(backupDir, backupMetaName), &meta)
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
+		if err != nil || entry.IsDir() {
+			return err
 		}
-		src := filepath.Join(binDir, e.Name())
+		name, err := filepath.Rel(binDir, src)
+		if err != nil || !entry.Type().IsRegular() || !filepath.IsLocal(name) {
+			return fmt.Errorf("invalid backup file %s", src)
+		}
 		if metaErr == nil && len(meta.BinarySHA256) > 0 {
-			want, ok := meta.BinarySHA256[e.Name()]
-			if !ok || want == "" {
-				return fmt.Errorf("%w: missing recorded hash for backup binary %s", ErrHashMismatch, e.Name())
-			}
-			if err := verifyFileSHA256(src, want); err != nil {
-				return fmt.Errorf("backup binary %s: %w", e.Name(), err)
+			if err := verifyFileSHA256(src, meta.BinarySHA256[name]); err != nil {
+				return fmt.Errorf("backup binary %s: %w", name, err)
 			}
 		}
-		dest := filepath.Join(installDir, e.Name())
-		if err := copyFile(src, dest, 0o700); err != nil {
-			return fmt.Errorf("restore binary %s: %w", e.Name(), err)
+		if err := replaceFile(src, filepath.Join(installDir, name)); err != nil {
+			return fmt.Errorf("restore binary %s: %w", name, err)
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // DatabaseHasNewerRecords reports whether the live SQLite database (including WAL)

@@ -226,6 +226,10 @@ func (m *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		m.offline = msg.offline
 		var cmds []tea.Cmd
 		if !msg.offline {
+			if old := m.data.status.Version; old != "" && old != msg.data.status.Version {
+				m.update = nil
+				m.feedback = "Service updated to " + msg.data.status.Version + ". Reopen tamumux to load the new dashboard."
+			}
 			m.data.status = msg.data.status
 			if msg.view == m.view && msg.rangeName == m.usageRange && msg.err == nil {
 				m.data = msg.data

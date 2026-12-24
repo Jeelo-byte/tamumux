@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -38,6 +39,7 @@ type Options struct {
 	Now            func() time.Time
 	Drain          DrainFunc
 	InstallDir     string
+	ImagePath      string
 	BinaryNames    []string
 	HelperPath     string
 	HealthCheckCmd []string
@@ -92,11 +94,25 @@ func New(opts Options) (*Updater, error) {
 		opts.Now = time.Now
 	}
 	if opts.HTTPClient == nil {
-		opts.HTTPClient = &http.Client{Timeout: 60 * time.Second, CheckRedirect: checkRedirect}
+		opts.HTTPClient = &http.Client{Timeout: 8 * time.Minute, CheckRedirect: checkRedirect}
 	}
 	if opts.InstallDir == "" {
 		if exe, err := os.Executable(); err == nil {
 			opts.InstallDir = filepath.Dir(exe)
+		}
+	}
+	if opts.OS == "darwin" && opts.PackageManager == "dmg" && brewForApp(opts.InstallDir) != "" {
+		opts.PackageManager = "homebrew"
+	}
+	if opts.PackageType == "appimage" {
+		// AppImage mounts disappear on exit. Relaunch through the persistent file.
+		image, mount := os.Getenv("APPIMAGE"), os.Getenv("APPDIR")
+		if filepath.IsAbs(image) && filepath.IsAbs(mount) && opts.InstallDir == filepath.Join(mount, "usr", "bin") {
+			if resolved, err := filepath.EvalSymlinks(image); err == nil {
+				opts.ImagePath = resolved
+				opts.InstallDir = filepath.Dir(resolved)
+				opts.BinaryNames = []string{filepath.Base(resolved)}
+			}
 		}
 	}
 	if opts.HealthTimeout <= 0 {
@@ -125,7 +141,31 @@ func (u *Updater) binaryNames() []string {
 	if len(u.opts.BinaryNames) > 0 {
 		return u.opts.BinaryNames
 	}
-	return defaultBinaryNames()
+	names := defaultBinaryNames()
+	// Portable archives contain the OpenCode runtime alongside the executables.
+	// Preserve headless/custom installs that did not include the plugin.
+	if u.opts.PackageType == "zip" || u.opts.PackageType == "tar.gz" {
+		for _, file := range []string{"package.json", "dist/index.js", "dist/index.d.ts", "commands/tamumux-status.md", "README.md"} {
+			name := filepath.Join("plugins", "opencode-tamumux", file)
+			if info, err := os.Stat(filepath.Join(u.opts.InstallDir, name)); err == nil && info.Mode().IsRegular() {
+				names = append(names, name)
+			}
+		}
+	}
+	return names
+}
+
+const failureFileName = "last_failure.json"
+
+func (u *Updater) failurePath() string {
+	return filepath.Join(u.opts.Paths.UpdatesDir, failureFileName)
+}
+
+// LastFailure is available offline, even if the updated daemon failed to start.
+func LastFailure(paths config.Paths) string {
+	var failure string
+	_ = readJSONFile(filepath.Join(paths.UpdatesDir, failureFileName), &failure)
+	return failure
 }
 
 func (u *Updater) lastCheckPath() string {
@@ -152,7 +192,8 @@ func (u *Updater) check(ctx context.Context, force bool) (api.UpdateCheckResult,
 		ManagedExternally: managedExternally(u.opts.PackageManager),
 		CheckedAt:         now,
 	}
-	if backupDir, meta, err := latestBackup(u.opts.Paths.BackupsDir); err == nil {
+	result.LastFailure = LastFailure(u.opts.Paths)
+	if backupDir, meta, err := latestBackup(u.opts.Paths.BackupsDir); err == nil && u.canRestore(meta) && meta.OldVersion != u.opts.CurrentVersion {
 		result.CanRollback = backupDir != ""
 		result.RollbackVersion = meta.OldVersion
 	}
@@ -160,7 +201,8 @@ func (u *Updater) check(ctx context.Context, force bool) (api.UpdateCheckResult,
 	if !force {
 		var cached lastCheckFile
 		if err := readJSONFile(u.lastCheckPath(), &cached); err == nil {
-			if now.Sub(cached.CheckedAt) < checkInterval {
+			if now.Sub(cached.CheckedAt) < checkInterval && cached.Result.CurrentVersion == result.CurrentVersion {
+				cached.Result.LastFailure = result.LastFailure
 				cached.Result.CanRollback = result.CanRollback
 				cached.Result.RollbackVersion = result.RollbackVersion
 				return cached.Result, nil
@@ -194,6 +236,10 @@ func (u *Updater) check(ctx context.Context, force bool) (api.UpdateCheckResult,
 		return result, nil
 	}
 
+	if cmp, err := CompareSemVer(u.opts.CurrentVersion, manifest.Version); err == nil && cmp == 0 {
+		_ = u.persistCheck(result)
+		return result, nil
+	}
 	if err := MustUpgrade(u.opts.CurrentVersion, manifest.Version); err != nil {
 		result.UpdateAvailable = false
 		result.Diagnostic = err.Error()
@@ -212,7 +258,10 @@ func (u *Updater) check(ctx context.Context, force bool) (api.UpdateCheckResult,
 	result.ArtifactSize = art.Size
 	result.ArtifactSHA256 = art.SHA256
 	if result.ManagedExternally {
-		result.Diagnostic = fmt.Sprintf("This installation is managed by %s. Upgrade with: %s", u.opts.PackageManager, packageManagerUpgradeCommand(u.opts.PackageManager))
+		result.Diagnostic = fmt.Sprintf("TamuMux will ask %s to update the whole installation. You may need to approve a system prompt.", u.opts.PackageManager)
+		if u.opts.PackageManager == "deb" {
+			result.Diagnostic = "TamuMux will use apt-get to install the verified package. Approve the system prompt to continue."
+		}
 	}
 	_ = u.persistCheck(result)
 	return result, nil
@@ -266,10 +315,15 @@ func (u *Updater) fetchVerifiedManifest(ctx context.Context) (ReleaseManifest, e
 
 // Apply downloads, verifies, stages, snapshots, and applies a signed upgrade.
 func (u *Updater) Apply(ctx context.Context) error {
+	return u.ApplyVersion(ctx, "", 0)
+}
+
+// ApplyVersion only installs the release the user confirmed.
+func (u *Updater) ApplyVersion(ctx context.Context, requested string, desktopPID int) error {
 	if !u.trustConfigured() {
 		return fmt.Errorf("%w: pin version.UpdatePublicKeyHex in release builds or inject Options.PublicKeyHex in tests", ErrTrustUnconfigured)
 	}
-	if managedExternally(u.opts.PackageManager) {
+	if managedExternally(u.opts.PackageManager) && u.opts.PackageType != defaultPackageType(u.opts.PackageManager, u.opts.OS) {
 		return fmt.Errorf("%w: upgrade with `%s`", ErrManagedExternally, packageManagerUpgradeCommand(u.opts.PackageManager))
 	}
 	if err := u.opts.Paths.EnsureDirs(); err != nil {
@@ -289,6 +343,9 @@ func (u *Updater) Apply(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if requested != "" && strings.TrimLeft(requested, "vV") != strings.TrimLeft(manifest.Version, "vV") {
+		return fmt.Errorf("the latest release changed to %s. Check for updates again before installing", manifest.Version)
+	}
 	if looksLikeRemoteScript(art.Filename) {
 		return fmt.Errorf("%w: %s", ErrRemoteScript, art.Filename)
 	}
@@ -301,12 +358,36 @@ func (u *Updater) Apply(ctx context.Context) error {
 	if err := u.downloadAndVerify(ctx, art, archivePath); err != nil {
 		return err
 	}
-	if nativePackageType(u.opts.PackageType) || !portableArchive(art.Filename) {
-		return fmt.Errorf("%w: this installation uses package type %q. The verified installer was downloaded to %s. Run that installer or package to complete the update; TamuMux will not replace binaries from an inno, dmg, or pkg payload", ErrNativePackage, u.opts.PackageType, archivePath)
+	kind := u.installKind()
+	fallback := func(err error) error {
+		return guidedFailure(kind, archivePath, art.SHA256, err, !u.opts.ApplyInProcess)
 	}
-	extracted, err := extractBinaries(archivePath, filepath.Join(stageRoot, binariesDirName), u.binaryNames())
-	if err != nil {
-		return fmt.Errorf("stage artifact: %w", err)
+	if !u.opts.ApplyInProcess && u.opts.HelperPath == "" {
+		return fallback(fmt.Errorf("the TamuMux updater helper is missing"))
+	}
+	var extracted []string
+	switch {
+	case nativePackageType(u.opts.PackageType):
+		if err := u.prepareNative(archivePath); err != nil {
+			return fallback(err)
+		}
+		if kind == "appimage" {
+			extracted = []string{archivePath}
+		}
+	case portableArchive(art.Filename):
+		names := u.binaryNames()
+		extracted, err = extractBinaries(archivePath, filepath.Join(stageRoot, binariesDirName), names)
+		if err != nil {
+			return fmt.Errorf("stage artifact: %w", err)
+		}
+		for _, name := range names {
+			target := filepath.Join(stageRoot, binariesDirName, name)
+			if _, err := os.Stat(filepath.Join(u.opts.InstallDir, name)); err == nil && !slices.Contains(extracted, target) {
+				return fmt.Errorf("release is missing installed component %s. No changes were made", name)
+			}
+		}
+	default:
+		return fallback(ErrNativePackage)
 	}
 
 	drained := false
@@ -330,10 +411,14 @@ func (u *Updater) Apply(ctx context.Context) error {
 
 	backupDir, err := u.snapshot(u.opts.CurrentVersion, manifest.Version)
 	if err != nil {
-		return failAfterDrain(fmt.Errorf("snapshot before update: %w", err))
+		return failAfterDrain(fallback(fmt.Errorf("snapshot before update: %w", err)))
 	}
 
 	plan := UpdatePlan{
+		PackageType:          kind,
+		Payload:              archivePath,
+		PayloadSHA256:        art.SHA256,
+		FailureFile:          u.failurePath(),
 		Version:              manifest.Version,
 		OldVersion:           u.opts.CurrentVersion,
 		InstallDir:           u.opts.InstallDir,
@@ -348,11 +433,21 @@ func (u *Updater) Apply(ctx context.Context) error {
 		WaitParentTimeoutSec: defaultWaitSec,
 		RollbackOnFailure:    true,
 	}
+	u.configureLaunch(&plan, desktopPID)
 	for _, staged := range extracted {
-		name := filepath.Base(staged)
+		name, err := filepath.Rel(filepath.Join(stageRoot, binariesDirName), staged)
+		if kind == "appimage" {
+			name = filepath.Base(u.opts.ImagePath)
+		}
+		if err != nil || !filepath.IsLocal(name) {
+			return failAfterDrain(fmt.Errorf("unexpected staged path %s", staged))
+		}
 		stagedSum, _, err := fileSHA256(staged)
 		if err != nil {
 			return failAfterDrain(fmt.Errorf("hash staged binary %s: %w", name, err))
+		}
+		if kind == "appimage" && stagedSum != strings.ToLower(art.SHA256) {
+			return failAfterDrain(ErrHashMismatch)
 		}
 		backupPath := filepath.Join(backupDir, binariesDirName, name)
 		swap := BinarySwap{
@@ -369,18 +464,19 @@ func (u *Updater) Apply(ctx context.Context) error {
 	}
 	planPath := filepath.Join(stageRoot, updatePlanName)
 	if err := writeJSONFile(planPath, plan); err != nil {
-		return failAfterDrain(err)
+		return failAfterDrain(fallback(err))
 	}
 
-	if u.opts.ApplyInProcess || strings.TrimSpace(u.opts.HelperPath) == "" {
+	_ = os.Remove(u.failurePath())
+	if u.opts.ApplyInProcess {
 		if err := ApplyPlan(ctx, plan); err != nil {
 			return failAfterDrain(err)
 		}
 		return nil
 	}
 	if u.HandoffPending() {
-		if err := spawnDetached(u.opts.HelperPath, "--apply-plan", planPath); err != nil {
-			return failAfterDrain(fmt.Errorf("tamumux-updater: %w", err))
+		if err := u.handoff("--apply-plan", planPath, plan); err != nil {
+			return failAfterDrain(fallback(fmt.Errorf("tamumux-updater: %w", err)))
 		}
 		return nil
 	}
@@ -416,9 +512,19 @@ func (u *Updater) SetLifecycleCommands(restartCmd, healthCheckCmd []string) {
 // Rollback restores the latest snapshot. If the live database differs from the
 // backup, confirmDataLoss must be true.
 func (u *Updater) Rollback(ctx context.Context, confirmDataLoss bool) error {
+	return u.RollbackDesktop(ctx, confirmDataLoss, 0)
+}
+
+func (u *Updater) RollbackDesktop(ctx context.Context, confirmDataLoss bool, desktopPID int) error {
+	if !u.opts.ApplyInProcess && u.opts.HelperPath == "" {
+		return fmt.Errorf("restore requires the tamumux-updater helper. Reinstall TamuMux first")
+	}
 	backupDir, meta, err := latestBackup(u.opts.Paths.BackupsDir)
 	if err != nil {
 		return err
+	}
+	if !u.canRestore(meta) {
+		return fmt.Errorf("this backup does not match the current installation. Use its original installer to restore the previous version")
 	}
 	newer, err := databaseHasNewerRecords(u.opts.Paths.DatabaseFile, filepath.Join(backupDir, "tamumux.db"))
 	if err != nil {
@@ -459,7 +565,8 @@ func (u *Updater) Rollback(ctx context.Context, confirmDataLoss bool) error {
 		// re-evaluate data loss against the post-exit snapshot.
 		ConfirmDataLoss: true,
 	}
-	if u.opts.ApplyInProcess || strings.TrimSpace(u.opts.HelperPath) == "" {
+	u.configureLaunch(&plan, desktopPID)
+	if u.opts.ApplyInProcess {
 		if err := RollbackPlan(plan); err != nil {
 			return failAfterDrain(err)
 		}
@@ -473,7 +580,7 @@ func (u *Updater) Rollback(ctx context.Context, confirmDataLoss bool) error {
 		return failAfterDrain(err)
 	}
 	if u.HandoffPending() {
-		if err := spawnDetached(u.opts.HelperPath, "--rollback-plan", planPath); err != nil {
+		if err := u.handoff("--rollback-plan", planPath, plan); err != nil {
 			return failAfterDrain(fmt.Errorf("tamumux-updater rollback: %w", err))
 		}
 		return nil

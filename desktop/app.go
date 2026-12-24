@@ -14,6 +14,7 @@ import (
 	"github.com/jeelo-byte/tamumux/internal/api"
 	"github.com/jeelo-byte/tamumux/internal/config"
 	"github.com/jeelo-byte/tamumux/internal/ipc"
+	"github.com/jeelo-byte/tamumux/internal/updater"
 	"github.com/jeelo-byte/tamumux/internal/version"
 	"github.com/jeelo-byte/tamumux/internal/widgets"
 )
@@ -62,6 +63,7 @@ type ConnectionState struct {
 
 // DesktopInfo describes the GUI host and profile it is bound to.
 type DesktopInfo struct {
+	UpdateFailure   string       `json:"update_failure,omitempty"`
 	Profile         string       `json:"profile"`
 	RootDir         string       `json:"root_dir"`
 	ControlEndpoint string       `json:"control_endpoint"`
@@ -345,6 +347,7 @@ func (a *App) GetConnectionState() ConnectionState {
 
 func (a *App) GetDesktopInfo() DesktopInfo {
 	info := DesktopInfo{
+		UpdateFailure:   updater.LastFailure(a.paths),
 		Profile:         a.paths.Profile,
 		RootDir:         a.paths.RootDir,
 		ControlEndpoint: a.paths.ControlSocket,
@@ -827,7 +830,9 @@ func (a *App) CheckUpdate() (api.UpdateCheckResult, error) {
 func (a *App) ApplyUpdate(req ipc.UpdateApplyRequest) (ipc.UpdateActionResult, error) {
 	ctx, cancel := a.call(10 * time.Minute)
 	defer cancel()
+	req.DesktopPID = os.Getpid()
 	out, err := a.client.ApplyUpdate(ctx, req)
+	a.quitForUpdate(out)
 	return out, classifyErr(err)
 }
 
@@ -837,6 +842,15 @@ func (a *App) RollbackUpdate(req ipc.UpdateRollbackRequest) (ipc.UpdateActionRes
 	}
 	ctx, cancel := a.call(10 * time.Minute)
 	defer cancel()
+	req.DesktopPID = os.Getpid()
 	out, err := a.client.RollbackUpdate(ctx, req)
+	a.quitForUpdate(out)
 	return out, classifyErr(err)
+}
+
+func (a *App) quitForUpdate(result ipc.UpdateActionResult) {
+	if result.OK && result.RestartPending && result.ReopenDesktop && a.ctx != nil {
+		// Give the webview time to receive the response before releasing the GUI executable.
+		time.AfterFunc(750*time.Millisecond, func() { wailsruntime.Quit(a.ctx) })
+	}
 }

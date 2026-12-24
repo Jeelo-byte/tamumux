@@ -68,6 +68,9 @@ func validateManifestShape(m ReleaseManifest) error {
 		if a.Filename == "" || a.URL == "" {
 			return fmt.Errorf("artifact %d missing filename or url", i)
 		}
+		if strings.ContainsAny(a.Filename, "/\\:\x00") || a.Filename == "." || a.Filename == ".." {
+			return fmt.Errorf("artifact %d requires a plain filename", i)
+		}
 		if a.Size <= 0 {
 			return fmt.Errorf("artifact %d size must be positive", i)
 		}

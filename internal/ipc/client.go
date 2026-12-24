@@ -144,7 +144,11 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody interf
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.httpClient.Do(req)
+	client := c.httpClient
+	if strings.HasPrefix(path, "/control/v1/update/") {
+		client = &http.Client{Transport: client.Transport, Timeout: 10 * time.Minute}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -428,11 +432,13 @@ func (c *Client) CheckUpdate(ctx context.Context) (api.UpdateCheckResult, error)
 }
 
 type UpdateApplyRequest struct {
-	Version string `json:"version,omitempty"`
-	Force   bool   `json:"force,omitempty"`
+	DesktopPID int    `json:"desktop_pid,omitempty"`
+	Version    string `json:"version,omitempty"`
+	Force      bool   `json:"force,omitempty"`
 }
 
 type UpdateActionResult struct {
+	ReopenDesktop  bool   `json:"reopen_desktop,omitempty"`
 	OK             bool   `json:"ok"`
 	Version        string `json:"version,omitempty"`
 	BackupDir      string `json:"backup_dir,omitempty"`
@@ -447,6 +453,7 @@ func (c *Client) ApplyUpdate(ctx context.Context, req UpdateApplyRequest) (Updat
 }
 
 type UpdateRollbackRequest struct {
+	DesktopPID      int    `json:"desktop_pid,omitempty"`
 	BackupDir       string `json:"backup_dir,omitempty"`
 	ConfirmDataLoss bool   `json:"confirm_data_loss"`
 }

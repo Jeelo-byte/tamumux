@@ -3,11 +3,13 @@ package tui
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/jeelo-byte/tamumux/internal/api"
 	"github.com/jeelo-byte/tamumux/internal/integrations"
@@ -861,21 +863,35 @@ func (m *Model) toggleExperimentalPooling() tea.Cmd {
 
 func (m *Model) promptApplyUpdate() {
 	client, ctx := m.client, m.ctx
+	width := max(1, m.size.Width)
 	version := m.update.LatestVersion
 	title := "Apply update " + version + "?"
 	if strings.TrimSpace(version) == "" {
 		title = "Apply available update?"
 	}
+	warning := "TamuMux will verify the signed download, back up your data, update the service, CLI/TUI, updater and bundled desktop app together, then restart the service."
+	exitForSetup := runtime.GOOS == "windows" && (m.update.PackageManager == "inno" || m.update.PackageManager == "winget")
+	if exitForSetup {
+		warning += " This terminal dashboard will close for Setup. Run tamumux again when it finishes."
+	}
+	if m.update.ManagedExternally {
+		warning += " " + m.update.Diagnostic
+	}
 	m.confirm(
 		title,
-		"TamuMux will back up state, verify the signed package, replace tamumuxd/tamumux binaries, and restart the service.",
+		warning,
 		func() tea.Msg {
 			r, err := client.ApplyUpdate(ctx, ipc.UpdateApplyRequest{Version: version})
-			msg := r.Message
-			if err == nil && msg == "" {
-				msg = "Update applied."
+			if err != nil {
+				return actionResult{message: "Update failed. See details above.", detail: ansi.Hardwrap(api.RedactSecrets(err.Error()), width, false)}
 			}
-			return actionResult{message: msg, err: err}
+			if !r.OK {
+				return actionResult{message: "Update could not start.", detail: ansi.Hardwrap(r.Warning+" "+r.Message, width, false)}
+			}
+			if exitForSetup && r.RestartPending {
+				return tea.Quit()
+			}
+			return actionResult{message: r.Message, update: &api.UpdateCheckResult{LatestVersion: version}}
 		},
 	)
 }

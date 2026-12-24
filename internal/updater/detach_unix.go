@@ -9,8 +9,8 @@ import (
 
 func hideWindow(_ *exec.Cmd) {}
 
-func spawnDetached(path string, args ...string) error {
+func detachedCommand(path string, args ...string) *exec.Cmd {
 	cmd := exec.Command(path, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	return cmd.Start()
+	return cmd
 }

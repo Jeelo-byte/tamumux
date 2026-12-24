@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -129,6 +130,10 @@ func (u *Updater) downloadAndVerify(ctx context.Context, art Artifact, dest stri
 	if err := validateFetchURL(art.URL); err != nil {
 		return err
 	}
+	// Retrying an interrupted install can reuse a complete, verified download.
+	if info, err := os.Lstat(dest); err == nil && info.Mode().IsRegular() && info.Size() == art.Size && verifyFileSHA256(dest, art.SHA256) == nil {
+		return nil
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, art.URL, nil)
 	if err != nil {
 		return err
@@ -191,23 +196,8 @@ func extractBinaries(archivePath, destDir string, names []string) ([]string, err
 	case strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".tgz"):
 		return extractTarGzBinaries(archivePath, destDir, names)
 	default:
-		// Treat a raw verified payload as a single staged file named after the artifact.
-		base := filepath.Base(archivePath)
-		target := filepath.Join(destDir, base)
-		if err := copyFile(archivePath, target, 0o700); err != nil {
-			return nil, err
-		}
-		return []string{target}, nil
+		return nil, ErrNativePackage
 	}
-}
-
-func wantedName(base string, names []string) bool {
-	for _, n := range names {
-		if strings.EqualFold(base, n) {
-			return true
-		}
-	}
-	return false
 }
 
 func extractZipBinaries(archivePath, destDir string, names []string) ([]string, error) {
@@ -224,18 +214,21 @@ func extractZipBinaries(archivePath, destDir string, names []string) ([]string, 
 		if !isSafeArchivePath(f.Name) {
 			return nil, fmt.Errorf("zip slip rejected: %s", f.Name)
 		}
-		base := filepath.Base(f.Name)
+		base := filepath.Clean(strings.ReplaceAll(f.Name, "\\", "/"))
 		if looksLikeRemoteScript(base) {
 			continue
 		}
-		if !wantedName(base, names) {
+		if !slices.Contains(names, base) {
 			continue
+		}
+		target := filepath.Join(destDir, base)
+		if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+			return nil, err
 		}
 		rc, err := f.Open()
 		if err != nil {
 			return nil, err
 		}
-		target := filepath.Join(destDir, base)
 		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o700)
 		if err != nil {
 			rc.Close()
@@ -285,14 +278,17 @@ func extractTarGzBinaries(archivePath, destDir string, names []string) ([]string
 		if !isSafeArchivePath(hdr.Name) {
 			return nil, fmt.Errorf("tar slip rejected: %s", hdr.Name)
 		}
-		base := filepath.Base(hdr.Name)
+		base := filepath.Clean(strings.ReplaceAll(hdr.Name, "\\", "/"))
 		if looksLikeRemoteScript(base) {
 			continue
 		}
-		if !wantedName(base, names) {
+		if !slices.Contains(names, base) {
 			continue
 		}
 		target := filepath.Join(destDir, base)
+		if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+			return nil, err
+		}
 		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o700)
 		if err != nil {
 			return nil, err

@@ -530,6 +530,7 @@ type DoctorReport struct {
 }
 
 type UpdateCheckResult struct {
+	LastFailure       string    `json:"last_failure,omitempty"`
 	CurrentVersion    string    `json:"current_version"`
 	LatestVersion     string    `json:"latest_version,omitempty"`
 	UpdateAvailable   bool      `json:"update_available"`

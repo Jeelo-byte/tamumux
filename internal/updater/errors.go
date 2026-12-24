@@ -26,7 +26,7 @@ var (
 	// ErrChannelMismatch is returned when a signed release channel does not match the configured channel.
 	ErrChannelMismatch = errors.New("release channel does not match configured channel")
 	// ErrNativePackage is returned when Apply would raw-copy a native installer instead of swapping portable binaries.
-	ErrNativePackage = errors.New("native package cannot be applied by binary swap")
+	ErrNativePackage = errors.New("automatic installation unavailable")
 	// ErrHashMismatch is returned when a staged or backup binary does not match its recorded SHA-256.
 	ErrHashMismatch = errors.New("binary SHA-256 mismatch")
 )

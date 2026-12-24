@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -117,7 +118,6 @@ func (d *Daemon) controlMux() http.Handler {
 			if pendingLn != nil {
 				d.activateInference(pendingLn)
 			}
-			d.refreshUpdaterLifecycle()
 			if prevAutostart != next.StartAtLogin {
 				if err := d.applyAutostart(next.StartAtLogin); err != nil {
 					writeErr(w, http.StatusInternalServerError, err.Error())
@@ -885,9 +885,20 @@ func (d *Daemon) controlMux() http.Handler {
 			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
+		var req ipc.UpdateApplyRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, "invalid update request")
+			return
+		}
+		if !d.updating.CompareAndSwap(false, true) {
+			writeErr(w, http.StatusConflict, "TamuMux is already updating. Wait for it to restart.")
+			return
+		}
 		d.refreshUpdaterLifecycle()
 		handoff := d.updater.HandoffPending()
-		if err := d.updater.Apply(r.Context()); err != nil {
+		reopen := d.updater.ReopensDesktop(req.DesktopPID)
+		if err := d.updater.ApplyVersion(r.Context(), req.Version, req.DesktopPID); err != nil {
+			d.updating.Store(false)
 			status := http.StatusBadRequest
 			if errors.Is(err, updater.ErrTrustUnconfigured) || errors.Is(err, updater.ErrManagedExternally) {
 				status = http.StatusPreconditionFailed
@@ -897,10 +908,11 @@ func (d *Daemon) controlMux() http.Handler {
 		}
 		if handoff {
 			d.bus.Publish("update", "update staged; restarting", nil)
-			writeJSON(w, http.StatusOK, ipc.UpdateActionResult{OK: true, RestartPending: true, Message: "Update staged; restarting TamuMux service to apply..."})
+			writeJSON(w, http.StatusOK, ipc.UpdateActionResult{OK: true, RestartPending: true, ReopenDesktop: reopen, Version: req.Version, Message: "Update verified. Installing all components and restarting the service. Reopen any other TamuMux windows after it restarts."})
 			d.scheduleRestart()
 			return
 		}
+		d.updating.Store(false)
 		d.bus.Publish("update", "update applied", nil)
 		writeJSON(w, http.StatusOK, ipc.UpdateActionResult{OK: true, Message: "update applied"})
 	})
@@ -911,19 +923,29 @@ func (d *Daemon) controlMux() http.Handler {
 			return
 		}
 		var req ipc.UpdateRollbackRequest
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, "invalid rollback request")
+			return
+		}
+		if !d.updating.CompareAndSwap(false, true) {
+			writeErr(w, http.StatusConflict, "TamuMux is already updating. Wait for it to restart.")
+			return
+		}
 		d.refreshUpdaterLifecycle()
 		handoff := d.updater.HandoffPending()
-		if err := d.updater.Rollback(r.Context(), req.ConfirmDataLoss); err != nil {
+		reopen := d.updater.ReopensDesktop(req.DesktopPID)
+		if err := d.updater.RollbackDesktop(r.Context(), req.ConfirmDataLoss, req.DesktopPID); err != nil {
+			d.updating.Store(false)
 			writeErr(w, http.StatusConflict, err.Error())
 			return
 		}
 		if handoff {
 			d.bus.Publish("update", "rollback staged; restarting", nil)
-			writeJSON(w, http.StatusOK, ipc.UpdateActionResult{OK: true, RestartPending: true, Message: "Rollback staged; restarting TamuMux service to apply..."})
+			writeJSON(w, http.StatusOK, ipc.UpdateActionResult{OK: true, RestartPending: true, ReopenDesktop: reopen, Message: "Rollback staged; restarting TamuMux service to apply..."})
 			d.scheduleRestart()
 			return
 		}
+		d.updating.Store(false)
 		d.bus.Publish("update", "rollback completed", nil)
 		writeJSON(w, http.StatusOK, ipc.UpdateActionResult{OK: true, Message: "rollback completed"})
 	})

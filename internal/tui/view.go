@@ -353,8 +353,13 @@ func (m *Model) body(height int) []string {
 		if m.update.LatestVersion != "" {
 			lines = append(lines, "Latest version: "+m.update.LatestVersion)
 		}
+		if m.update.LastFailure != "" {
+			lines = append(lines, strings.Split(ansi.Hardwrap(m.update.LastFailure, max(1, m.size.Width), false), "\n")...)
+		}
 		if m.update.Diagnostic != "" {
-			lines = append(lines, m.update.Diagnostic)
+			lines = append(lines, wrapLines(m.update.Diagnostic, m.size.Width)...)
+		} else if !m.update.UpdateAvailable && m.update.CurrentVersion != "" {
+			lines = append(lines, "TamuMux is up to date.")
 		}
 		if m.update.CanRollback {
 			lines = append(lines, "Rollback available: "+m.update.RollbackVersion)
