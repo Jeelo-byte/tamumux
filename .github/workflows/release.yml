@@ -4,18 +4,61 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing version tag to build and publish
+        required: true
+        type: string
+      macos_runner:
+        description: macOS build runner
+        type: choice
+        default: macos-15-intel
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-latest
 
 permissions:
   contents: read
 
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+
+concurrency:
+  group: release-${{ inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
+  resolve-tag:
+    if: github.event_name == 'push' || github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.commit.outputs.sha }}
+    steps:
+      - name: Validate release tag
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a release tag such as v2.2.3" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+      - name: Resolve tag commit
+        id: commit
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   build-windows:
     name: windows-amd64
+    needs: resolve-tag
     runs-on: windows-latest
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve-tag.outputs.commit }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -45,7 +88,7 @@ jobs:
           UPDATE_REPO: ${{ github.repository }}
           UPDATE_PUBLIC_KEY_HEX: ${{ vars.UPDATE_PUBLIC_KEY_HEX }}
         run: |
-          $version = "${{ github.ref_name }}".TrimStart("v")
+          $version = $env:RELEASE_TAG.TrimStart("v")
           $repo = $env:UPDATE_REPO
           if (-not $repo) { throw "github.repository is empty; refusing to guess owner/repo" }
           .\packaging\scripts\build-windows.ps1 -Version $version -Channel stable -UpdateRepo $repo -UpdatePublicKeyHex $env:UPDATE_PUBLIC_KEY_HEX -PackageManager standalone
@@ -61,11 +104,14 @@ jobs:
 
   build-macos:
     name: macos-arm64
-    runs-on: macos-latest
+    needs: resolve-tag
+    runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve-tag.outputs.commit }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -81,14 +127,29 @@ jobs:
         env:
           UPDATE_REPO: ${{ github.repository }}
           UPDATE_PUBLIC_KEY_HEX: ${{ vars.UPDATE_PUBLIC_KEY_HEX }}
+          GOOS: darwin
+          GOARCH: arm64
+          CC: clang
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${RELEASE_TAG#v}"
           if [ -z "${UPDATE_REPO}" ]; then
             echo "github.repository is empty; refusing to guess owner/repo" >&2
             exit 1
           fi
           chmod +x packaging/macos/build-macos.sh
           VERSION="$VERSION" CHANNEL=stable UPDATE_REPO="$UPDATE_REPO" UPDATE_PUBLIC_KEY_HEX="${UPDATE_PUBLIC_KEY_HEX:-}" PACKAGE_MANAGER=dmg packaging/macos/build-macos.sh
+      - name: Verify Apple Silicon binaries
+        shell: bash
+        run: |
+          app="dist/macos-arm64/TamuMux.app/Contents"
+          cli="$RUNNER_TEMP/verify-macos-cli"
+          mkdir -p "$cli"
+          tar -xzf "dist/TamuMux-${RELEASE_TAG#v}-macos-arm64-cli.tar.gz" -C "$cli"
+          lipo "$app/MacOS/TamuMux" -verify_arch arm64
+          for binary in tamumux tamumuxd tamumux-updater; do
+            lipo "$app/Helpers/$binary" -verify_arch arm64
+            lipo "$cli/$binary" -verify_arch arm64
+          done
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -102,11 +163,14 @@ jobs:
 
   build-linux:
     name: linux-amd64
+    needs: resolve-tag
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve-tag.outputs.commit }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -135,7 +199,7 @@ jobs:
           APPIMAGETOOL: ${{ runner.temp }}/appimagetool-x86_64.AppImage
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${RELEASE_TAG#v}"
           if [ -z "${UPDATE_REPO}" ]; then
             echo "github.repository is empty; refusing to guess owner/repo" >&2
             exit 1
@@ -160,13 +224,15 @@ jobs:
 
   publish:
     name: sign-and-publish
-    needs: [build-windows, build-macos, build-linux]
+    needs: [resolve-tag, build-windows, build-macos, build-linux]
     runs-on: ubuntu-latest
     environment: release
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve-tag.outputs.commit }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -205,7 +271,7 @@ jobs:
           python3 - <<'PY'
           import hashlib, json, os, pathlib, datetime
           dist = pathlib.Path("dist")
-          version = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          version = os.environ["RELEASE_TAG"].lstrip("v")
           repo = os.environ["UPDATE_REPO"]
           mapping = [
               ("windows", "amd64", "zip", f"TamuMux-{version}-windows-amd64-portable.zip"),
@@ -254,7 +320,7 @@ jobs:
         if: steps.gate.outputs.configured == 'true'
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${RELEASE_TAG#v}"
           REPO="${{ github.repository }}"
           DMG="dist/TamuMux-${VERSION}-macos-arm64.dmg"
           SETUP="dist/TamuMux-Setup-${VERSION}-windows-amd64.exe"
@@ -279,7 +345,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VERSION="${GITHUB_REF_NAME}"
+          VERSION="$RELEASE_TAG"
+          git fetch --no-tags origin "refs/tags/$VERSION"
+          if [ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$(git rev-parse HEAD)" ]; then
+            echo "The release tag moved during the build" >&2
+            exit 1
+          fi
           cat > "${RUNNER_TEMP}/release-notes.md" <<EOF
           ## TamuMux ${VERSION}
 
@@ -310,13 +381,14 @@ jobs:
           EOF
           gh release create "$VERSION" dist/* \
             --repo "${{ github.repository }}" \
+            --verify-tag \
             --title "TamuMux ${VERSION}" \
             --notes-file "${RUNNER_TEMP}/release-notes.md"
       - name: Sync Homebrew Cask to master
         if: steps.gate.outputs.configured == 'true'
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${RELEASE_TAG#v}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git fetch origin master

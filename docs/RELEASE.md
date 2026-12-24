@@ -78,3 +78,9 @@ sha256sum -c dist/SHA256SUMS-linux.txt
 1. Update `CHANGELOG.md` and ensure `go vet ./...`, `go test -race ./...`, `desktop/frontend` tests, and `plugins/opencode-tamumux` tests pass.
 2. Tag the verified commit: `git tag -a v2.2.0 -m "TamuMux v2.2.0"` and push the tag (`git push origin v2.2.0`).
 3. Verify the GitHub Release includes signed `release-manifest.json`, `SHA256SUMS.txt`, `tamumux.rb`, `winget-manifests-<version>.tar.gz`, and all native platform packages.
+
+If GitHub cancels the macOS job before assigning a runner, run the **Release** workflow from `master` with the existing tag. Select `macos-15-intel` if the Apple Silicon runners are unavailable. The workflow cross-compiles for Apple Silicon, verifies the packaged architecture and uses the standard signing and publishing steps.
+
+```bash
+gh workflow run release.yml --ref master -f release_tag=v2.2.3 -f macos_runner=macos-15-intel
+```
