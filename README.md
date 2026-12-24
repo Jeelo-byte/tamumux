@@ -24,13 +24,13 @@
 **WinGet** *(uses the release's WinGet 1.6 manifests; run `winget settings --enable LocalManifestFiles` once in an elevated terminal until `Jeelo-byte.TamuMux` is published to `microsoft/winget-pkgs`)*:
 
 ```powershell
-$d="$env:TEMP\tamumux-wg"; mkdir $d -Force | Out-Null; curl.exe -fsSLo "$d.tgz" https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.2/winget-manifests-2.2.2.tar.gz; tar -xzf "$d.tgz" -C $d; winget install --manifest $d
+$d="$env:TEMP\tamumux-wg"; mkdir $d -Force | Out-Null; curl.exe -fsSLo "$d.tgz" https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.3/winget-manifests-2.2.3.tar.gz; tar -xzf "$d.tgz" -C $d; winget install --manifest $d
 ```
 
 **PowerShell** *(direct per-user installer, no admin required)*:
 
 ```powershell
-$f="$env:TEMP\TamuMux-Setup.exe"; curl.exe -fsSLo $f https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.2/TamuMux-Setup-2.2.2-windows-amd64.exe; & $f /SILENT /NORESTART
+$f="$env:TEMP\TamuMux-Setup.exe"; curl.exe -fsSLo $f https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.3/TamuMux-Setup-2.2.3-windows-amd64.exe; & $f /SILENT /NORESTART
 ```
 
 ### macOS (Apple Silicon / arm64)
@@ -52,13 +52,13 @@ xattr -dr com.apple.quarantine /Applications/TamuMux.app
 **Debian / Ubuntu (`.deb` via `apt`)**:
 
 ```bash
-curl -fsSLo /tmp/tamumux.deb https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.2/tamumux_2.2.2_amd64.deb && sudo apt install -y /tmp/tamumux.deb
+curl -fsSLo /tmp/tamumux.deb https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.3/tamumux_2.2.3_amd64.deb && sudo apt install -y /tmp/tamumux.deb
 ```
 
 **AppImage** *(any x64 distro)*:
 
 ```bash
-curl -fsSLO https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.2/TamuMux-2.2.2-linux-amd64.AppImage && chmod +x TamuMux-2.2.2-linux-amd64.AppImage && ./TamuMux-2.2.2-linux-amd64.AppImage
+curl -fsSLO https://github.com/Jeelo-byte/tamumux/releases/download/v2.2.3/TamuMux-2.2.3-linux-amd64.AppImage && chmod +x TamuMux-2.2.3-linux-amd64.AppImage && ./TamuMux-2.2.3-linux-amd64.AppImage
 ```
 
 > Direct installers, portable ZIPs, headless CLI tarballs, `SHA256SUMS.txt`, and Ed25519-signed manifests are on **[GitHub Releases](https://github.com/Jeelo-byte/tamumux/releases/latest)**.
@@ -205,7 +205,7 @@ export TAMUMUX_LOCAL_API_KEY="$(tamumux keys local-copy)"
 
 ## Documentation
 
-- **[Changelog](CHANGELOG.md)** — Release history (`v2.2.0`, `v2.1.0`, `v2.0.0`)
+- **[Changelog](CHANGELOG.md)** — Release history and upgrade notes
 - **[Quick Start & Terminal-Only Setup](docs/QUICKSTART.md)** — GUI onboarding, headless CLI setup, Claude Code / Codex / Zed / Aider / OpenCode setup, Anthropic & OpenAI curl examples, offline mock demo, and opt-in live smoke test
 - **[Keyboard Reference](docs/KEYBOARD.md)** — Complete shortcuts for both the Bubble Tea TUI and Desktop GUI
 - **[Troubleshooting & Recovery](docs/TROUBLESHOOTING.md)** — Port collisions, OS vaults, DST clocks, Cursor localhost limitation, OpenCode recovery, and update rollback

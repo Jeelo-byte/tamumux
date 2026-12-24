@@ -4,13 +4,13 @@ This roadmap tracks upcoming product milestones, distribution improvements, and 
 
 ---
 
-## Milestone 1 — Seamless Local UX & One-Click Clients *(Current / v2.2.2)*
+## Milestone 1 — Seamless Local UX & One-Click Clients *(Current / v2.2.3)*
 
 - [x] **Zero console window flashing on Windows**: `CREATE_NO_WINDOW` (without conflicting `DETACHED_PROCESS`) across daemon, integration probes, and updater; cached OpenCode detection; trimmed SSE integration polling; hidden installer init.
 - [x] **Automatic reference model pricing**: Built-in 55-model pricing catalog (`internal/accounting/catalog.go`) with TAMU prefix/version normalization so spend tracking works out of the box while letting manual overrides and balance reconciliation take precedence.
 - [x] **True one-click setup across all 6 native clients**:
   - Codex CLI (`experimental_bearer_token` + Responses-capable default model selection)
-  - Claude Code (`ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN` in `~/.claude/settings.json`)
+  - Claude Code (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, and `modelPicker` in `~/.claude/settings.json`)
   - OpenCode (`service.json` + standalone `auth.json` + Windows user env + V2 plugin hooks & port propagation: `BUG-002`, `BUG-004`, `BUG-005`, `BUG-014`)
   - Continue (auto-managed `~/.continue/.env`)
   - Aider (`openai-api-key` in `~/.aider.conf.yml`)
