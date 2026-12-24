@@ -19,9 +19,13 @@ const usageFrom = ` FROM attempts a
 
 const usageAgg = `COUNT(DISTINCT COALESCE(NULLIF(a.request_id,''),a.id)), COUNT(*),
 	COALESCE(SUM(a.status IN ('failed','rejected','uncertain')),0),
-	COALESCE(SUM(a.input_tokens),0), COALESCE(SUM(a.output_tokens),0),
+	COALESCE(SUM(a.input_tokens),0),
+	COALESCE(SUM(CASE WHEN a.input_tokens > a.cached_tokens THEN a.input_tokens - a.cached_tokens ELSE 0 END),0),
+	COALESCE(SUM(a.output_tokens),0),
 	COALESCE(SUM(a.cached_tokens),0), COALESCE(SUM(a.reasoning_tokens),0),
-	COALESCE(SUM(a.cost),0), COALESCE(SUM(a.cost IS NULL AND a.status<>'rejected'),0),
+	COALESCE(SUM(a.input_tokens + a.output_tokens),0),
+	COALESCE(SUM(a.cost),0), COALESCE(SUM(a.cache_savings),0),
+	COALESCE(SUM(a.cost IS NULL AND a.status<>'rejected'),0),
 	COALESCE(SUM(a.token_provenance IN ('estimated','partial')),0),
 	COALESCE(SUM(a.token_provenance='measured'),0),
 	CAST(COALESCE(ROUND(AVG(a.latency_ms)),0) AS INTEGER)`
@@ -29,9 +33,9 @@ const usageAgg = `COUNT(DISTINCT COALESCE(NULLIF(a.request_id,''),a.id)), COUNT(
 const clientExpr = `COALESCE(NULLIF(a.client_name,''),NULLIF(r.client_name,''),'')`
 
 func scanUsageRow(r scanner) (u api.UsageBreakdownRow, err error) {
-	err = r.Scan(&u.Key, &u.Label, &u.Requests, &u.Attempts, &u.Failures, &u.InputTokens, &u.OutputTokens,
-		&u.CachedTokens, &u.ReasoningTokens, &u.KnownCostMicroUSD, &u.UnknownCostCount, &u.EstimatedCount,
-		&u.MeasuredCount, &u.AvgLatencyMs)
+	err = r.Scan(&u.Key, &u.Label, &u.Requests, &u.Attempts, &u.Failures, &u.InputTokens, &u.UncachedInputTokens,
+		&u.OutputTokens, &u.CachedTokens, &u.ReasoningTokens, &u.ProcessedTokens, &u.KnownCostMicroUSD,
+		&u.CacheSavingsMicroUSD, &u.UnknownCostCount, &u.EstimatedCount, &u.MeasuredCount, &u.AvgLatencyMs)
 	return u, err
 }
 
@@ -114,9 +118,9 @@ func (s *Store) QueryUsage(q api.UsageQuery, now time.Time) (api.UsageReport, er
 		return rep, fmt.Errorf("usage totals: %w", err)
 	}
 	rep.TotalRequests, rep.TotalAttempts, rep.TotalFailures = total.Requests, total.Attempts, total.Failures
-	rep.InputTokens, rep.OutputTokens = total.InputTokens, total.OutputTokens
-	rep.CachedTokens, rep.ReasoningTokens = total.CachedTokens, total.ReasoningTokens
-	rep.KnownCostMicroUSD, rep.UnknownCostCount = total.KnownCostMicroUSD, total.UnknownCostCount
+	rep.InputTokens, rep.UncachedInputTokens, rep.OutputTokens = total.InputTokens, total.UncachedInputTokens, total.OutputTokens
+	rep.CachedTokens, rep.ReasoningTokens, rep.ProcessedTokens = total.CachedTokens, total.ReasoningTokens, total.ProcessedTokens
+	rep.KnownCostMicroUSD, rep.CacheSavingsMicroUSD, rep.UnknownCostCount = total.KnownCostMicroUSD, total.CacheSavingsMicroUSD, total.UnknownCostCount
 
 	var rejected int64
 	if err := s.db.QueryRow(`SELECT COALESCE(SUM(a.status='rejected'),0)`+where.String(), args...).Scan(&rejected); err != nil {
@@ -148,7 +152,7 @@ func (s *Store) QueryUsage(q api.UsageQuery, now time.Time) (api.UsageReport, er
 	if locErr != nil || loc == nil {
 		loc = time.UTC
 	}
-	dayRows, err := s.db.Query(`SELECT a.finished_at, COALESCE(NULLIF(a.request_id,''),a.id), a.status, a.input_tokens, a.output_tokens, COALESCE(a.cost,0)`+where.String(), args...)
+	dayRows, err := s.db.Query(`SELECT a.finished_at, COALESCE(NULLIF(a.request_id,''),a.id), a.status, a.input_tokens, a.output_tokens, a.cached_tokens, COALESCE(a.cost,0), COALESCE(a.cache_savings,0)`+where.String(), args...)
 	if err != nil {
 		return rep, fmt.Errorf("usage daily breakdown: %w", err)
 	}
@@ -161,8 +165,8 @@ func (s *Store) QueryUsage(q api.UsageQuery, now time.Time) (api.UsageReport, er
 	for dayRows.Next() {
 		var finNS sql.NullInt64
 		var reqID, status string
-		var inTok, outTok, cost int64
-		if err := dayRows.Scan(&finNS, &reqID, &status, &inTok, &outTok, &cost); err != nil {
+		var inTok, outTok, cachedTok, cost, savings int64
+		if err := dayRows.Scan(&finNS, &reqID, &status, &inTok, &outTok, &cachedTok, &cost, &savings); err != nil {
 			return rep, fmt.Errorf("usage daily scan: %w", err)
 		}
 		if !finNS.Valid || finNS.Int64 == 0 {
@@ -186,7 +190,9 @@ func (s *Store) QueryUsage(q api.UsageQuery, now time.Time) (api.UsageReport, er
 		}
 		acc.row.InputTokens += inTok
 		acc.row.OutputTokens += outTok
+		acc.row.CachedTokens += cachedTok
 		acc.row.KnownCostMicroUSD += cost
+		acc.row.CacheSavingsMicroUSD += savings
 	}
 	if err := dayRows.Err(); err != nil {
 		return rep, fmt.Errorf("usage daily rows: %w", err)

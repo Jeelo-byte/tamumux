@@ -29,7 +29,7 @@ const (
 	DefaultHostedBucketID     = "tamus_hosted"
 	DefaultUnknownBucketID    = "unknown"
 
-	schemaVersion = 1
+	schemaVersion = 2
 )
 
 var (
@@ -112,12 +112,21 @@ CREATE TABLE attempts (
   status TEXT NOT NULL, http_status INTEGER NOT NULL, reason_code TEXT NOT NULL,
   started_at INTEGER NOT NULL, finished_at INTEGER, latency_ms INTEGER NOT NULL,
   input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL,
-  token_provenance TEXT NOT NULL, cost INTEGER, cost_provenance TEXT NOT NULL,
+  token_provenance TEXT NOT NULL, cost INTEGER, cache_savings INTEGER NOT NULL DEFAULT 0, cost_provenance TEXT NOT NULL,
   reserved INTEGER NOT NULL, finalized INTEGER NOT NULL, boot_id TEXT NOT NULL
 );
 CREATE INDEX attempts_ledger ON attempts(bucket_id, finalized, finished_at);
 CREATE INDEX attempts_finished ON attempts(finalized, finished_at);
 CREATE INDEX attempts_request ON attempts(request_id);
+CREATE TABLE catalog_prices (
+  model_id TEXT PRIMARY KEY, bucket_key TEXT NOT NULL,
+  input_rate INTEGER NOT NULL, output_rate INTEGER NOT NULL, cached_rate INTEGER, reasoning_rate INTEGER,
+  source_label TEXT NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE TABLE catalog_meta (
+  id TEXT PRIMARY KEY, source_url TEXT NOT NULL, etag TEXT NOT NULL,
+  catalog_updated_at TEXT NOT NULL, last_synced_at INTEGER, last_error TEXT NOT NULL
+);
 CREATE TABLE session_pins (
   response_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, credential_id TEXT NOT NULL,
   model TEXT NOT NULL, created_at INTEGER NOT NULL
@@ -180,15 +189,63 @@ func (s *Store) migrate() error {
 		if version == schemaVersion {
 			return nil
 		}
-		if _, err := tx.Exec(schema); err != nil {
-			return fmt.Errorf("create schema: %w", err)
-		}
-		if err := seed(tx); err != nil {
-			return fmt.Errorf("seed defaults: %w", err)
+		if version == 0 {
+			if _, err := tx.Exec(schema); err != nil {
+				return fmt.Errorf("create schema: %w", err)
+			}
+			if err := seed(tx); err != nil {
+				return fmt.Errorf("seed defaults: %w", err)
+			}
+		} else {
+			if version < 2 {
+				if err := migrateV1ToV2(tx); err != nil {
+					return fmt.Errorf("migrate v1->v2: %w", err)
+				}
+			}
 		}
 		_, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion))
 		return err
 	})
+}
+
+func migrateV1ToV2(tx *sql.Tx) error {
+	var hasSavings bool
+	rows, err := tx.Query(`PRAGMA table_info(attempts)`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if name == "cache_savings" {
+			hasSavings = true
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if !hasSavings {
+		if _, err := tx.Exec(`ALTER TABLE attempts ADD COLUMN cache_savings INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec(`
+CREATE TABLE IF NOT EXISTS catalog_prices (
+  model_id TEXT PRIMARY KEY, bucket_key TEXT NOT NULL,
+  input_rate INTEGER NOT NULL, output_rate INTEGER NOT NULL, cached_rate INTEGER, reasoning_rate INTEGER,
+  source_label TEXT NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS catalog_meta (
+  id TEXT PRIMARY KEY, source_url TEXT NOT NULL, etag TEXT NOT NULL,
+  catalog_updated_at TEXT NOT NULL, last_synced_at INTEGER, last_error TEXT NOT NULL
+);`)
+	return err
 }
 
 func seed(tx *sql.Tx) error {

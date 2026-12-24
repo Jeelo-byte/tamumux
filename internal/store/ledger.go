@@ -166,7 +166,7 @@ func (s *Store) ListRequests(limit int) ([]api.RequestRecord, error) {
 const attemptCols = `id, request_id, local_request_id, attempt_number, account_id, account_name, credential_id,
 	credential_alias, bucket_id, bucket_key, client_name, upstream_model, status, http_status, reason_code, started_at,
 	finished_at, latency_ms, input_tokens, output_tokens, cached_tokens, reasoning_tokens, token_provenance, cost,
-	cost_provenance, reserved, finalized`
+	cache_savings, cost_provenance, reserved, finalized`
 
 func scanAttempt(r scanner) (a api.AttemptRecord, err error) {
 	var started int64
@@ -174,7 +174,7 @@ func scanAttempt(r scanner) (a api.AttemptRecord, err error) {
 	err = r.Scan(&a.ID, &a.RequestID, &a.LocalRequestID, &a.AttemptNumber, &a.AccountID, &a.AccountName,
 		&a.CredentialID, &a.CredentialAlias, &a.BucketID, &a.BucketKey, &a.ClientName, &a.UpstreamModel, &a.Status,
 		&a.HTTPStatus, &a.ReasonCode, &started, &finished, &a.LatencyMs, &a.InputTokens, &a.OutputTokens,
-		&a.CachedTokens, &a.ReasoningTokens, &a.TokenProvenance, &cost, &a.CostProvenance, &a.ReservedMicroUSD, &a.Finalized)
+		&a.CachedTokens, &a.ReasoningTokens, &a.TokenProvenance, &cost, &a.CacheSavingsMicroUSD, &a.CostProvenance, &a.ReservedMicroUSD, &a.Finalized)
 	a.StartedAt, a.FinishedAt, a.CostMicroUSD = fromNS(started), fromNullNS(finished), fromNullInt(cost)
 	return a, err
 }
@@ -185,6 +185,7 @@ func normalizeAttempt(a api.AttemptRecord) (api.AttemptRecord, error) {
 	}
 	a.InputTokens, a.OutputTokens = max(0, a.InputTokens), max(0, a.OutputTokens)
 	a.CachedTokens, a.ReasoningTokens = max(0, a.CachedTokens), max(0, a.ReasoningTokens)
+	a.CacheSavingsMicroUSD = max(0, a.CacheSavingsMicroUSD)
 	a.ReservedMicroUSD = max(0, a.ReservedMicroUSD)
 	if a.TokenProvenance == "" {
 		a.TokenProvenance = api.TokenUnknown
@@ -207,11 +208,11 @@ func normalizeAttempt(a api.AttemptRecord) (api.AttemptRecord, error) {
 }
 
 func (s *Store) insertAttempt(tx *sql.Tx, a api.AttemptRecord) error {
-	_, err := tx.Exec(`INSERT INTO attempts (`+attemptCols+`, boot_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	_, err := tx.Exec(`INSERT INTO attempts (`+attemptCols+`, boot_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		a.ID, a.RequestID, a.LocalRequestID, a.AttemptNumber, a.AccountID, a.AccountName, a.CredentialID,
 		a.CredentialAlias, a.BucketID, a.BucketKey, a.ClientName, a.UpstreamModel, a.Status, a.HTTPStatus, a.ReasonCode,
 		toNS(a.StartedAt), toNullNS(a.FinishedAt), a.LatencyMs, a.InputTokens, a.OutputTokens, a.CachedTokens,
-		a.ReasoningTokens, a.TokenProvenance, toNullInt(a.CostMicroUSD), a.CostProvenance, a.ReservedMicroUSD,
+		a.ReasoningTokens, a.TokenProvenance, toNullInt(a.CostMicroUSD), a.CacheSavingsMicroUSD, a.CostProvenance, a.ReservedMicroUSD,
 		a.Finalized, s.bootID)
 	return err
 }
@@ -283,9 +284,9 @@ func (s *Store) FinalizeAttempt(a api.AttemptRecord) error {
 	return s.write(func(tx *sql.Tx) error {
 		res, err := tx.Exec(`UPDATE attempts SET status=?, http_status=?, reason_code=?, finished_at=?, latency_ms=?,
 			input_tokens=?, output_tokens=?, cached_tokens=?, reasoning_tokens=?, token_provenance=?, cost=?,
-			cost_provenance=?, finalized=1 WHERE id=? AND finalized=0`,
+			cache_savings=?, cost_provenance=?, finalized=1 WHERE id=? AND finalized=0`,
 			a.Status, a.HTTPStatus, a.ReasonCode, toNullNS(a.FinishedAt), a.LatencyMs, a.InputTokens, a.OutputTokens,
-			a.CachedTokens, a.ReasoningTokens, a.TokenProvenance, toNullInt(a.CostMicroUSD), a.CostProvenance, a.ID)
+			a.CachedTokens, a.ReasoningTokens, a.TokenProvenance, toNullInt(a.CostMicroUSD), a.CacheSavingsMicroUSD, a.CostProvenance, a.ID)
 		if err != nil {
 			return err
 		}
@@ -353,12 +354,16 @@ func (s *Store) BackfillUnknownCosts() (int64, error) {
 	}
 	var n int64
 	err := s.write(func(tx *sql.Tx) error {
+		synced, err := listCatalogPrices(tx)
+		if err != nil {
+			return err
+		}
 		var after int64
 		for {
 			batch, err := queryAll(tx, scan, `SELECT rowid, started_at, input_tokens, output_tokens,
 				cached_tokens, reasoning_tokens, upstream_model, bucket_key,
 				EXISTS(SELECT 1 FROM model_prices WHERE model_id=attempts.upstream_model)
-				FROM attempts WHERE rowid>? AND finalized=1 AND cost IS NULL AND status=?
+				FROM attempts WHERE rowid>? AND finalized=1 AND (cost IS NULL OR (cached_tokens>0 AND cache_savings=0)) AND status=?
 				AND token_provenance IN (?,?) ORDER BY rowid LIMIT ?`,
 				after, api.AttemptCompleted, api.TokenMeasured, api.TokenEstimated, batchSize)
 			if err != nil {
@@ -374,17 +379,24 @@ func (s *Store) BackfillUnknownCosts() (int64, error) {
 					}
 				}
 				if price == nil {
+					price = accounting.LookupPriceInCatalog(synced, a.model, a.bucket)
+				}
+				if price == nil {
 					price = accounting.LookupDefaultPrice(a.model, a.bucket)
 				}
 				cost, prov := accounting.ComputeCost(a.input, a.output, a.cached, a.reasoning, price)
+				savings := accounting.ComputeCacheSavings(a.input, a.cached, price)
 				if cost == nil {
 					continue
 				}
-				if _, err := tx.Exec(`UPDATE attempts SET cost=?, cost_provenance=? WHERE rowid=? AND cost IS NULL`,
-					*cost, prov, a.rowID); err != nil {
+				res, err := tx.Exec(`UPDATE attempts SET cost=COALESCE(cost, ?), cost_provenance=CASE WHEN cost IS NULL THEN ? ELSE cost_provenance END, cache_savings=CASE WHEN cache_savings=0 THEN ? ELSE cache_savings END WHERE rowid=? AND (cost IS NULL OR (cache_savings=0 AND ?>0))`,
+					*cost, prov, savings, a.rowID, savings)
+				if err != nil {
 					return err
 				}
-				n++
+				if changed, _ := res.RowsAffected(); changed > 0 {
+					n++
+				}
 			}
 			if len(batch) < batchSize {
 				return nil

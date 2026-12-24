@@ -12,12 +12,13 @@ import (
 )
 
 func (a *app) models(args []string) error {
-	op, args, err := subcommand("models", args, "list", "refresh", "price-set")
+	op, args, err := subcommand("models", args, "list", "refresh", "price-set", "price-list", "price-sync", "price-reset")
 	if err != nil {
 		return err
 	}
 	f := options("models " + op)
-	if op != "price-set" {
+	switch op {
+	case "list", "refresh":
 		if _, err := parse(f, args, 0, ""); err != nil {
 			return err
 		}
@@ -37,6 +38,46 @@ func (a *app) models(args []string) error {
 			lines = append(lines, line)
 		}
 		return a.emit(items, nonemptyLines(lines, "No models available. Check the configured keys and run tamumux models refresh."))
+	case "price-list":
+		if _, err := parse(f, args, 0, ""); err != nil {
+			return err
+		}
+		prices, err := a.client.ListModelPrices(a.ctx)
+		if err := a.control(err, api.ExitError); err != nil {
+			return err
+		}
+		var lines []string
+		for _, p := range prices {
+			cached := "—"
+			if p.CachedInputMicroUSDPerMTok != nil {
+				cached = api.FormatMicroUSD(*p.CachedInputMicroUSDPerMTok)
+			}
+			idSuffix := ""
+			if !strings.HasPrefix(p.ID, "catalog:") && !strings.HasPrefix(p.ID, "online:") && p.ID != "" {
+				idSuffix = "  id=" + p.ID
+			}
+			lines = append(lines, fmt.Sprintf("%s  [%s]  in=%s  cached=%s  out=%s  (%s)%s",
+				p.ModelID, p.BucketKey, api.FormatMicroUSD(p.InputMicroUSDPerMTok), cached, api.FormatMicroUSD(p.OutputMicroUSDPerMTok), p.SourceLabel, idSuffix))
+		}
+		return a.emit(prices, nonemptyLines(lines, "No effective model prices found."))
+	case "price-sync":
+		if _, err := parse(f, args, 0, ""); err != nil {
+			return err
+		}
+		st, err := a.client.SyncPricingCatalog(a.ctx)
+		if err := a.control(err, api.ExitError); err != nil {
+			return err
+		}
+		return a.emit(st, fmt.Sprintf("Synced %d online model prices from %s (updated %s)", st.SyncedCount, st.SourceURL, st.CatalogUpdatedAt))
+	case "price-reset":
+		pos, err := parse(f, args, 1, "PRICE_ID")
+		if err != nil {
+			return err
+		}
+		if err := a.control(a.client.DeleteModelPrice(a.ctx, pos[0]), api.ExitError); err != nil {
+			return err
+		}
+		return a.emit(map[string]any{"deleted": true, "id": pos[0]}, "Removed custom model price override: "+pos[0])
 	}
 	var price api.ModelPrice
 	var cached, reasoning int64
@@ -412,9 +453,17 @@ func (a *app) usage(args []string) error {
 	if err := a.control(err, api.ExitError); err != nil {
 		return err
 	}
-	lines := []string{fmt.Sprintf("%s  %d requests, %d attempts, %d failures", report.Range, report.TotalRequests, report.TotalAttempts, report.TotalFailures),
-		fmt.Sprintf("Estimated local cost %s  |  %d unknown  |  %s", api.FormatMicroUSD(report.KnownCostMicroUSD), report.UnknownCostCount, report.CoverageLabel),
-		fmt.Sprintf("Input %d  Output %d  Cached %d  Reasoning %d", report.InputTokens, report.OutputTokens, report.CachedTokens, report.ReasoningTokens)}
+	hitPct := 0.0
+	if report.InputTokens > 0 {
+		hitPct = float64(report.CachedTokens) * 100 / float64(report.InputTokens)
+	}
+	lines := []string{
+		fmt.Sprintf("%s  %d requests, %d attempts, %d failures", report.Range, report.TotalRequests, report.TotalAttempts, report.TotalFailures),
+		fmt.Sprintf("Estimated local cost %s  |  Est. cache savings %s  |  %d unknown  |  %s",
+			api.FormatMicroUSD(report.KnownCostMicroUSD), api.FormatMicroUSD(report.CacheSavingsMicroUSD), report.UnknownCostCount, report.CoverageLabel),
+		fmt.Sprintf("Processed %d  (Uncached In %d  |  Cached In %d [%.1f%% hit]  |  Output %d  |  Reasoning %d)",
+			report.ProcessedTokens, report.UncachedInputTokens, report.CachedTokens, hitPct, report.OutputTokens, report.ReasoningTokens),
+	}
 	var breakdown []api.UsageBreakdownRow
 	switch q.GroupBy {
 	case "account":

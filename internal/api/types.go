@@ -215,6 +215,16 @@ type ModelPrice struct {
 	UpdatedAt                  time.Time `json:"updated_at"`
 }
 
+type PricingCatalogStatus struct {
+	SourceURL        string     `json:"source_url"`
+	LastSyncedAt     *time.Time `json:"last_synced_at,omitempty"`
+	CatalogUpdatedAt string     `json:"catalog_updated_at,omitempty"`
+	ETag             string     `json:"etag,omitempty"`
+	SyncedCount      int        `json:"synced_count"`
+	EmbeddedCount    int        `json:"embedded_count"`
+	LastError        string     `json:"last_error,omitempty"`
+}
+
 type BalanceSnapshot struct {
 	ID                        string             `json:"id"`
 	BucketID                  string             `json:"bucket_id"`
@@ -300,13 +310,14 @@ type AttemptRecord struct {
 	StartedAt        time.Time       `json:"started_at"`
 	FinishedAt       *time.Time      `json:"finished_at,omitempty"`
 	LatencyMs        int64           `json:"latency_ms"`
-	InputTokens      int64           `json:"input_tokens"`
-	OutputTokens     int64           `json:"output_tokens"`
-	CachedTokens     int64           `json:"cached_tokens"`
-	ReasoningTokens  int64           `json:"reasoning_tokens"`
-	TokenProvenance  TokenProvenance `json:"token_provenance"`
-	CostMicroUSD     *int64          `json:"cost_microusd,omitempty"`
-	CostProvenance   CostProvenance  `json:"cost_provenance"`
+	InputTokens          int64           `json:"input_tokens"`
+	OutputTokens         int64           `json:"output_tokens"`
+	CachedTokens         int64           `json:"cached_tokens"`
+	ReasoningTokens      int64           `json:"reasoning_tokens"`
+	TokenProvenance      TokenProvenance `json:"token_provenance"`
+	CostMicroUSD         *int64          `json:"cost_microusd,omitempty"`
+	CacheSavingsMicroUSD int64           `json:"cache_savings_microusd"`
+	CostProvenance       CostProvenance  `json:"cost_provenance"`
 	ReservedMicroUSD int64           `json:"reserved_microusd"`
 	Finalized        bool            `json:"finalized"`
 }
@@ -382,29 +393,34 @@ type UsageQuery struct {
 }
 
 type UsageBreakdownRow struct {
-	Key               string `json:"key"`
-	Label             string `json:"label"`
-	Requests          int64  `json:"requests"`
-	Attempts          int64  `json:"attempts"`
-	Failures          int64  `json:"failures"`
-	InputTokens       int64  `json:"input_tokens"`
-	OutputTokens      int64  `json:"output_tokens"`
-	CachedTokens      int64  `json:"cached_tokens"`
-	ReasoningTokens   int64  `json:"reasoning_tokens"`
-	KnownCostMicroUSD int64  `json:"known_cost_microusd"`
-	UnknownCostCount  int64  `json:"unknown_cost_count"`
-	EstimatedCount    int64  `json:"estimated_count"`
-	MeasuredCount     int64  `json:"measured_count"`
-	AvgLatencyMs      int64  `json:"avg_latency_ms"`
+	Key                  string `json:"key"`
+	Label                string `json:"label"`
+	Requests             int64  `json:"requests"`
+	Attempts             int64  `json:"attempts"`
+	Failures             int64  `json:"failures"`
+	InputTokens          int64  `json:"input_tokens"`
+	UncachedInputTokens  int64  `json:"uncached_input_tokens"`
+	OutputTokens         int64  `json:"output_tokens"`
+	CachedTokens         int64  `json:"cached_tokens"`
+	ReasoningTokens      int64  `json:"reasoning_tokens"`
+	ProcessedTokens      int64  `json:"processed_tokens"`
+	KnownCostMicroUSD    int64  `json:"known_cost_microusd"`
+	CacheSavingsMicroUSD int64  `json:"cache_savings_microusd"`
+	UnknownCostCount     int64  `json:"unknown_cost_count"`
+	EstimatedCount       int64  `json:"estimated_count"`
+	MeasuredCount        int64  `json:"measured_count"`
+	AvgLatencyMs         int64  `json:"avg_latency_ms"`
 }
 
 type UsageDailyRow struct {
-	Date              string `json:"date"` // YYYY-MM-DD in reset timezone
-	Requests          int64  `json:"requests"`
-	Failures          int64  `json:"failures"`
-	InputTokens       int64  `json:"input_tokens"`
-	OutputTokens      int64  `json:"output_tokens"`
-	KnownCostMicroUSD int64  `json:"known_cost_microusd"`
+	Date                 string `json:"date"` // YYYY-MM-DD in reset timezone
+	Requests             int64  `json:"requests"`
+	Failures             int64  `json:"failures"`
+	InputTokens          int64  `json:"input_tokens"`
+	OutputTokens         int64  `json:"output_tokens"`
+	CachedTokens         int64  `json:"cached_tokens"`
+	KnownCostMicroUSD    int64  `json:"known_cost_microusd"`
+	CacheSavingsMicroUSD int64  `json:"cache_savings_microusd"`
 }
 
 type AccountUsageSummary struct {
@@ -432,20 +448,23 @@ type AccountUsageSummary struct {
 }
 
 type UsageReport struct {
-	Range             string              `json:"range"`
-	From              time.Time           `json:"from"`
-	To                time.Time           `json:"to"`
-	TotalRequests     int64               `json:"total_requests"`
-	TotalAttempts     int64               `json:"total_attempts"`
-	TotalFailures     int64               `json:"total_failures"`
-	InputTokens       int64               `json:"input_tokens"`
-	OutputTokens      int64               `json:"output_tokens"`
-	CachedTokens      int64               `json:"cached_tokens"`
-	ReasoningTokens   int64               `json:"reasoning_tokens"`
-	KnownCostMicroUSD int64               `json:"known_cost_microusd"`
-	UnknownCostCount  int64               `json:"unknown_cost_count"`
-	MeasuredCoverage  float64             `json:"measured_coverage_pct"`
-	CoverageLabel     string              `json:"coverage_label"`
+	Range                string              `json:"range"`
+	From                 time.Time           `json:"from"`
+	To                   time.Time           `json:"to"`
+	TotalRequests        int64               `json:"total_requests"`
+	TotalAttempts        int64               `json:"total_attempts"`
+	TotalFailures        int64               `json:"total_failures"`
+	InputTokens          int64               `json:"input_tokens"`
+	UncachedInputTokens  int64               `json:"uncached_input_tokens"`
+	OutputTokens         int64               `json:"output_tokens"`
+	CachedTokens         int64               `json:"cached_tokens"`
+	ReasoningTokens      int64               `json:"reasoning_tokens"`
+	ProcessedTokens      int64               `json:"processed_tokens"`
+	KnownCostMicroUSD    int64               `json:"known_cost_microusd"`
+	CacheSavingsMicroUSD int64               `json:"cache_savings_microusd"`
+	UnknownCostCount     int64               `json:"unknown_cost_count"`
+	MeasuredCoverage     float64             `json:"measured_coverage_pct"`
+	CoverageLabel        string              `json:"coverage_label"`
 	Buckets           []BucketStatus      `json:"buckets"`
 	ByModel           []UsageBreakdownRow `json:"by_model"`
 	ByAlias           []UsageBreakdownRow `json:"by_alias"`
@@ -480,12 +499,14 @@ type ServiceStatus struct {
 	ActiveStrategy      RoutingStrategy       `json:"active_strategy"`
 	FallbackConsent     bool                  `json:"fallback_consent"`
 	ConfirmedClientSeen map[string]time.Time  `json:"confirmed_client_seen,omitempty"`
-	TodayRequests       int64                 `json:"today_requests"`
-	TodayInputTokens    int64                 `json:"today_input_tokens"`
-	TodayOutputTokens   int64                 `json:"today_output_tokens"`
-	TodayTotalTokens    int64                 `json:"today_total_tokens"`
-	TodayCostMicroUSD   int64                 `json:"today_cost_microusd"`
-	AccountSummaries    []AccountUsageSummary `json:"account_summaries,omitempty"`
+	TodayRequests             int64                 `json:"today_requests"`
+	TodayInputTokens          int64                 `json:"today_input_tokens"`
+	TodayOutputTokens         int64                 `json:"today_output_tokens"`
+	TodayCachedTokens         int64                 `json:"today_cached_tokens"`
+	TodayTotalTokens          int64                 `json:"today_total_tokens"`
+	TodayCostMicroUSD         int64                 `json:"today_cost_microusd"`
+	TodayCacheSavingsMicroUSD int64                 `json:"today_cache_savings_microusd"`
+	AccountSummaries          []AccountUsageSummary `json:"account_summaries,omitempty"`
 }
 
 // ControlEvent is pushed over the control SSE stream to keep GUI, TUI, and CLI live-synced.

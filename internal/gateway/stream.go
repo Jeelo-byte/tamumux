@@ -26,6 +26,7 @@ type usage struct {
 	Output            *int64       `json:"output_tokens"`
 	InputDetails      tokenDetails `json:"input_tokens_details"`
 	OutputDetails     tokenDetails `json:"output_tokens_details"`
+	CacheReadInput    int64        `json:"cache_read_input_tokens"`
 }
 type message struct {
 	Content   json.RawMessage
@@ -263,6 +264,9 @@ func (o *sseObserver) tokens(out *AttemptOutcome, input int64, partial bool) {
 		i, j, c, r := u.Prompt, u.Completion, u.PromptDetails.Cached, u.CompletionDetails.Reasoning
 		if o.responses {
 			i, j, c, r = u.Input, u.Output, u.InputDetails.Cached, u.OutputDetails.Reasoning
+		}
+		if c == 0 && u.CacheReadInput > 0 {
+			c = u.CacheReadInput
 		}
 		if i != nil && j != nil && *i >= 0 && *j >= 0 && c >= 0 && r >= 0 && c <= *i && r <= *j {
 			out.InputTokens, out.OutputTokens, out.CachedTokens, out.ReasoningTokens = *i, *j, c, r

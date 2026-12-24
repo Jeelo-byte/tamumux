@@ -21,6 +21,7 @@ import type {
   ModelPrice,
   Notice,
   Owner,
+  PricingCatalogStatus,
   RequestRecord,
   RoutingPolicy,
   ServiceStatus,
@@ -81,6 +82,9 @@ export interface AppMethods {
   ListModels(refresh: boolean): Promise<ModelInfo[]>;
   ListModelPrices(): Promise<ModelPrice[]>;
   UpsertModelPrice(p: ModelPrice): Promise<ModelPrice>;
+  DeleteModelPrice(id: string): Promise<void>;
+  GetPricingCatalogStatus(): Promise<PricingCatalogStatus>;
+  SyncPricingCatalog(): Promise<PricingCatalogStatus>;
   // usage
   UsageReport(q: UsageQuery): Promise<UsageReport>;
   RecordSnapshot(s: BalanceSnapshot): Promise<BalanceSnapshot>;
@@ -118,7 +122,7 @@ export const METHOD_NAMES: (keyof AppMethods)[] = [
   "ListOwners", "CreateOwner", "ListBuckets", "UpsertBucket", "ListAccounts", "UpsertAccount",
   "DeleteAccount", "ListCredentials", "UpsertCredential", "DeleteCredential", "TestCredential",
   "GetRoutingPolicy", "UpdateRoutingPolicy", "SimulateRoute", "ListModels", "ListModelPrices",
-  "UpsertModelPrice",
+  "UpsertModelPrice", "DeleteModelPrice", "GetPricingCatalogStatus", "SyncPricingCatalog",
   "UsageReport", "RecordSnapshot", "ListSnapshots", "ExportUsage",
   "ListIntegrations", "VerifyIntegration", "InstallIntegration", "RemoveIntegration",
   "ListAuditEvents", "ListRequests", "CheckUpdate", "ApplyUpdate", "RollbackUpdate",

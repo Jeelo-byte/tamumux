@@ -283,6 +283,9 @@ export function OverviewView({
           <strong>{formatInt(todayTokens(status))}</strong>
           <span>
             {formatTokens(status.today_input_tokens)} in · {formatTokens(status.today_output_tokens)} out
+            {(status.today_cached_tokens ?? 0) > 0 && (status.today_input_tokens ?? 0) > 0
+              ? ` · ${pct(Math.min(1, (status.today_cached_tokens ?? 0) / (status.today_input_tokens ?? 1)))} cached`
+              : ""}
           </span>
         </div>
         <div className="card metric">
@@ -299,7 +302,11 @@ export function OverviewView({
             Estimated spend today
           </div>
           <strong>{formatMicroUSD(status.today_cost_microusd)}</strong>
-          <span>Priced usage · active owner</span>
+          <span>
+            {(status.today_cache_savings_microusd ?? 0) > 0
+              ? `Saved ${formatMicroUSD(status.today_cache_savings_microusd)} from cache`
+              : "Priced usage · active owner"}
+          </span>
         </div>
         <div className="card metric">
           <div>

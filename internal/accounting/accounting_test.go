@@ -204,6 +204,45 @@ func TestComputeCost(t *testing.T) {
 	}
 }
 
+func TestComputeCacheSavings(t *testing.T) {
+	p := &api.ModelPrice{
+		InputMicroUSDPerMTok:       2_000_000,
+		OutputMicroUSDPerMTok:      10_000_000,
+		CachedInputMicroUSDPerMTok: ptr(int64(100_000)),
+	}
+	// 100,000 cached tokens * ($2.00 - $0.10) / 1M = $0.19 = 190,000 microUSD.
+	if got := ComputeCacheSavings(150_000, 100_000, p); got != 190_000 {
+		t.Fatalf("ComputeCacheSavings = %d, want 190000", got)
+	}
+	// Clamped to inputTok when cached > input.
+	if got := ComputeCacheSavings(50_000, 100_000, p); got != 95_000 {
+		t.Fatalf("clamped ComputeCacheSavings = %d, want 95000", got)
+	}
+	// Nil price or missing cached rate -> 0.
+	if got := ComputeCacheSavings(100_000, 50_000, nil); got != 0 {
+		t.Fatalf("nil price savings = %d, want 0", got)
+	}
+	if got := ComputeCacheSavings(100_000, 50_000, &api.ModelPrice{InputMicroUSDPerMTok: 2_000_000}); got != 0 {
+		t.Fatalf("no cached rate savings = %d, want 0", got)
+	}
+	// Negative rates, cached > input rate, zero/negative tokens, half-up rounding, overflow.
+	if got := ComputeCacheSavings(100_000, 50_000, &api.ModelPrice{InputMicroUSDPerMTok: -1, CachedInputMicroUSDPerMTok: ptr(int64(0))}); got != 0 {
+		t.Fatalf("negative input rate = %d, want 0", got)
+	}
+	if got := ComputeCacheSavings(100_000, 50_000, &api.ModelPrice{InputMicroUSDPerMTok: 100, CachedInputMicroUSDPerMTok: ptr(int64(200))}); got != 0 {
+		t.Fatalf("cached > input rate = %d, want 0", got)
+	}
+	if got := ComputeCacheSavings(0, 50_000, p); got != 0 {
+		t.Fatalf("zero input = %d, want 0", got)
+	}
+	if got := ComputeCacheSavings(1, 1, &api.ModelPrice{InputMicroUSDPerMTok: 500_000, CachedInputMicroUSDPerMTok: ptr(int64(0))}); got != 1 {
+		t.Fatalf("half-up rounding = %d, want 1", got)
+	}
+	if got := ComputeCacheSavings(1<<62, 1<<62, &api.ModelPrice{InputMicroUSDPerMTok: 1 << 62, CachedInputMicroUSDPerMTok: ptr(int64(0))}); got != 0 {
+		t.Fatalf("overflow = %d, want 0", got)
+	}
+}
+
 func testBucket() api.BudgetBucket {
 	return api.BudgetBucket{ID: "b", DailyLimitMicroUSD: 20_000_000, ResetTimezone: chicago, WarnThresholdPct: 80}
 }
@@ -306,6 +345,9 @@ func TestExportsAreSanitized(t *testing.T) {
 	}
 	if rows[1][14] != "1.234567" || rows[2][4] != "'=HYPERLINK(1)" {
 		t.Fatalf("bad cells: %v / %v", rows[1], rows[2])
+	}
+	if len(rows[0]) != 23 || rows[0][19] != "uncached_input_tokens" || rows[0][20] != "processed_tokens" || rows[0][21] != "cache_savings_microusd" || rows[0][22] != "cache_savings_usd" {
+		t.Fatalf("unexpected extended CSV headers: %v", rows[0])
 	}
 	if !json.Valid(jsonData) || rep.ByAlias[0].Label != canary || rep.Buckets[0].LatestSnapshot.Note == "" {
 		t.Fatal("export produced invalid JSON or modified its input")

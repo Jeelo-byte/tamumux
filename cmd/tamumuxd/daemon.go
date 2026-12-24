@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -52,9 +53,12 @@ type Daemon struct {
 	controlSrv   *http.Server
 	inferenceLn  net.Listener
 	inferenceSrv *http.Server
-	helperPath   string
-	installDir   string
-	startedAt    time.Time
+	helperPath        string
+	installDir        string
+	pricingHTTPClient *http.Client
+	pricingSyncMu     sync.Mutex
+	ephemeral         bool
+	startedAt         time.Time
 	shutdownOnce sync.Once
 	shutdownCh   chan struct{}
 }
@@ -64,8 +68,9 @@ type DaemonOptions struct {
 	PortOverride      int
 	EphemeralPort     bool
 	VaultOverride     vault.Store
-	UpdatePublicKey   string
-	UpdateManifestURL string
+	UpdatePublicKey    string
+	UpdateManifestURL  string
+	PricingCatalogHTTP *http.Client
 }
 
 func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
@@ -254,10 +259,12 @@ func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
 		lock:         lock,
 		controlLn:    ctrlLn,
 		inferenceLn:  infLn,
-		helperPath:   helperPath,
-		installDir:   installDir,
-		startedAt:    time.Now().UTC(),
-		shutdownCh:   make(chan struct{}),
+		helperPath:        helperPath,
+		installDir:        installDir,
+		pricingHTTPClient: opts.PricingCatalogHTTP,
+		ephemeral:         opts.EphemeralPort,
+		startedAt:         time.Now().UTC(),
+		shutdownCh:        make(chan struct{}),
 	}
 
 	d.inferenceSrv = &http.Server{
@@ -295,8 +302,11 @@ func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
 		}
 	}()
 
-	// Periodic bounded audit retention pruning.
+	// Periodic bounded audit retention pruning and online pricing catalog refresh.
 	go d.retentionLoop()
+	if !d.ephemeral {
+		go d.autoSyncPricingCatalog()
+	}
 
 	_ = d.store.AppendAudit(api.AuditEvent{
 		Level:           "info",
@@ -327,8 +337,116 @@ func (d *Daemon) retentionLoop() {
 			d.mu.RUnlock()
 			_, _ = d.store.PruneAudit(days, maxRows)
 			_, _ = d.store.PruneSessionPins(time.Now().Add(-sessionPinRetention(days)))
+			if !d.ephemeral {
+				d.maybeAutoSyncPricingCatalog()
+			}
 		}
 	}
+}
+
+func (d *Daemon) pricingCatalogURL() string {
+	d.mu.RLock()
+	raw := strings.TrimSpace(d.settings.PricingCatalogURL)
+	d.mu.RUnlock()
+	if raw == "" {
+		return accounting.DefaultPricingCatalogURL
+	}
+	return raw
+}
+
+func (d *Daemon) autoSyncPricingCatalog() {
+	select {
+	case <-d.shutdownCh:
+		return
+	case <-time.After(3 * time.Second):
+	}
+	d.maybeAutoSyncPricingCatalog()
+}
+
+func (d *Daemon) maybeAutoSyncPricingCatalog() {
+	rawURL := d.pricingCatalogURL()
+	if strings.EqualFold(rawURL, "disabled") {
+		return
+	}
+	st, err := d.store.GetCatalogStatus(rawURL)
+	if err == nil && st.LastSyncedAt != nil && time.Since(*st.LastSyncedAt) < 24*time.Hour {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	go func() {
+		select {
+		case <-d.shutdownCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	_, _ = d.SyncPricingCatalog(ctx)
+}
+
+// SyncPricingCatalog fetches the live online pricing JSON feed, saves it to the
+// local SQLite catalog_prices table without altering user overrides, and returns
+// the updated catalog status.
+func (d *Daemon) SyncPricingCatalog(ctx context.Context) (api.PricingCatalogStatus, error) {
+	d.pricingSyncMu.Lock()
+	defer d.pricingSyncMu.Unlock()
+	rawURL := d.pricingCatalogURL()
+	if strings.EqualFold(rawURL, "disabled") {
+		st, err := d.store.GetCatalogStatus(accounting.DefaultPricingCatalogURL)
+		if err != nil {
+			return st, err
+		}
+		st.SourceURL = "disabled"
+		return st, nil
+	}
+	prev, err := d.store.GetCatalogStatus(rawURL)
+	if err != nil {
+		return prev, err
+	}
+	etag := prev.ETag
+	if prev.SourceURL != rawURL || prev.SyncedCount == 0 {
+		etag = ""
+	}
+	now := time.Now().UTC()
+	doc, nextETag, err := accounting.FetchRemoteCatalog(ctx, d.pricingHTTPClient, rawURL, etag)
+	if errors.Is(err, accounting.ErrCatalogNotModified) {
+		if nextETag == "" {
+			nextETag = etag
+		}
+		_ = d.store.RecordCatalogSyncMeta(api.PricingCatalogStatus{
+			SourceURL:        rawURL,
+			ETag:             nextETag,
+			CatalogUpdatedAt: prev.CatalogUpdatedAt,
+			LastSyncedAt:     &now,
+			LastError:        "",
+		})
+		return d.store.GetCatalogStatus(rawURL)
+	}
+	if err != nil {
+		_ = d.store.RecordCatalogSyncMeta(api.PricingCatalogStatus{
+			SourceURL:        rawURL,
+			ETag:             etag,
+			CatalogUpdatedAt: prev.CatalogUpdatedAt,
+			LastSyncedAt:     prev.LastSyncedAt,
+			LastError:        api.RedactSecrets(err.Error()),
+		})
+		st, _ := d.store.GetCatalogStatus(rawURL)
+		return st, err
+	}
+	prices := accounting.CatalogPrices(doc, accounting.OnlineCatalogPriceSourceLabel, now)
+	meta := api.PricingCatalogStatus{
+		SourceURL:        rawURL,
+		ETag:             nextETag,
+		CatalogUpdatedAt: doc.UpdatedAt,
+		LastSyncedAt:     &now,
+		LastError:        "",
+	}
+	if err := d.store.ReplaceCatalogPrices(prices, meta); err != nil {
+		return prev, err
+	}
+	_, _ = d.store.BackfillUnknownCosts()
+	d.bus.Publish("price", fmt.Sprintf("synced %d online model prices", len(prices)), nil)
+	return d.store.GetCatalogStatus(rawURL)
 }
 
 func (d *Daemon) Wait() {
@@ -484,12 +602,14 @@ func (d *Daemon) buildStatus(ctx context.Context) api.ServiceStatus {
 		ActiveStrategy:      policy.DefaultStrategy,
 		FallbackConsent:     policy.FallbackConsent,
 		ConfirmedClientSeen: d.gateway.ConfirmedClients(),
-		TodayRequests:       today.TotalRequests,
-		TodayInputTokens:    today.InputTokens,
-		TodayOutputTokens:   today.OutputTokens,
-		TodayTotalTokens:    today.InputTokens + today.OutputTokens,
-		TodayCostMicroUSD:   today.KnownCostMicroUSD,
-		AccountSummaries:    summaries,
+		TodayRequests:             today.TotalRequests,
+		TodayInputTokens:          today.InputTokens,
+		TodayOutputTokens:         today.OutputTokens,
+		TodayCachedTokens:         today.CachedTokens,
+		TodayTotalTokens:          today.InputTokens + today.OutputTokens,
+		TodayCostMicroUSD:         today.KnownCostMicroUSD,
+		TodayCacheSavingsMicroUSD: today.CacheSavingsMicroUSD,
+		AccountSummaries:          summaries,
 	}
 }
 

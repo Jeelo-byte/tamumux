@@ -331,3 +331,13 @@ func TestOpenAIStreamCleanEOFWithFinishReasonCompletes(t *testing.T) {
 		t.Fatalf("unexpected outcome: %+v", out)
 	}
 }
+
+func TestUsageParsesCacheReadInputTokensFallback(t *testing.T) {
+	var obs sseObserver
+	obs.feed([]byte("data: {\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":50,\"cache_read_input_tokens\":800}}\n\ndata: [DONE]\n\n"))
+	var out AttemptOutcome
+	obs.tokens(&out, 0, false)
+	if out.TokenProvenance != api.TokenMeasured || out.InputTokens != 1000 || out.CachedTokens != 800 || out.OutputTokens != 50 {
+		t.Fatalf("unexpected parsed usage: %+v", out)
+	}
+}

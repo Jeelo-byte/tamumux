@@ -704,6 +704,26 @@ func (a *App) UpsertModelPrice(p api.ModelPrice) (api.ModelPrice, error) {
 	return out, classifyErr(err)
 }
 
+func (a *App) DeleteModelPrice(id string) error {
+	ctx, cancel := a.call(defaultCallTimeout)
+	defer cancel()
+	return classifyErr(a.client.DeleteModelPrice(ctx, id))
+}
+
+func (a *App) GetPricingCatalogStatus() (api.PricingCatalogStatus, error) {
+	ctx, cancel := a.call(defaultCallTimeout)
+	defer cancel()
+	out, err := a.client.PricingCatalogStatus(ctx)
+	return out, classifyErr(err)
+}
+
+func (a *App) SyncPricingCatalog() (api.PricingCatalogStatus, error) {
+	ctx, cancel := a.call(30 * time.Second)
+	defer cancel()
+	out, err := a.client.SyncPricingCatalog(ctx)
+	return out, classifyErr(err)
+}
+
 // ================= Usage =================
 
 func (a *App) UsageReport(q api.UsageQuery) (api.UsageReport, error) {

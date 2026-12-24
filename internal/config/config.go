@@ -29,6 +29,7 @@ type Settings struct {
 	AutoCheckUpdates      bool     `json:"auto_check_updates"`
 	UpdateRepo            string   `json:"update_repo,omitempty"`
 	UpdateChannel         string   `json:"update_channel"`
+	PricingCatalogURL     string   `json:"pricing_catalog_url,omitempty"`
 	DefaultResetTimezone  string   `json:"default_reset_timezone"`
 	ModelsCacheTTLSeconds int      `json:"models_cache_ttl_seconds"`
 	ConnectTimeoutSeconds int      `json:"connect_timeout_seconds"`

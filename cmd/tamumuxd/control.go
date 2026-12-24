@@ -565,6 +565,7 @@ func (d *Daemon) controlMux() http.Handler {
 				writeErr(w, http.StatusInternalServerError, err.Error())
 				return
 			}
+			synced, _ := d.store.ListCatalogPrices()
 			models, _ := d.gateway.CachedModels()
 			if len(models) == 0 {
 				// Match /control/v1/models: a cold cache must not make every
@@ -573,7 +574,7 @@ func (d *Daemon) controlMux() http.Handler {
 					models = fresh
 				}
 			}
-			writeJSON(w, http.StatusOK, accounting.MergeEffectivePrices(list, models))
+			writeJSON(w, http.StatusOK, accounting.MergeEffectivePricesWithCatalog(list, synced, models))
 		case http.MethodPut:
 			var p api.ModelPrice
 			if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
@@ -587,9 +588,47 @@ func (d *Daemon) controlMux() http.Handler {
 			}
 			d.bus.Publish("price", "price saved for "+saved.ModelID, saved)
 			writeJSON(w, http.StatusOK, saved)
+		case http.MethodDelete:
+			id := strings.TrimSpace(r.URL.Query().Get("id"))
+			if id == "" {
+				writeErr(w, http.StatusBadRequest, "price id is required")
+				return
+			}
+			if err := d.store.DeleteModelPrice(id); err != nil {
+				writeStoreErr(w, err)
+				return
+			}
+			d.bus.Publish("price", "price override removed", map[string]string{"id": id})
+			writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 		default:
 			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		}
+	})
+
+	mux.HandleFunc("/control/v1/prices/catalog", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		st, err := d.store.GetCatalogStatus(d.pricingCatalogURL())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	})
+
+	mux.HandleFunc("/control/v1/prices/sync", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		st, err := d.SyncPricingCatalog(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, api.RedactSecrets(err.Error()))
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
 	})
 
 	mux.HandleFunc("/control/v1/snapshots", func(w http.ResponseWriter, r *http.Request) {

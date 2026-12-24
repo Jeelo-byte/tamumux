@@ -315,6 +315,20 @@ func (c *Client) UpsertModelPrice(ctx context.Context, p api.ModelPrice) (api.Mo
 	return out, c.doJSON(ctx, http.MethodPut, "/control/v1/prices", p, &out)
 }
 
+func (c *Client) DeleteModelPrice(ctx context.Context, id string) error {
+	return c.doJSON(ctx, http.MethodDelete, "/control/v1/prices?id="+url.QueryEscape(id), nil, nil)
+}
+
+func (c *Client) PricingCatalogStatus(ctx context.Context) (api.PricingCatalogStatus, error) {
+	var out api.PricingCatalogStatus
+	return out, c.doJSON(ctx, http.MethodGet, "/control/v1/prices/catalog", nil, &out)
+}
+
+func (c *Client) SyncPricingCatalog(ctx context.Context) (api.PricingCatalogStatus, error) {
+	var out api.PricingCatalogStatus
+	return out, c.doJSON(ctx, http.MethodPost, "/control/v1/prices/sync", nil, &out)
+}
+
 func (c *Client) RecordSnapshot(ctx context.Context, snap api.BalanceSnapshot) (api.BalanceSnapshot, error) {
 	var out api.BalanceSnapshot
 	return out, c.doJSON(ctx, http.MethodPost, "/control/v1/snapshots", snap, &out)

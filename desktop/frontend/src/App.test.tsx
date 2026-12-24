@@ -168,11 +168,34 @@ describe("TamuMux desktop parity", () => {
     await ready();
     await user.keyboard("4");
     expect(await screen.findByRole("heading", { name: "Usage" })).toBeInTheDocument();
+    expect(await screen.findByTestId("token-breakdown")).toBeInTheDocument();
+    expect(screen.getByTestId("token-breakdown")).toHaveTextContent(/cache hit/i);
+    expect(await screen.findByTestId("pricing-catalog")).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "By model" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "By credential alias" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "By account" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "By bucket" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "By client" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Sync online prices" }));
+    await waitFor(() => expect(bridge.calls.some((c) => c.method === "SyncPricingCatalog")).toBe(true));
+    // Verify adding/validating/resetting a custom model price.
+    await user.click(screen.getByRole("button", { name: "Add / Edit price" }));
+    await user.type(screen.getByPlaceholderText("e.g. claude-sonnet-5-5"), "text-embedding-3-small");
+    await user.type(screen.getByPlaceholderText("2.00"), "0.02");
+    await user.type(screen.getByPlaceholderText("10.00"), "0");
+    await user.click(screen.getByRole("button", { name: "Save price" }));
+    await waitFor(() =>
+      expect(
+        bridge.calls.some(
+          (c) =>
+            c.method === "UpsertModelPrice" &&
+            (c.args[0] as { model_id?: string; input_microusd_per_mtok?: number; output_microusd_per_mtok?: number }).model_id ===
+              "text-embedding-3-small" &&
+            (c.args[0] as { input_microusd_per_mtok?: number }).input_microusd_per_mtok === 20000 &&
+            (c.args[0] as { output_microusd_per_mtok?: number }).output_microusd_per_mtok === 0,
+        ),
+      ).toBe(true),
+    );
     await user.click(screen.getByRole("button", { name: "30d" }));
     await user.click(screen.getByRole("button", { name: "Export sanitized CSV" }));
     await waitFor(() => expect(bridge.calls.some((c) => c.method === "ExportUsage" && c.args[1] === "csv")).toBe(true));

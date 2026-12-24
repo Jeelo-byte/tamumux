@@ -1,6 +1,11 @@
 package accounting
 
 import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -114,8 +119,8 @@ func TestLookupDefaultPriceUnknownReturnsNil(t *testing.T) {
 		"o100",
 		"gpt-99",
 		"protected.gpt-5.5-mini",
-		"gpt-5.4-mini",
-		"claude-opus-4-8",
+		"gpt-6.9-mega",
+		"claude-opus-9-9",
 		"claude-unknown",
 		"my-llama-clone",
 	} {
@@ -145,7 +150,7 @@ func TestDefaultModelPricesCompleteAndDetached(t *testing.T) {
 		t.Fatalf("expected at least 50 built-in models, got %d", len(prices))
 	}
 	for _, p := range prices {
-		if p.ModelID == "" || p.InputMicroUSDPerMTok <= 0 || p.OutputMicroUSDPerMTok <= 0 {
+		if p.ModelID == "" || p.InputMicroUSDPerMTok <= 0 || p.OutputMicroUSDPerMTok < 0 {
 			t.Errorf("invalid catalog entry: %+v", p)
 		}
 		if p.SourceLabel != DefaultPriceSourceLabel {
@@ -198,5 +203,129 @@ func TestMergeEffectivePricesUserOverridesCatalog(t *testing.T) {
 	}
 	if merged[3].ModelID != "protected.gpt-4.1-mini" || merged[3].SourceLabel != DefaultPriceSourceLabel {
 		t.Fatalf("unexpected merged[3]: %+v", merged[3])
+	}
+}
+
+func TestSitePricingJSONMatchesEmbeddedCatalog(t *testing.T) {
+	siteBytes, err := os.ReadFile(filepath.Join("..", "..", "site", "pricing.json"))
+	if err != nil {
+		t.Fatalf("read site/pricing.json: %v", err)
+	}
+	if !bytes.Equal(bytes.TrimSpace(embeddedPricingJSON), bytes.TrimSpace(siteBytes)) {
+		t.Fatal("site/pricing.json and internal/accounting/pricing.json diverged; keep them identical")
+	}
+}
+
+func TestLiveTAMUModelCatalogCoverage(t *testing.T) {
+	cases := []struct {
+		modelID   string
+		wantID    string
+		wantIn    int64
+		wantOut   int64
+		wantCache *int64
+	}{
+		{"claude-sonnet-5-5", "catalog:claude-sonnet-5-5", 2_000_000, 10_000_000, ptr(int64(100_000))},
+		{"claude-haiku-5-5", "catalog:claude-haiku-5-5", 100_000, 500_000, ptr(int64(10_000))},
+		{"claude-opus-5-5", "catalog:claude-opus-5-5", 4_000_000, 20_000_000, ptr(int64(200_000))},
+		{"gpt-5.4-mini", "catalog:gpt-5.4-mini", 750_000, 4_500_000, ptr(int64(75_000))},
+		{"gpt-5.4-nano", "catalog:gpt-5.4-nano", 200_000, 1_250_000, ptr(int64(20_000))},
+		{"gpt-5.5", "catalog:gpt-5.5", 5_000_000, 30_000_000, ptr(int64(500_000))},
+		{"gpt-6.2-sol", "catalog:gpt-6.2-sol", 2_000_000, 10_000_000, ptr(int64(100_000))},
+		{"gpt-6.3-astra", "catalog:gpt-6.3-astra", 8_000_000, 40_000_000, ptr(int64(400_000))},
+		{"gemini-3.5-flash", "catalog:gemini-3.5-flash", 1_500_000, 9_000_000, ptr(int64(150_000))},
+		{"gemini-3.8-flash", "catalog:gemini-3.8-flash", 750_000, 3_750_000, ptr(int64(75_000))},
+		{"gemini-4-neon", "catalog:gemini-4-neon", 3_000_000, 15_000_000, ptr(int64(150_000))},
+		{"gemini-4-carbon", "catalog:gemini-4-carbon", 4_000_000, 20_000_000, ptr(int64(200_000))},
+		{"gemini-4-hydrogen", "catalog:gemini-4-hydrogen", 1_500_000, 7_500_000, ptr(int64(75_000))},
+		{"google/gemma-4-31B-it", "catalog:gemma-4-31b-it", 140_000, 400_000, ptr(int64(50_000))},
+		{"meta-models/Muse-Glimmer-30B", "catalog:muse-glimmer-30b", 350_000, 1_500_000, ptr(int64(40_000))},
+		{"mistralai/Mistral-Medium-3.5-128B", "catalog:mistral-medium-3.5-128b", 1_500_000, 7_500_000, nil},
+		{"nvidia/NVIDIA-Nemotron-3-Super-120B-A12B", "catalog:nvidia-nemotron-3-super-120b-a12b", 75_000, 400_000, nil},
+		{"poolside/Laguna-S-2.1", "catalog:laguna-s-2.1", 100_000, 200_000, ptr(int64(10_000))},
+		{"text-embedding-3-small", "catalog:text-embedding-3-small", 20_000, 0, nil},
+	}
+	for _, tc := range cases {
+		p := LookupDefaultPrice(tc.modelID, api.BucketCommercialCloud)
+		if p == nil {
+			t.Fatalf("LookupDefaultPrice(%q) = nil", tc.modelID)
+		}
+		if p.ID != tc.wantID || p.InputMicroUSDPerMTok != tc.wantIn || p.OutputMicroUSDPerMTok != tc.wantOut {
+			t.Errorf("%s: got %+v, want %s %d/%d", tc.modelID, p, tc.wantID, tc.wantIn, tc.wantOut)
+		}
+		if tc.wantCache != nil && (p.CachedInputMicroUSDPerMTok == nil || *p.CachedInputMicroUSDPerMTok != *tc.wantCache) {
+			t.Errorf("%s: cached=%v want %d", tc.modelID, p.CachedInputMicroUSDPerMTok, *tc.wantCache)
+		}
+	}
+	// Models with no verified public price remain unknown (nil).
+	for _, unknown := range []string{"ornith-ai/Ornith-1.5-397B", "google/embeddinggemma-300m"} {
+		if p := LookupDefaultPrice(unknown, api.BucketTAMUSHosted); p != nil {
+			t.Errorf("expected %q to remain unknown, got %+v", unknown, p)
+		}
+	}
+}
+
+func TestFetchRemoteCatalogAndThreeTierPrecedence(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"v1"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"v1"`)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"schema_version":1,"updated_at":"2026-12-24T12:00:00Z","source":"test","models":[{"key":"claude-sonnet-5-5","bucket_key":"commercial_cloud","input_microusd_per_mtok":1800000,"output_microusd_per_mtok":9000000,"cached_input_microusd_per_mtok":90000}]}`))
+	}))
+	defer srv.Close()
+
+	doc, etag, err := FetchRemoteCatalog(t.Context(), srv.Client(), srv.URL, "")
+	if err != nil || etag != `"v1"` || len(doc.Models) != 1 {
+		t.Fatalf("FetchRemoteCatalog: doc=%+v etag=%q err=%v", doc, etag, err)
+	}
+	if _, _, err := FetchRemoteCatalog(t.Context(), srv.Client(), srv.URL, etag); err != ErrCatalogNotModified {
+		t.Fatalf("expected ErrCatalogNotModified, got %v", err)
+	}
+
+	synced := CatalogPrices(doc, OnlineCatalogPriceSourceLabel, time.Now().UTC())
+	user := []api.ModelPrice{{ID: "price_u", ModelID: "gpt-5.4-mini", BucketKey: api.BucketCommercialCloud, InputMicroUSDPerMTok: 999_000, OutputMicroUSDPerMTok: 1_999_000, SourceLabel: "manual"}}
+	discovered := []api.ModelInfo{
+		{ID: "gpt-5.4-mini", BucketKey: api.BucketCommercialCloud},
+		{ID: "claude-sonnet-5-5", BucketKey: api.BucketCommercialCloud},
+		{ID: "gpt-4.1", BucketKey: api.BucketCommercialCloud},
+	}
+	merged := MergeEffectivePricesWithCatalog(user, synced, discovered)
+	if len(merged) != 3 {
+		t.Fatalf("merged=%+v", merged)
+	}
+	byModel := map[string]api.ModelPrice{}
+	for _, p := range merged {
+		byModel[p.ModelID] = p
+	}
+	if byModel["gpt-5.4-mini"].InputMicroUSDPerMTok != 999_000 {
+		t.Fatalf("user override lost: %+v", byModel["gpt-5.4-mini"])
+	}
+	if byModel["claude-sonnet-5-5"].InputMicroUSDPerMTok != 1_800_000 || byModel["claude-sonnet-5-5"].SourceLabel != OnlineCatalogPriceSourceLabel {
+		t.Fatalf("online catalog lost: %+v", byModel["claude-sonnet-5-5"])
+	}
+	if byModel["gpt-4.1"].InputMicroUSDPerMTok != 2_000_000 || byModel["gpt-4.1"].SourceLabel != DefaultPriceSourceLabel {
+		t.Fatalf("embedded fallback lost: %+v", byModel["gpt-4.1"])
+	}
+
+	// Non-loopback HTTP must be rejected.
+	if _, _, err := FetchRemoteCatalog(t.Context(), srv.Client(), "http://example.com/pricing.json", ""); err == nil {
+		t.Fatal("expected non-loopback HTTP catalog URL to be rejected")
+	}
+
+	// Redirect to non-loopback HTTP must be rejected even with a custom client.
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://example.com/pricing.json", http.StatusFound)
+	}))
+	defer redir.Close()
+	if _, _, err := FetchRemoteCatalog(t.Context(), redir.Client(), redir.URL, ""); err == nil {
+		t.Fatal("expected insecure redirect to be rejected")
+	}
+
+	// Prefixed keys in a synced catalog must still honor exactMatchOnly for gpt-5/claude-.
+	prefixedSynced := []api.ModelPrice{{ModelID: "openai/gpt-5", BucketKey: api.BucketCommercialCloud, InputMicroUSDPerMTok: 1_250_000, OutputMicroUSDPerMTok: 10_000_000}}
+	if p := LookupPriceInCatalog(prefixedSynced, "gpt-5.5-mini", api.BucketCommercialCloud); p != nil {
+		t.Fatalf("expected prefixed synced gpt-5 not to match gpt-5.5-mini, got %+v", p)
 	}
 }

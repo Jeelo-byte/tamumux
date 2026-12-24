@@ -1,0 +1,859 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-24T00:00:00Z",
+  "source": "TamuMux public API reference catalog",
+  "models": [
+    {
+      "key": "claude-haiku-4-5",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 1000000,
+      "output_microusd_per_mtok": 5000000,
+      "cached_input_microusd_per_mtok": 100000,
+      "supports_prompt_caching": true,
+      "notes": "Anthropic standard list price; verified cached_tokens on TAMU"
+    },
+    {
+      "key": "claude-haiku-5-5",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 100000,
+      "output_microusd_per_mtok": 500000,
+      "cached_input_microusd_per_mtok": 10000,
+      "supports_prompt_caching": true,
+      "notes": "Anthropic standard list price (<=100k context)"
+    },
+    {
+      "key": "claude-opus-4-1",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 15000000,
+      "output_microusd_per_mtok": 75000000,
+      "cached_input_microusd_per_mtok": 1500000,
+      "supports_prompt_caching": true,
+      "notes": "Anthropic standard list price"
+    },
+    {
+      "key": "claude-opus-4-5",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 5000000,
+      "output_microusd_per_mtok": 25000000,
+      "cached_input_microusd_per_mtok": 500000,
+      "supports_prompt_caching": true,
+      "notes": "Anthropic standard list price"
+    },
+    {
+      "key": "claude-opus-4-6",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 5000000,
+      "output_microusd_per_mtok": 25000000,
+      "cached_input_microusd_per_mtok": 500000,
+      "supports_prompt_caching": true,
+      "notes": "Anthropic standard list price"
+    },
+    {
+      "key": "claude-opus-4-7",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 5000000,
+      "output_microusd_per_mtok": 25000000,
+      "cached_input_microusd_per_mtok": 500000,
+      "supports_prompt_caching": true,
+      "notes": "Anthropic standard list price"
+    },
+    {
+      "key": "claude-opus-4-8",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 5000000,
+      "output_microusd_per_mtok": 25000000,
+      "cached_input_microusd_per_mtok": 500000,
+      "supports_prompt_caching": true,
+      "notes": "Anthropic standard list price"
+    },
+    {
+      "key": "claude-opus-5",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 5000000,
+      "output_microusd_per_mtok": 25000000,
+      "cached_input_microusd_per_mtok": 500000,
+      "supports_prompt_caching": true,
+      "notes": "Anthropic standard list price"
+    },
+    {
+      "key": "claude-opus-5-5",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 4000000,
+      "output_microusd_per_mtok": 20000000,
+      "cached_input_microusd_per_mtok": 200000,
+      "supports_prompt_caching": true,
+      "notes": "Anthropic standard list price; 0.05x cache read"
+    },
+    {
+      "key": "claude-opus-5-6",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 4000000,
+      "output_microusd_per_mtok": 20000000,
+      "cached_input_microusd_per_mtok": 200000,
+      "supports_prompt_caching": true,
+      "notes": "Anthropic standard list price; 0.05x cache read"
+    },
+    {
+      "key": "claude-opus-4",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 15000000,
+      "output_microusd_per_mtok": 75000000,
+      "cached_input_microusd_per_mtok": 1500000,
+      "supports_prompt_caching": true,
+      "notes": "Anthropic standard list price"
+    },
+    {
+      "key": "claude-sonnet-4-5",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 3000000,
+      "output_microusd_per_mtok": 15000000,
+      "cached_input_microusd_per_mtok": 300000,
+      "supports_prompt_caching": true,
+      "notes": "Anthropic standard list price"
+    },
+    {
+      "key": "claude-sonnet-4-6",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 3000000,
+      "output_microusd_per_mtok": 15000000,
+      "cached_input_microusd_per_mtok": 300000,
+      "supports_prompt_caching": true,
+      "notes": "Anthropic standard list price"
+    },
+    {
+      "key": "claude-sonnet-5",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 2000000,
+      "output_microusd_per_mtok": 10000000,
+      "cached_input_microusd_per_mtok": 200000,
+      "supports_prompt_caching": true,
+      "notes": "Anthropic standard list price"
+    },
+    {
+      "key": "claude-sonnet-5-5",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 2000000,
+      "output_microusd_per_mtok": 10000000,
+      "cached_input_microusd_per_mtok": 100000,
+      "supports_prompt_caching": true,
+      "notes": "Anthropic standard list price; 0.05x cache read; verified cached_tokens on TAMU"
+    },
+    {
+      "key": "claude-sonnet-5-6",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 2000000,
+      "output_microusd_per_mtok": 10000000,
+      "cached_input_microusd_per_mtok": 100000,
+      "supports_prompt_caching": true,
+      "notes": "Anthropic standard list price; 0.05x cache read"
+    },
+    {
+      "key": "claude-sonnet-4",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 3000000,
+      "output_microusd_per_mtok": 15000000,
+      "cached_input_microusd_per_mtok": 300000,
+      "supports_prompt_caching": true,
+      "notes": "Anthropic standard list price"
+    },
+    {
+      "key": "claude-3-7-sonnet",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 3000000,
+      "output_microusd_per_mtok": 15000000,
+      "cached_input_microusd_per_mtok": 300000,
+      "supports_prompt_caching": true,
+      "notes": "Anthropic legacy list price"
+    },
+    {
+      "key": "claude-3-5-sonnet",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 3000000,
+      "output_microusd_per_mtok": 15000000,
+      "cached_input_microusd_per_mtok": 300000,
+      "supports_prompt_caching": true,
+      "notes": "Anthropic legacy list price"
+    },
+    {
+      "key": "claude-3-5-haiku",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 800000,
+      "output_microusd_per_mtok": 4000000,
+      "cached_input_microusd_per_mtok": 80000,
+      "supports_prompt_caching": true,
+      "notes": "Anthropic legacy list price"
+    },
+    {
+      "key": "gpt-6.3-astra",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 8000000,
+      "output_microusd_per_mtok": 40000000,
+      "cached_input_microusd_per_mtok": 400000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard short-context list price"
+    },
+    {
+      "key": "gpt-6.2-astra",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 8000000,
+      "output_microusd_per_mtok": 40000000,
+      "cached_input_microusd_per_mtok": 400000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard short-context list price"
+    },
+    {
+      "key": "gpt-6.2-sol",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 2000000,
+      "output_microusd_per_mtok": 10000000,
+      "cached_input_microusd_per_mtok": 100000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard short-context list price"
+    },
+    {
+      "key": "gpt-6.1-sol",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 2000000,
+      "output_microusd_per_mtok": 10000000,
+      "cached_input_microusd_per_mtok": 100000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard short-context list price"
+    },
+    {
+      "key": "gpt-6.1-terra",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 1000000,
+      "output_microusd_per_mtok": 5000000,
+      "cached_input_microusd_per_mtok": 50000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard short-context list price"
+    },
+    {
+      "key": "gpt-6-astra",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 10000000,
+      "output_microusd_per_mtok": 50000000,
+      "cached_input_microusd_per_mtok": 1000000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard short-context list price"
+    },
+    {
+      "key": "gpt-6-sol",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 2000000,
+      "output_microusd_per_mtok": 10000000,
+      "cached_input_microusd_per_mtok": 200000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard short-context list price"
+    },
+    {
+      "key": "gpt-6-luna",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 100000,
+      "output_microusd_per_mtok": 500000,
+      "cached_input_microusd_per_mtok": 10000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard short-context list price"
+    },
+    {
+      "key": "gpt-5.6-sol",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 5000000,
+      "output_microusd_per_mtok": 30000000,
+      "cached_input_microusd_per_mtok": 500000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard short-context list price"
+    },
+    {
+      "key": "gpt-5.6-terra",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 2000000,
+      "output_microusd_per_mtok": 12000000,
+      "cached_input_microusd_per_mtok": 200000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard short-context list price"
+    },
+    {
+      "key": "gpt-5.6-luna",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 200000,
+      "output_microusd_per_mtok": 1200000,
+      "cached_input_microusd_per_mtok": 20000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard short-context list price"
+    },
+    {
+      "key": "gpt-5.5",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 5000000,
+      "output_microusd_per_mtok": 30000000,
+      "cached_input_microusd_per_mtok": 500000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard short-context list price"
+    },
+    {
+      "key": "gpt-5.4-mini",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 750000,
+      "output_microusd_per_mtok": 4500000,
+      "cached_input_microusd_per_mtok": 75000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard list price; verified cached_tokens on TAMU"
+    },
+    {
+      "key": "gpt-5.4-nano",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 200000,
+      "output_microusd_per_mtok": 1250000,
+      "cached_input_microusd_per_mtok": 20000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard list price"
+    },
+    {
+      "key": "gpt-5.4",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 2500000,
+      "output_microusd_per_mtok": 15000000,
+      "cached_input_microusd_per_mtok": 250000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard short-context list price"
+    },
+    {
+      "key": "gpt-5.2",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 1750000,
+      "output_microusd_per_mtok": 14000000,
+      "cached_input_microusd_per_mtok": 175000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard list price"
+    },
+    {
+      "key": "gpt-5.1",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 1250000,
+      "output_microusd_per_mtok": 10000000,
+      "cached_input_microusd_per_mtok": 125000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard list price"
+    },
+    {
+      "key": "gpt-5-mini",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 250000,
+      "output_microusd_per_mtok": 2000000,
+      "cached_input_microusd_per_mtok": 25000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI last published standard list price"
+    },
+    {
+      "key": "gpt-5-nano",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 50000,
+      "output_microusd_per_mtok": 400000,
+      "cached_input_microusd_per_mtok": 5000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI last published standard list price"
+    },
+    {
+      "key": "gpt-5",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 1250000,
+      "output_microusd_per_mtok": 10000000,
+      "cached_input_microusd_per_mtok": 125000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI last published standard list price"
+    },
+    {
+      "key": "gpt-4.1-mini",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 400000,
+      "output_microusd_per_mtok": 1600000,
+      "cached_input_microusd_per_mtok": 100000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard list price"
+    },
+    {
+      "key": "gpt-4.1-nano",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 100000,
+      "output_microusd_per_mtok": 400000,
+      "cached_input_microusd_per_mtok": 25000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI last published standard list price"
+    },
+    {
+      "key": "gpt-4.1",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 2000000,
+      "output_microusd_per_mtok": 8000000,
+      "cached_input_microusd_per_mtok": 500000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard list price"
+    },
+    {
+      "key": "gpt-4o-mini",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 150000,
+      "output_microusd_per_mtok": 600000,
+      "cached_input_microusd_per_mtok": 75000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard list price"
+    },
+    {
+      "key": "gpt-4o",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 2500000,
+      "output_microusd_per_mtok": 10000000,
+      "cached_input_microusd_per_mtok": 1250000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard list price"
+    },
+    {
+      "key": "o4-mini",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 1100000,
+      "output_microusd_per_mtok": 4400000,
+      "cached_input_microusd_per_mtok": 275000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI standard list price"
+    },
+    {
+      "key": "o3-mini",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 1100000,
+      "output_microusd_per_mtok": 4400000,
+      "cached_input_microusd_per_mtok": 550000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI last published standard list price"
+    },
+    {
+      "key": "o3",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 2000000,
+      "output_microusd_per_mtok": 8000000,
+      "cached_input_microusd_per_mtok": 500000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI last published standard list price"
+    },
+    {
+      "key": "o1-mini",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 1100000,
+      "output_microusd_per_mtok": 4400000,
+      "cached_input_microusd_per_mtok": 550000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI legacy list price"
+    },
+    {
+      "key": "o1",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 15000000,
+      "output_microusd_per_mtok": 60000000,
+      "cached_input_microusd_per_mtok": 7500000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI legacy list price"
+    },
+    {
+      "key": "gpt-image-2",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 5000000,
+      "output_microusd_per_mtok": 30000000,
+      "cached_input_microusd_per_mtok": 1250000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI text input / image output list price"
+    },
+    {
+      "key": "gpt-image-1.5",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 5000000,
+      "output_microusd_per_mtok": 32000000,
+      "cached_input_microusd_per_mtok": 1250000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI last published text input / image output list price"
+    },
+    {
+      "key": "gpt-image-1-mini",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 2000000,
+      "output_microusd_per_mtok": 8000000,
+      "cached_input_microusd_per_mtok": 200000,
+      "supports_prompt_caching": true,
+      "notes": "OpenAI last published text input / image output list price"
+    },
+    {
+      "key": "text-embedding-3-small",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 20000,
+      "output_microusd_per_mtok": 0,
+      "supports_prompt_caching": false,
+      "notes": "OpenAI embeddings input-only list price"
+    },
+    {
+      "key": "gemini-4-carbon",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 4000000,
+      "output_microusd_per_mtok": 20000000,
+      "cached_input_microusd_per_mtok": 200000,
+      "supports_prompt_caching": true,
+      "notes": "Google Gemini API standard list price"
+    },
+    {
+      "key": "gemini-4-argon",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 4000000,
+      "output_microusd_per_mtok": 20000000,
+      "cached_input_microusd_per_mtok": 200000,
+      "supports_prompt_caching": true,
+      "notes": "Google Gemini API routed to gemini-4-carbon list price"
+    },
+    {
+      "key": "gemini-4-neon",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 3000000,
+      "output_microusd_per_mtok": 15000000,
+      "cached_input_microusd_per_mtok": 150000,
+      "supports_prompt_caching": true,
+      "notes": "Google Gemini API standard list price"
+    },
+    {
+      "key": "gemini-4-hydrogen",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 1500000,
+      "output_microusd_per_mtok": 7500000,
+      "cached_input_microusd_per_mtok": 75000,
+      "supports_prompt_caching": true,
+      "notes": "Google Gemini API standard list price"
+    },
+    {
+      "key": "gemini-3.8-flash",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 750000,
+      "output_microusd_per_mtok": 3750000,
+      "cached_input_microusd_per_mtok": 75000,
+      "supports_prompt_caching": true,
+      "notes": "Google Gemini API introductory paid rate ($1.50/$7.50 from 2027-01-01)"
+    },
+    {
+      "key": "gemini-3.5-flash-lite",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 300000,
+      "output_microusd_per_mtok": 2500000,
+      "cached_input_microusd_per_mtok": 30000,
+      "supports_prompt_caching": true,
+      "notes": "Google Gemini API standard list price"
+    },
+    {
+      "key": "gemini-3.5-flash",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 1500000,
+      "output_microusd_per_mtok": 9000000,
+      "cached_input_microusd_per_mtok": 150000,
+      "supports_prompt_caching": true,
+      "notes": "Google Vertex AI native 3.5 Flash list price (Developer API intro $0.75/$3.75)"
+    },
+    {
+      "key": "gemini-3.1-flash-lite-image",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 250000,
+      "output_microusd_per_mtok": 1500000,
+      "supports_prompt_caching": false,
+      "notes": "Google Gemini API text/thinking rates (image output $30/M)"
+    },
+    {
+      "key": "gemini-3.1-flash-image",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 500000,
+      "output_microusd_per_mtok": 3000000,
+      "supports_prompt_caching": false,
+      "notes": "Google Gemini API text/thinking rates (image output $60/M)"
+    },
+    {
+      "key": "gemini-3.1-flash-lite",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 250000,
+      "output_microusd_per_mtok": 1500000,
+      "cached_input_microusd_per_mtok": 25000,
+      "supports_prompt_caching": true,
+      "notes": "Google Gemini API standard list price"
+    },
+    {
+      "key": "gemini-3-pro",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 2000000,
+      "output_microusd_per_mtok": 12000000,
+      "cached_input_microusd_per_mtok": 200000,
+      "supports_prompt_caching": true,
+      "notes": "Google Gemini API reference price"
+    },
+    {
+      "key": "gemini-3-flash",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 500000,
+      "output_microusd_per_mtok": 3000000,
+      "cached_input_microusd_per_mtok": 50000,
+      "supports_prompt_caching": true,
+      "notes": "Google Gemini API reference price"
+    },
+    {
+      "key": "gemini-2.5-pro",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 1250000,
+      "output_microusd_per_mtok": 10000000,
+      "cached_input_microusd_per_mtok": 125000,
+      "supports_prompt_caching": true,
+      "notes": "Google Vertex AI native 2.5 Pro list price"
+    },
+    {
+      "key": "gemini-2.5-flash-lite",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 100000,
+      "output_microusd_per_mtok": 400000,
+      "cached_input_microusd_per_mtok": 10000,
+      "supports_prompt_caching": true,
+      "notes": "Google Gemini API standard list price"
+    },
+    {
+      "key": "gemini-2.5-flash",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 300000,
+      "output_microusd_per_mtok": 2500000,
+      "cached_input_microusd_per_mtok": 30000,
+      "supports_prompt_caching": true,
+      "notes": "Google Gemini / Vertex AI standard list price"
+    },
+    {
+      "key": "gemini-2.0-flash-lite",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 75000,
+      "output_microusd_per_mtok": 300000,
+      "supports_prompt_caching": false,
+      "notes": "Google Gemini API legacy list price"
+    },
+    {
+      "key": "gemini-2.0-flash",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 100000,
+      "output_microusd_per_mtok": 400000,
+      "cached_input_microusd_per_mtok": 25000,
+      "supports_prompt_caching": true,
+      "notes": "Google Gemini API legacy list price"
+    },
+    {
+      "key": "gemini-1.5-pro",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 1250000,
+      "output_microusd_per_mtok": 5000000,
+      "cached_input_microusd_per_mtok": 312500,
+      "supports_prompt_caching": true,
+      "notes": "Google Gemini API legacy list price"
+    },
+    {
+      "key": "gemini-1.5-flash",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 75000,
+      "output_microusd_per_mtok": 300000,
+      "cached_input_microusd_per_mtok": 18750,
+      "supports_prompt_caching": true,
+      "notes": "Google Gemini API legacy list price"
+    },
+    {
+      "key": "gemma-4-31b-it",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 140000,
+      "output_microusd_per_mtok": 400000,
+      "cached_input_microusd_per_mtok": 50000,
+      "supports_prompt_caching": true,
+      "notes": "Estimated public host rate (TAMU self-host unpublished); verified cached_tokens on TAMU"
+    },
+    {
+      "key": "muse-glimmer-30b",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 350000,
+      "output_microusd_per_mtok": 1500000,
+      "cached_input_microusd_per_mtok": 40000,
+      "supports_prompt_caching": true,
+      "notes": "Together / Fireworks published serverless reference rate (TAMU self-host unpublished)"
+    },
+    {
+      "key": "mistral-medium-3.5-128b",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 1500000,
+      "output_microusd_per_mtok": 7500000,
+      "supports_prompt_caching": false,
+      "notes": "Mistral / OpenRouter reference rate (TAMU self-host unpublished)"
+    },
+    {
+      "key": "nvidia-nemotron-3-super-120b-a12b",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 75000,
+      "output_microusd_per_mtok": 400000,
+      "supports_prompt_caching": false,
+      "notes": "OpenRouter / DeepInfra reference host rate (TAMU self-host unpublished)"
+    },
+    {
+      "key": "laguna-s-2.1",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 100000,
+      "output_microusd_per_mtok": 200000,
+      "cached_input_microusd_per_mtok": 10000,
+      "supports_prompt_caching": true,
+      "notes": "Vercel AI Gateway reference host rate (TAMU self-host unpublished)"
+    },
+    {
+      "key": "llama-3.3-70b",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 590000,
+      "output_microusd_per_mtok": 790000,
+      "supports_prompt_caching": false,
+      "notes": "Open-weights reference host rate"
+    },
+    {
+      "key": "llama-3.1-405b",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 3000000,
+      "output_microusd_per_mtok": 3000000,
+      "supports_prompt_caching": false,
+      "notes": "Open-weights reference host rate"
+    },
+    {
+      "key": "llama-3.1-70b",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 590000,
+      "output_microusd_per_mtok": 790000,
+      "supports_prompt_caching": false,
+      "notes": "Open-weights reference host rate"
+    },
+    {
+      "key": "llama-3.1-8b",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 50000,
+      "output_microusd_per_mtok": 80000,
+      "supports_prompt_caching": false,
+      "notes": "Open-weights reference host rate"
+    },
+    {
+      "key": "llama-4-maverick",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 200000,
+      "output_microusd_per_mtok": 600000,
+      "supports_prompt_caching": false,
+      "notes": "Open-weights reference host rate"
+    },
+    {
+      "key": "llama-4-scout",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 110000,
+      "output_microusd_per_mtok": 340000,
+      "supports_prompt_caching": false,
+      "notes": "Open-weights reference host rate"
+    },
+    {
+      "key": "deepseek-r1",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 550000,
+      "output_microusd_per_mtok": 2190000,
+      "cached_input_microusd_per_mtok": 140000,
+      "supports_prompt_caching": true,
+      "notes": "DeepSeek reference list price"
+    },
+    {
+      "key": "deepseek-v3",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 270000,
+      "output_microusd_per_mtok": 1100000,
+      "cached_input_microusd_per_mtok": 70000,
+      "supports_prompt_caching": true,
+      "notes": "DeepSeek reference list price"
+    },
+    {
+      "key": "deepseek-chat",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 270000,
+      "output_microusd_per_mtok": 1100000,
+      "cached_input_microusd_per_mtok": 70000,
+      "supports_prompt_caching": true,
+      "notes": "DeepSeek reference list price"
+    },
+    {
+      "key": "deepseek-reasoner",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 550000,
+      "output_microusd_per_mtok": 2190000,
+      "cached_input_microusd_per_mtok": 140000,
+      "supports_prompt_caching": true,
+      "notes": "DeepSeek reference list price"
+    },
+    {
+      "key": "qwen3-235b",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 200000,
+      "output_microusd_per_mtok": 880000,
+      "supports_prompt_caching": false,
+      "notes": "Open-weights reference host rate"
+    },
+    {
+      "key": "qwen3-32b",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 100000,
+      "output_microusd_per_mtok": 300000,
+      "supports_prompt_caching": false,
+      "notes": "Open-weights reference host rate"
+    },
+    {
+      "key": "qwen2.5-72b",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 350000,
+      "output_microusd_per_mtok": 400000,
+      "supports_prompt_caching": false,
+      "notes": "Open-weights reference host rate"
+    },
+    {
+      "key": "qwen2.5-coder-32b",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 200000,
+      "output_microusd_per_mtok": 200000,
+      "supports_prompt_caching": false,
+      "notes": "Open-weights reference host rate"
+    },
+    {
+      "key": "mistral-large",
+      "bucket_key": "commercial_cloud",
+      "input_microusd_per_mtok": 2000000,
+      "output_microusd_per_mtok": 6000000,
+      "supports_prompt_caching": false,
+      "notes": "Mistral reference list price"
+    },
+    {
+      "key": "mistral-small",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 100000,
+      "output_microusd_per_mtok": 300000,
+      "supports_prompt_caching": false,
+      "notes": "Mistral reference list price"
+    },
+    {
+      "key": "codestral",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 300000,
+      "output_microusd_per_mtok": 900000,
+      "supports_prompt_caching": false,
+      "notes": "Mistral reference list price"
+    },
+    {
+      "key": "gpt-oss-120b",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 150000,
+      "output_microusd_per_mtok": 600000,
+      "supports_prompt_caching": false,
+      "notes": "Open-weights reference host rate"
+    },
+    {
+      "key": "gpt-oss-20b",
+      "bucket_key": "tamus_hosted",
+      "input_microusd_per_mtok": 50000,
+      "output_microusd_per_mtok": 200000,
+      "supports_prompt_caching": false,
+      "notes": "Open-weights reference host rate"
+    }
+  ]
+}

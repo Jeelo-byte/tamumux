@@ -1,6 +1,15 @@
 package accounting
 
 import (
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -9,9 +18,24 @@ import (
 	"github.com/jeelo-byte/tamumux/internal/api"
 )
 
-// DefaultPriceSourceLabel clearly identifies built-in reference rates as
-// estimated public list prices rather than official billed or user-entered rates.
-const DefaultPriceSourceLabel = "built-in reference rate (estimated)"
+const (
+	// DefaultPriceSourceLabel clearly identifies built-in reference rates as
+	// estimated public list prices rather than official billed or user-entered rates.
+	DefaultPriceSourceLabel = "built-in reference rate (estimated)"
+
+	// OnlineCatalogPriceSourceLabel identifies reference rates synced from the
+	// live online JSON catalog (hosted on GitHub Pages by default).
+	OnlineCatalogPriceSourceLabel = "online reference catalog (estimated)"
+
+	// DefaultPricingCatalogURL is the live GitHub Pages JSON feed mirrored from
+	// site/pricing.json in this repository.
+	DefaultPricingCatalogURL = "https://jeelo-byte.github.io/tamumux/pricing.json"
+
+	maxRemoteCatalogBytes = 2 << 20
+)
+
+//go:embed pricing.json
+var embeddedPricingJSON []byte
 
 var (
 	defaultPriceEffectiveFrom = time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -31,7 +55,12 @@ var (
 		"anthropic/",
 		"google/",
 		"meta-llama/",
+		"meta-models/",
 		"meta/",
+		"mistralai/",
+		"nvidia/",
+		"ornith-ai/",
+		"poolside/",
 		"azure/",
 		"bedrock/",
 	}
@@ -39,7 +68,31 @@ var (
 	trailingVersionTag  = regexp.MustCompile(`-v\d+:\d+$`)
 	trailingISODate     = regexp.MustCompile(`-\d{4}-\d{2}-\d{2}$`)
 	trailingCompactDate = regexp.MustCompile(`-\d{8}$`)
+
+	// ErrCatalogNotModified is returned by FetchRemoteCatalog on HTTP 304.
+	ErrCatalogNotModified = errors.New("pricing catalog not modified")
 )
+
+// CatalogDocument is the wire format shared by internal/accounting/pricing.json
+// and the online GitHub Pages site/pricing.json feed.
+type CatalogDocument struct {
+	SchemaVersion int                  `json:"schema_version"`
+	UpdatedAt     string               `json:"updated_at"`
+	Source        string               `json:"source"`
+	Models        []CatalogModelRecord `json:"models"`
+}
+
+// CatalogModelRecord represents one priced model entry in pricing.json.
+type CatalogModelRecord struct {
+	Key                        string        `json:"key"`
+	BucketKey                  api.BucketKey `json:"bucket_key"`
+	InputMicroUSDPerMTok       int64         `json:"input_microusd_per_mtok"`
+	OutputMicroUSDPerMTok      int64         `json:"output_microusd_per_mtok"`
+	CachedInputMicroUSDPerMTok *int64        `json:"cached_input_microusd_per_mtok,omitempty"`
+	ReasoningMicroUSDPerMTok   *int64        `json:"reasoning_microusd_per_mtok,omitempty"`
+	SupportsPromptCaching      bool          `json:"supports_prompt_caching,omitempty"`
+	Notes                      string        `json:"notes,omitempty"`
+}
 
 type catalogEntry struct {
 	key       string
@@ -51,79 +104,182 @@ type catalogEntry struct {
 	reasoning *int64
 }
 
-func microPtr(v int64) *int64 { return &v }
-
-// defaultCatalog holds public API reference list prices in integer microdollars
-// per 1M tokens ($1.00 = 1_000_000 microUSD). Entries are sorted longest-normKey-first
-// in init() so more specific variants (e.g. gpt-4.1-mini, gpt-4.1-nano) always
-// match before shorter base names (e.g. gpt-4.1).
-var defaultCatalog = func() []catalogEntry {
-	entries := []catalogEntry{
-		// OpenAI
-		{key: "gpt-5.4", bucketKey: api.BucketCommercialCloud, in: 2_500_000, out: 15_000_000, cached: microPtr(250_000)},
-		{key: "gpt-5.2", bucketKey: api.BucketCommercialCloud, in: 1_750_000, out: 14_000_000, cached: microPtr(175_000)},
-		{key: "gpt-5.1", bucketKey: api.BucketCommercialCloud, in: 1_250_000, out: 10_000_000, cached: microPtr(125_000)},
-		{key: "gpt-5", bucketKey: api.BucketCommercialCloud, in: 1_250_000, out: 10_000_000, cached: microPtr(125_000)},
-		{key: "gpt-5-mini", bucketKey: api.BucketCommercialCloud, in: 250_000, out: 2_000_000, cached: microPtr(25_000)},
-		{key: "gpt-5-nano", bucketKey: api.BucketCommercialCloud, in: 50_000, out: 400_000, cached: microPtr(5_000)},
-		{key: "gpt-4.1", bucketKey: api.BucketCommercialCloud, in: 2_000_000, out: 8_000_000, cached: microPtr(500_000)},
-		{key: "gpt-4.1-mini", bucketKey: api.BucketCommercialCloud, in: 400_000, out: 1_600_000, cached: microPtr(100_000)},
-		{key: "gpt-4.1-nano", bucketKey: api.BucketCommercialCloud, in: 100_000, out: 400_000, cached: microPtr(25_000)},
-		{key: "gpt-4o", bucketKey: api.BucketCommercialCloud, in: 2_500_000, out: 10_000_000, cached: microPtr(1_250_000)},
-		{key: "gpt-4o-mini", bucketKey: api.BucketCommercialCloud, in: 150_000, out: 600_000, cached: microPtr(75_000)},
-		{key: "o4-mini", bucketKey: api.BucketCommercialCloud, in: 1_100_000, out: 4_400_000, cached: microPtr(275_000)},
-		{key: "o3", bucketKey: api.BucketCommercialCloud, in: 2_000_000, out: 8_000_000, cached: microPtr(500_000)},
-		{key: "o3-mini", bucketKey: api.BucketCommercialCloud, in: 1_100_000, out: 4_400_000, cached: microPtr(550_000)},
-		{key: "o1", bucketKey: api.BucketCommercialCloud, in: 15_000_000, out: 60_000_000, cached: microPtr(7_500_000)},
-		{key: "o1-mini", bucketKey: api.BucketCommercialCloud, in: 1_100_000, out: 4_400_000, cached: microPtr(550_000)},
-
-		// Anthropic
-		{key: "claude-opus-4-6", bucketKey: api.BucketCommercialCloud, in: 5_000_000, out: 25_000_000, cached: microPtr(500_000)},
-		{key: "claude-opus-4-5", bucketKey: api.BucketCommercialCloud, in: 5_000_000, out: 25_000_000, cached: microPtr(500_000)},
-		{key: "claude-opus-4-1", bucketKey: api.BucketCommercialCloud, in: 15_000_000, out: 75_000_000, cached: microPtr(1_500_000)},
-		{key: "claude-opus-4", bucketKey: api.BucketCommercialCloud, in: 15_000_000, out: 75_000_000, cached: microPtr(1_500_000)},
-		{key: "claude-sonnet-4-6", bucketKey: api.BucketCommercialCloud, in: 3_000_000, out: 15_000_000, cached: microPtr(300_000)},
-		{key: "claude-sonnet-4-5", bucketKey: api.BucketCommercialCloud, in: 3_000_000, out: 15_000_000, cached: microPtr(300_000)},
-		{key: "claude-sonnet-4", bucketKey: api.BucketCommercialCloud, in: 3_000_000, out: 15_000_000, cached: microPtr(300_000)},
-		{key: "claude-haiku-4-5", bucketKey: api.BucketCommercialCloud, in: 1_000_000, out: 5_000_000, cached: microPtr(100_000)},
-		{key: "claude-3-7-sonnet", bucketKey: api.BucketCommercialCloud, in: 3_000_000, out: 15_000_000, cached: microPtr(300_000)},
-		{key: "claude-3-5-sonnet", bucketKey: api.BucketCommercialCloud, in: 3_000_000, out: 15_000_000, cached: microPtr(300_000)},
-		{key: "claude-3-5-haiku", bucketKey: api.BucketCommercialCloud, in: 800_000, out: 4_000_000, cached: microPtr(80_000)},
-
-		// Google Gemini
-		{key: "gemini-3-pro", bucketKey: api.BucketCommercialCloud, in: 2_000_000, out: 12_000_000, cached: microPtr(200_000)},
-		{key: "gemini-3-flash", bucketKey: api.BucketCommercialCloud, in: 500_000, out: 3_000_000, cached: microPtr(50_000)},
-		{key: "gemini-2.5-pro", bucketKey: api.BucketCommercialCloud, in: 1_250_000, out: 10_000_000, cached: microPtr(125_000)},
-		{key: "gemini-2.5-flash", bucketKey: api.BucketCommercialCloud, in: 300_000, out: 2_500_000, cached: microPtr(30_000)},
-		{key: "gemini-2.5-flash-lite", bucketKey: api.BucketCommercialCloud, in: 100_000, out: 400_000, cached: microPtr(10_000)},
-		{key: "gemini-2.0-flash", bucketKey: api.BucketCommercialCloud, in: 100_000, out: 400_000, cached: microPtr(25_000)},
-		{key: "gemini-2.0-flash-lite", bucketKey: api.BucketCommercialCloud, in: 75_000, out: 300_000},
-		{key: "gemini-1.5-pro", bucketKey: api.BucketCommercialCloud, in: 1_250_000, out: 5_000_000, cached: microPtr(312_500)},
-		{key: "gemini-1.5-flash", bucketKey: api.BucketCommercialCloud, in: 75_000, out: 300_000, cached: microPtr(18_750)},
-
-		// Open-weights / TAMUS hosted / commercial open models
-		{key: "llama-3.3-70b", bucketKey: api.BucketTAMUSHosted, in: 590_000, out: 790_000},
-		{key: "llama-3.1-405b", bucketKey: api.BucketTAMUSHosted, in: 3_000_000, out: 3_000_000},
-		{key: "llama-3.1-70b", bucketKey: api.BucketTAMUSHosted, in: 590_000, out: 790_000},
-		{key: "llama-3.1-8b", bucketKey: api.BucketTAMUSHosted, in: 50_000, out: 80_000},
-		{key: "llama-4-maverick", bucketKey: api.BucketTAMUSHosted, in: 200_000, out: 600_000},
-		{key: "llama-4-scout", bucketKey: api.BucketTAMUSHosted, in: 110_000, out: 340_000},
-		{key: "deepseek-r1", bucketKey: api.BucketTAMUSHosted, in: 550_000, out: 2_190_000, cached: microPtr(140_000)},
-		{key: "deepseek-v3", bucketKey: api.BucketTAMUSHosted, in: 270_000, out: 1_100_000, cached: microPtr(70_000)},
-		{key: "deepseek-chat", bucketKey: api.BucketTAMUSHosted, in: 270_000, out: 1_100_000, cached: microPtr(70_000)},
-		{key: "deepseek-reasoner", bucketKey: api.BucketTAMUSHosted, in: 550_000, out: 2_190_000, cached: microPtr(140_000)},
-		{key: "qwen3-235b", bucketKey: api.BucketTAMUSHosted, in: 200_000, out: 880_000},
-		{key: "qwen3-32b", bucketKey: api.BucketTAMUSHosted, in: 100_000, out: 300_000},
-		{key: "qwen2.5-72b", bucketKey: api.BucketTAMUSHosted, in: 350_000, out: 400_000},
-		{key: "qwen2.5-coder-32b", bucketKey: api.BucketTAMUSHosted, in: 200_000, out: 200_000},
-		{key: "mistral-large", bucketKey: api.BucketCommercialCloud, in: 2_000_000, out: 6_000_000},
-		{key: "mistral-small", bucketKey: api.BucketTAMUSHosted, in: 100_000, out: 300_000},
-		{key: "codestral", bucketKey: api.BucketTAMUSHosted, in: 300_000, out: 900_000},
-		{key: "gpt-oss-120b", bucketKey: api.BucketTAMUSHosted, in: 150_000, out: 600_000},
-		{key: "gpt-oss-20b", bucketKey: api.BucketTAMUSHosted, in: 50_000, out: 200_000},
+// ParseCatalogJSON validates and parses a pricing.json document.
+func ParseCatalogJSON(raw []byte) (CatalogDocument, error) {
+	if len(raw) == 0 || len(raw) > maxRemoteCatalogBytes {
+		return CatalogDocument{}, errors.New("pricing catalog payload is empty or too large")
 	}
-	for i := range entries {
-		entries[i].normKey = normalizeSeparators(entries[i].key)
+	var doc CatalogDocument
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return CatalogDocument{}, fmt.Errorf("parse pricing catalog: %w", err)
+	}
+	if doc.SchemaVersion != 1 {
+		return CatalogDocument{}, fmt.Errorf("unsupported pricing catalog schema_version %d", doc.SchemaVersion)
+	}
+	if len(doc.Models) == 0 {
+		return CatalogDocument{}, errors.New("pricing catalog has no models")
+	}
+	seen := make(map[string]bool, len(doc.Models))
+	for i := range doc.Models {
+		m := &doc.Models[i]
+		m.Key = strings.TrimSpace(m.Key)
+		if m.Key == "" || ContainsSecret(m.Key) || api.RedactSecrets(m.Key) != m.Key {
+			return CatalogDocument{}, fmt.Errorf("invalid catalog model key at index %d", i)
+		}
+		if m.InputMicroUSDPerMTok < 0 || m.OutputMicroUSDPerMTok < 0 ||
+			(m.CachedInputMicroUSDPerMTok != nil && *m.CachedInputMicroUSDPerMTok < 0) ||
+			(m.ReasoningMicroUSDPerMTok != nil && *m.ReasoningMicroUSDPerMTok < 0) {
+			return CatalogDocument{}, fmt.Errorf("negative price for catalog model %q", m.Key)
+		}
+		switch m.BucketKey {
+		case "", api.BucketCommercialCloud, api.BucketTAMUSHosted, api.BucketUnknown:
+			if m.BucketKey == "" {
+				m.BucketKey = api.BucketCommercialCloud
+			}
+		default:
+			return CatalogDocument{}, fmt.Errorf("invalid bucket_key %q for model %q", m.BucketKey, m.Key)
+		}
+		norm := normalizeModelID(m.Key)
+		if norm == "" || seen[norm] {
+			return CatalogDocument{}, fmt.Errorf("duplicate or invalid normalized key for %q", m.Key)
+		}
+		seen[norm] = true
+	}
+	return doc, nil
+}
+
+// CatalogPrices converts a validated CatalogDocument into ModelPrice records.
+func CatalogPrices(doc CatalogDocument, sourceLabel string, effectiveFrom time.Time) []api.ModelPrice {
+	if sourceLabel == "" {
+		sourceLabel = OnlineCatalogPriceSourceLabel
+	}
+	if effectiveFrom.IsZero() {
+		effectiveFrom = defaultPriceEffectiveFrom
+	}
+	out := make([]api.ModelPrice, 0, len(doc.Models))
+	for _, m := range doc.Models {
+		p := api.ModelPrice{
+			ID:                    "online:" + m.Key,
+			ModelID:               m.Key,
+			BucketKey:             m.BucketKey,
+			EffectiveFrom:         effectiveFrom,
+			InputMicroUSDPerMTok:  m.InputMicroUSDPerMTok,
+			OutputMicroUSDPerMTok: m.OutputMicroUSDPerMTok,
+			SourceLabel:           sourceLabel,
+			UpdatedAt:             effectiveFrom,
+		}
+		if m.CachedInputMicroUSDPerMTok != nil {
+			v := *m.CachedInputMicroUSDPerMTok
+			p.CachedInputMicroUSDPerMTok = &v
+		}
+		if m.ReasoningMicroUSDPerMTok != nil {
+			v := *m.ReasoningMicroUSDPerMTok
+			p.ReasoningMicroUSDPerMTok = &v
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// ValidateCatalogURL permits only HTTPS URLs or loopback HTTP URLs (for local tests).
+func ValidateCatalogURL(rawURL string) (string, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return DefaultPricingCatalogURL, nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Hostname() == "" || u.User != nil {
+		return "", errors.New("invalid pricing catalog URL")
+	}
+	if u.Scheme != "https" {
+		host := u.Hostname()
+		isLoopback := host == "localhost" || (net.ParseIP(host) != nil && net.ParseIP(host).IsLoopback())
+		if !(u.Scheme == "http" && isLoopback) {
+			return "", errors.New("pricing catalog URL must use HTTPS")
+		}
+	}
+	return u.String(), nil
+}
+
+// FetchRemoteCatalog downloads and validates a remote pricing.json feed.
+// If etag is non-empty and the server responds 304 Not Modified, it returns
+// ErrCatalogNotModified.
+func FetchRemoteCatalog(ctx context.Context, client *http.Client, rawURL, etag string) (CatalogDocument, string, error) {
+	dest, err := ValidateCatalogURL(rawURL)
+	if err != nil {
+		return CatalogDocument{}, "", err
+	}
+	var hc http.Client
+	if client == nil {
+		hc = http.Client{Timeout: 15 * time.Second}
+	} else {
+		hc = *client
+	}
+	origCheck := hc.CheckRedirect
+	hc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("too many redirects")
+		}
+		if _, err := ValidateCatalogURL(req.URL.String()); err != nil {
+			return err
+		}
+		if origCheck != nil {
+			return origCheck(req, via)
+		}
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dest, nil)
+	if err != nil {
+		return CatalogDocument{}, "", err
+	}
+	req.Header.Set("Accept", "application/json")
+	if strings.TrimSpace(etag) != "" {
+		req.Header.Set("If-None-Match", strings.TrimSpace(etag))
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return CatalogDocument{}, "", fmt.Errorf("fetch pricing catalog: %s", api.RedactSecrets(err.Error()))
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotModified {
+		return CatalogDocument{}, strings.TrimSpace(resp.Header.Get("ETag")), ErrCatalogNotModified
+	}
+	if resp.StatusCode != http.StatusOK {
+		return CatalogDocument{}, "", fmt.Errorf("pricing catalog HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxRemoteCatalogBytes+1))
+	if err != nil {
+		return CatalogDocument{}, "", fmt.Errorf("read pricing catalog: %w", err)
+	}
+	if len(data) > maxRemoteCatalogBytes {
+		return CatalogDocument{}, "", errors.New("pricing catalog exceeds size limit")
+	}
+	doc, err := ParseCatalogJSON(data)
+	if err != nil {
+		return CatalogDocument{}, "", err
+	}
+	return doc, strings.TrimSpace(resp.Header.Get("ETag")), nil
+}
+
+func buildEntries(doc CatalogDocument) []catalogEntry {
+	entries := make([]catalogEntry, 0, len(doc.Models))
+	for _, m := range doc.Models {
+		e := catalogEntry{
+			key:       m.Key,
+			normKey:   normalizeModelID(m.Key),
+			bucketKey: m.BucketKey,
+			in:        m.InputMicroUSDPerMTok,
+			out:       m.OutputMicroUSDPerMTok,
+		}
+		if m.CachedInputMicroUSDPerMTok != nil {
+			v := *m.CachedInputMicroUSDPerMTok
+			e.cached = &v
+		}
+		if m.ReasoningMicroUSDPerMTok != nil {
+			v := *m.ReasoningMicroUSDPerMTok
+			e.reasoning = &v
+		}
+		entries = append(entries, e)
 	}
 	slices.SortFunc(entries, func(a, b catalogEntry) int {
 		if len(a.normKey) != len(b.normKey) {
@@ -135,7 +291,24 @@ var defaultCatalog = func() []catalogEntry {
 		return strings.Compare(a.normKey, b.normKey)
 	})
 	return entries
-}()
+}
+
+var (
+	embeddedCatalogDoc = func() CatalogDocument {
+		doc, err := ParseCatalogJSON(embeddedPricingJSON)
+		if err != nil {
+			panic("invalid embedded pricing.json: " + err.Error())
+		}
+		return doc
+	}()
+	defaultCatalog = buildEntries(embeddedCatalogDoc)
+)
+
+// EmbeddedCatalogCount returns the number of models in the built-in pricing.json.
+func EmbeddedCatalogCount() int { return len(defaultCatalog) }
+
+// EmbeddedCatalogUpdatedAt returns the updated_at timestamp of the built-in catalog.
+func EmbeddedCatalogUpdatedAt() string { return embeddedCatalogDoc.UpdatedAt }
 
 func normalizeSeparators(s string) string {
 	s = strings.ReplaceAll(s, "_", "-")
@@ -177,15 +350,15 @@ func normalizeModelID(modelID string) string {
 	return normalizeSeparators(s)
 }
 
-func (e catalogEntry) toModelPrice(modelID string, bucketKey api.BucketKey) api.ModelPrice {
+func (e catalogEntry) toModelPrice(modelID string, bucketKey api.BucketKey, idPrefix, sourceLabel string) api.ModelPrice {
 	p := api.ModelPrice{
-		ID:                    "catalog:" + e.key,
+		ID:                    idPrefix + e.key,
 		ModelID:               modelID,
 		BucketKey:             bucketKey,
 		EffectiveFrom:         defaultPriceEffectiveFrom,
 		InputMicroUSDPerMTok:  e.in,
 		OutputMicroUSDPerMTok: e.out,
-		SourceLabel:           DefaultPriceSourceLabel,
+		SourceLabel:           sourceLabel,
 		UpdatedAt:             defaultPriceEffectiveFrom,
 	}
 	if e.cached != nil {
@@ -197,6 +370,59 @@ func (e catalogEntry) toModelPrice(modelID string, bucketKey api.BucketKey) api.
 		p.ReasoningMicroUSDPerMTok = &v
 	}
 	return p
+}
+
+func cloneModelPrice(src api.ModelPrice, modelID string, bucketKey api.BucketKey) api.ModelPrice {
+	p := src
+	if modelID != "" {
+		p.ModelID = modelID
+	}
+	if bucketKey != "" {
+		p.BucketKey = bucketKey
+	}
+	if src.CachedInputMicroUSDPerMTok != nil {
+		v := *src.CachedInputMicroUSDPerMTok
+		p.CachedInputMicroUSDPerMTok = &v
+	}
+	if src.ReasoningMicroUSDPerMTok != nil {
+		v := *src.ReasoningMicroUSDPerMTok
+		p.ReasoningMicroUSDPerMTok = &v
+	}
+	return p
+}
+
+func exactMatchOnly(key string) bool {
+	return strings.HasPrefix(key, "gpt-5") || strings.HasPrefix(key, "gpt-6") || strings.HasPrefix(key, "claude-")
+}
+
+// LookupPriceInCatalog matches modelID against a synced online catalog slice
+// using the same normalization and longest-key precedence as LookupDefaultPrice.
+func LookupPriceInCatalog(catalog []api.ModelPrice, modelID string, bucketKey api.BucketKey) *api.ModelPrice {
+	trimmed := strings.TrimSpace(modelID)
+	norm := normalizeModelID(trimmed)
+	if norm == "" || len(catalog) == 0 {
+		return nil
+	}
+	bestIdx := -1
+	bestLen := -1
+	for i := range catalog {
+		keyNorm := normalizeModelID(catalog[i].ModelID)
+		if keyNorm == "" {
+			continue
+		}
+		exactOnly := exactMatchOnly(keyNorm)
+		if norm == keyNorm || (!exactOnly && strings.HasPrefix(norm, keyNorm+"-")) {
+			if len(keyNorm) > bestLen {
+				bestLen = len(keyNorm)
+				bestIdx = i
+			}
+		}
+	}
+	if bestIdx < 0 {
+		return nil
+	}
+	matched := cloneModelPrice(catalog[bestIdx], trimmed, bucketKey)
+	return &matched
 }
 
 // LookupDefaultPrice returns an estimated built-in reference price for modelID,
@@ -211,9 +437,9 @@ func LookupDefaultPrice(modelID string, bucketKey api.BucketKey) *api.ModelPrice
 		// Dates and provider tags have already been stripped. An extra
 		// version or tier in these families can have a different price
 		// (e.g. gpt-5.5-mini must not inherit gpt-5's rate).
-		exactOnly := strings.HasPrefix(e.key, "gpt-5") || strings.HasPrefix(e.key, "claude-")
+		exactOnly := exactMatchOnly(e.key)
 		if norm == e.normKey || (!exactOnly && strings.HasPrefix(norm, e.normKey+"-")) {
-			p := e.toModelPrice(trimmed, bucketKey)
+			p := e.toModelPrice(trimmed, bucketKey, "catalog:", DefaultPriceSourceLabel)
 			return &p
 		}
 	}
@@ -224,7 +450,7 @@ func LookupDefaultPrice(modelID string, bucketKey api.BucketKey) *api.ModelPrice
 func DefaultModelPrices() []api.ModelPrice {
 	out := make([]api.ModelPrice, len(defaultCatalog))
 	for i, e := range defaultCatalog {
-		out[i] = e.toModelPrice(e.key, e.bucketKey)
+		out[i] = e.toModelPrice(e.key, e.bucketKey, "catalog:", DefaultPriceSourceLabel)
 	}
 	slices.SortFunc(out, func(a, b api.ModelPrice) int {
 		if c := strings.Compare(a.ModelID, b.ModelID); c != 0 {
@@ -236,10 +462,14 @@ func DefaultModelPrices() []api.ModelPrice {
 }
 
 // MergeEffectivePrices merges user-saved prices (taking precedence) with built-in
-// reference prices for discovered models. A user price with an empty or unknown
-// bucket key overrides built-in rates for that model across all buckets, matching
-// store.FindEffectivePriceForBucket semantics.
+// reference prices for discovered models.
 func MergeEffectivePrices(userPrices []api.ModelPrice, discovered []api.ModelInfo) []api.ModelPrice {
+	return MergeEffectivePricesWithCatalog(userPrices, nil, discovered)
+}
+
+// MergeEffectivePricesWithCatalog applies the 3-tier precedence:
+// user overrides > synced online catalog > embedded built-in catalog.
+func MergeEffectivePricesWithCatalog(userPrices, syncedCatalog []api.ModelPrice, discovered []api.ModelInfo) []api.ModelPrice {
 	out := make([]api.ModelPrice, 0, len(userPrices)+len(discovered))
 	type key struct {
 		modelID string
@@ -262,7 +492,11 @@ func MergeEffectivePrices(userPrices []api.ModelPrice, discovered []api.ModelInf
 		if userExact[k] || userWildcard[m.ID] || seenDefault[k] {
 			continue
 		}
-		if p := LookupDefaultPrice(m.ID, m.BucketKey); p != nil {
+		p := LookupPriceInCatalog(syncedCatalog, m.ID, m.BucketKey)
+		if p == nil {
+			p = LookupDefaultPrice(m.ID, m.BucketKey)
+		}
+		if p != nil {
 			seenDefault[k] = true
 			defaults = append(defaults, *p)
 		}

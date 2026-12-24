@@ -645,8 +645,10 @@ func (s *Store) FindEffectivePrice(modelID string, at time.Time) (*api.ModelPric
 	return s.FindEffectivePriceForBucket(modelID, "", at)
 }
 
-// FindEffectivePriceForBucket prefers a price recorded for the bucket key, then
-// one with no or an unknown bucket key. With an empty key it considers all.
+// FindEffectivePriceForBucket prefers a user-entered price recorded for the
+// bucket key, then a user wildcard price, and finally a synced online catalog
+// entry (if one has been cached locally). Callers fall back to the embedded
+// built-in catalog when this returns nil.
 func (s *Store) FindEffectivePriceForBucket(modelID string, key api.BucketKey, at time.Time) (*api.ModelPrice, error) {
 	return findEffectivePriceForBucket(s.db, modelID, key, at)
 }
@@ -656,11 +658,141 @@ func findEffectivePriceForBucket(q querier, modelID string, key api.BucketKey, a
 		WHERE model_id=?1 AND effective_from<=?2 AND (?3='' OR bucket_key IN (?3,'',?4))
 		ORDER BY (?3<>'' AND bucket_key=?3) DESC, effective_from DESC, updated_at DESC LIMIT 1`,
 		modelID, toNS(at), string(key), string(api.BucketUnknown))
-	if errors.Is(err, ErrNotFound) {
-		return nil, nil
+	if err == nil {
+		return &p, nil
 	}
+	if !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+	synced, err := listCatalogPrices(q)
 	if err != nil {
 		return nil, err
 	}
-	return &p, nil
+	return accounting.LookupPriceInCatalog(synced, modelID, key), nil
+}
+
+// DeleteModelPrice removes a user-entered price override by ID so the model
+// falls back to the synced online or embedded reference catalog.
+func (s *Store) DeleteModelPrice(id string) error {
+	if strings.TrimSpace(id) == "" {
+		return invalid("price ID is required")
+	}
+	return s.write(func(tx *sql.Tx) error {
+		res, err := tx.Exec(`DELETE FROM model_prices WHERE id=?`, id)
+		return mustAffect(res, err, "price")
+	})
+}
+
+const catalogPriceCols = `model_id, bucket_key, input_rate, output_rate, cached_rate, reasoning_rate, source_label, updated_at`
+
+func scanCatalogPrice(r scanner) (p api.ModelPrice, err error) {
+	var cached, reasoning sql.NullInt64
+	var updated int64
+	err = r.Scan(&p.ModelID, &p.BucketKey, &p.InputMicroUSDPerMTok, &p.OutputMicroUSDPerMTok,
+		&cached, &reasoning, &p.SourceLabel, &updated)
+	p.ID = "online:" + p.ModelID
+	p.CachedInputMicroUSDPerMTok, p.ReasoningMicroUSDPerMTok = fromNullInt(cached), fromNullInt(reasoning)
+	p.UpdatedAt = fromNS(updated)
+	p.EffectiveFrom = p.UpdatedAt
+	return p, err
+}
+
+func listCatalogPrices(q querier) ([]api.ModelPrice, error) {
+	return queryAll(q, scanCatalogPrice, `SELECT `+catalogPriceCols+` FROM catalog_prices ORDER BY model_id`)
+}
+
+func (s *Store) ListCatalogPrices() ([]api.ModelPrice, error) {
+	return listCatalogPrices(s.db)
+}
+
+// ReplaceCatalogPrices atomically updates the locally cached online reference
+// catalog without touching user-entered overrides in model_prices.
+func (s *Store) ReplaceCatalogPrices(prices []api.ModelPrice, meta api.PricingCatalogStatus) error {
+	now := time.Now().UTC()
+	if meta.LastSyncedAt == nil || meta.LastSyncedAt.IsZero() {
+		meta.LastSyncedAt = &now
+	}
+	return s.write(func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`DELETE FROM catalog_prices`); err != nil {
+			return err
+		}
+		for _, p := range prices {
+			if strings.TrimSpace(p.ModelID) == "" {
+				continue
+			}
+			upd := p.UpdatedAt
+			if upd.IsZero() {
+				upd = now
+			}
+			src := p.SourceLabel
+			if src == "" {
+				src = accounting.OnlineCatalogPriceSourceLabel
+			}
+			if _, err := tx.Exec(`INSERT INTO catalog_prices (`+catalogPriceCols+`) VALUES (?,?,?,?,?,?,?,?)`,
+				p.ModelID, p.BucketKey, p.InputMicroUSDPerMTok, p.OutputMicroUSDPerMTok,
+				toNullInt(p.CachedInputMicroUSDPerMTok), toNullInt(p.ReasoningMicroUSDPerMTok), src, toNS(upd)); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec(`INSERT INTO catalog_meta (id, source_url, etag, catalog_updated_at, last_synced_at, last_error)
+			VALUES ('default', ?, ?, ?, ?, ?)
+			ON CONFLICT(id) DO UPDATE SET source_url=excluded.source_url, etag=excluded.etag,
+			catalog_updated_at=excluded.catalog_updated_at, last_synced_at=excluded.last_synced_at, last_error=excluded.last_error`,
+			meta.SourceURL, meta.ETag, meta.CatalogUpdatedAt, toNullNS(meta.LastSyncedAt), cleanText(meta.LastError, maxReasonLen))
+		return err
+	})
+}
+
+// RecordCatalogSyncMeta updates catalog sync metadata (e.g. HTTP 304 or error)
+// while preserving any previously synced catalog_prices rows.
+func (s *Store) RecordCatalogSyncMeta(meta api.PricingCatalogStatus) error {
+	return s.write(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`INSERT INTO catalog_meta (id, source_url, etag, catalog_updated_at, last_synced_at, last_error)
+			VALUES ('default', ?, ?, ?, ?, ?)
+			ON CONFLICT(id) DO UPDATE SET
+				source_url=excluded.source_url,
+				etag=CASE WHEN catalog_meta.source_url=excluded.source_url THEN COALESCE(NULLIF(excluded.etag,''), catalog_meta.etag) ELSE excluded.etag END,
+				catalog_updated_at=CASE WHEN catalog_meta.source_url=excluded.source_url THEN COALESCE(NULLIF(excluded.catalog_updated_at,''), catalog_meta.catalog_updated_at) ELSE excluded.catalog_updated_at END,
+				last_synced_at=COALESCE(excluded.last_synced_at, catalog_meta.last_synced_at),
+				last_error=excluded.last_error`,
+			meta.SourceURL, meta.ETag, meta.CatalogUpdatedAt, toNullNS(meta.LastSyncedAt), cleanText(meta.LastError, maxReasonLen))
+		return err
+	})
+}
+
+func (s *Store) GetCatalogStatus(defaultURL string) (api.PricingCatalogStatus, error) {
+	st := api.PricingCatalogStatus{
+		SourceURL:     defaultURL,
+		EmbeddedCount: accounting.EmbeddedCatalogCount(),
+	}
+	if st.SourceURL == "" {
+		st.SourceURL = accounting.DefaultPricingCatalogURL
+	}
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM catalog_prices`).Scan(&count); err != nil {
+		return st, err
+	}
+	st.SyncedCount = count
+	var sourceURL, etag, catUpdated, lastErr string
+	var lastSynced sql.NullInt64
+	err := s.db.QueryRow(`SELECT source_url, etag, catalog_updated_at, last_synced_at, last_error FROM catalog_meta WHERE id='default'`).
+		Scan(&sourceURL, &etag, &catUpdated, &lastSynced, &lastErr)
+	if errors.Is(err, sql.ErrNoRows) {
+		st.CatalogUpdatedAt = accounting.EmbeddedCatalogUpdatedAt()
+		return st, nil
+	}
+	if err != nil {
+		return st, err
+	}
+	if sourceURL != "" {
+		st.SourceURL = sourceURL
+	}
+	st.ETag = etag
+	st.CatalogUpdatedAt = catUpdated
+	if st.CatalogUpdatedAt == "" {
+		st.CatalogUpdatedAt = accounting.EmbeddedCatalogUpdatedAt()
+	}
+	st.LastSyncedAt = fromNullNS(lastSynced)
+	st.LastError = lastErr
+	return st, nil
 }

@@ -326,6 +326,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, res *Reservati
 			price = accounting.LookupDefaultPrice(res.ResolvedModel, res.Bucket.BucketKey)
 		}
 		out.CostMicroUSD, out.CostProvenance = s.opts.Accounting.ComputeCost(out.InputTokens, out.OutputTokens, out.CachedTokens, out.ReasoningTokens, price)
+		out.CacheSavingsMicroUSD = accounting.ComputeCacheSavings(out.InputTokens, out.CachedTokens, price)
 	}
 	if responses {
 		if !validID.MatchString(obs.id) || accounting.ContainsSecret(obs.id) || s.opts.Router.PinSession(obs.id, res.Account.ID, res.Credential.ID, res.ResolvedModel) != nil {

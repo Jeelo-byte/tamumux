@@ -93,12 +93,13 @@ type AttemptOutcome struct {
 	Status          api.AttemptStatus
 	HTTPStatus      int
 	ReasonCode      string
-	InputTokens     int64
-	OutputTokens    int64
-	CachedTokens    int64
-	ReasoningTokens int64
-	TokenProvenance api.TokenProvenance
-	CostMicroUSD    *int64
+	InputTokens          int64
+	OutputTokens         int64
+	CachedTokens         int64
+	ReasoningTokens      int64
+	TokenProvenance      api.TokenProvenance
+	CostMicroUSD         *int64
+	CacheSavingsMicroUSD int64
 	// CostProvenance left empty with a nil cost asks Settle to price the tokens.
 	CostProvenance api.CostProvenance
 	LatencyMs      int64
@@ -366,13 +367,14 @@ func (e *Engine) finalize(res *Reservation, out AttemptOutcome, finished time.Ti
 			price = accounting.LookupDefaultPrice(res.ResolvedModel, res.Bucket.BucketKey)
 		}
 		out.CostMicroUSD, out.CostProvenance = accounting.ComputeCost(out.InputTokens, out.OutputTokens, out.CachedTokens, out.ReasoningTokens, price)
+		out.CacheSavingsMicroUSD = accounting.ComputeCacheSavings(out.InputTokens, out.CachedTokens, price)
 	}
 	return e.st.FinalizeAttempt(api.AttemptRecord{
 		ID: res.AttemptID, Status: out.Status, HTTPStatus: out.HTTPStatus, ReasonCode: out.ReasonCode,
 		StartedAt: res.StartedAt, FinishedAt: &finished, LatencyMs: out.LatencyMs,
 		InputTokens: out.InputTokens, OutputTokens: out.OutputTokens, CachedTokens: out.CachedTokens,
 		ReasoningTokens: out.ReasoningTokens, TokenProvenance: out.TokenProvenance,
-		CostMicroUSD: out.CostMicroUSD, CostProvenance: out.CostProvenance, ReservedMicroUSD: res.ReservedMicroUSD,
+		CostMicroUSD: out.CostMicroUSD, CacheSavingsMicroUSD: out.CacheSavingsMicroUSD, CostProvenance: out.CostProvenance, ReservedMicroUSD: res.ReservedMicroUSD,
 	})
 }
 

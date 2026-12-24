@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -864,5 +865,152 @@ func TestExperimentalPoolingRelaxesIndividualTAMUBuckets(t *testing.T) {
 	must(t, err)
 	if _, err := s.UpsertBucket(api.BudgetBucket{OwnerID: DefaultOwnerID, ProviderType: api.ProviderTAMU, BucketKey: api.BucketCommercialCloud, Name: "Third TAMU"}); !errors.Is(err, ErrIsolation) {
 		t.Fatalf("expected ErrIsolation after disabling pooling, got %v", err)
+	}
+}
+
+func TestCatalogSyncPrecedenceAndCacheSavings(t *testing.T) {
+	s, _ := openTest(t)
+	now := instant(t, "2026-12-24T12:00:00Z")
+
+	// Sync online catalog entries.
+	must(t, s.ReplaceCatalogPrices([]api.ModelPrice{
+		{
+			ModelID:                    "claude-sonnet-5-5",
+			BucketKey:                  api.BucketCommercialCloud,
+			InputMicroUSDPerMTok:       1_900_000,
+			OutputMicroUSDPerMTok:      9_500_000,
+			CachedInputMicroUSDPerMTok: ptr(int64(95_000)),
+			SourceLabel:                "online reference catalog (estimated)",
+			UpdatedAt:                  now,
+		},
+	}, api.PricingCatalogStatus{
+		SourceURL:        "https://jeelo-byte.github.io/tamumux/pricing.json",
+		ETag:             `"etag-1"`,
+		CatalogUpdatedAt: "2026-12-24T00:00:00Z",
+		LastSyncedAt:     &now,
+	}))
+
+	st, err := s.GetCatalogStatus("")
+	must(t, err)
+	if st.SyncedCount != 1 || st.ETag != `"etag-1"` || st.EmbeddedCount < 50 {
+		t.Fatalf("unexpected catalog status: %+v", st)
+	}
+
+	// Online catalog wins when no user override exists.
+	p, err := s.FindEffectivePriceForBucket("claude-sonnet-5-5", api.BucketCommercialCloud, now)
+	must(t, err)
+	if p == nil || p.InputMicroUSDPerMTok != 1_900_000 {
+		t.Fatalf("expected synced online price, got %+v", p)
+	}
+
+	// User override takes precedence over online catalog.
+	saved, err := s.UpsertModelPrice(api.ModelPrice{
+		ModelID:                    "claude-sonnet-5-5",
+		BucketKey:                  api.BucketCommercialCloud,
+		EffectiveFrom:              now.Add(-time.Hour),
+		InputMicroUSDPerMTok:       2_500_000,
+		OutputMicroUSDPerMTok:      12_000_000,
+		CachedInputMicroUSDPerMTok: ptr(int64(250_000)),
+		SourceLabel:                "manual override",
+	})
+	must(t, err)
+	p, err = s.FindEffectivePriceForBucket("claude-sonnet-5-5", api.BucketCommercialCloud, now)
+	must(t, err)
+	if p == nil || p.InputMicroUSDPerMTok != 2_500_000 {
+		t.Fatalf("expected user override, got %+v", p)
+	}
+
+	// Deleting user override falls back to synced online catalog.
+	must(t, s.DeleteModelPrice(saved.ID))
+	p, err = s.FindEffectivePriceForBucket("claude-sonnet-5-5", api.BucketCommercialCloud, now)
+	must(t, err)
+	if p == nil || p.InputMicroUSDPerMTok != 1_900_000 {
+		t.Fatalf("expected fallback to online catalog after delete, got %+v", p)
+	}
+
+	// Verify cache savings, uncached input, and processed tokens in QueryUsage.
+	must(t, s.FinalizeAttempt(api.AttemptRecord{
+		ID: "save-1", RequestID: "req-1", BucketID: DefaultCommercialBucketID, AccountID: "acct", AccountName: "TAMU",
+		CredentialID: "cred", CredentialAlias: "key", UpstreamModel: "claude-sonnet-5-5", ClientName: "opencode",
+		Status: api.AttemptCompleted, StartedAt: now, FinishedAt: &now, LatencyMs: 420,
+		InputTokens: 100_000, OutputTokens: 2_000, CachedTokens: 80_000, TokenProvenance: api.TokenMeasured,
+		CostMicroUSD: ptr(int64(68_000)), CacheSavingsMicroUSD: 152_000, CostProvenance: api.CostEstimatedLocal,
+	}))
+	rep, err := s.QueryUsage(api.UsageQuery{Range: "today"}, now)
+	must(t, err)
+	if rep.UncachedInputTokens != 20_000 || rep.CachedTokens != 80_000 || rep.ProcessedTokens != 102_000 || rep.CacheSavingsMicroUSD != 152_000 {
+		t.Fatalf("unexpected usage token/savings totals: %+v", rep)
+	}
+	if len(rep.ByModel) != 1 || rep.ByModel[0].UncachedInputTokens != 20_000 || rep.ByModel[0].CacheSavingsMicroUSD != 152_000 {
+		t.Fatalf("unexpected by-model breakdown: %+v", rep.ByModel)
+	}
+
+	// BackfillUnknownCosts must backfill cache_savings on rows with existing cost
+	// without overwriting their recorded cost.
+	must(t, s.FinalizeAttempt(api.AttemptRecord{
+		ID: "legacy-cost-no-savings", RequestID: "req-2", BucketID: DefaultCommercialBucketID, AccountID: "acct", AccountName: "TAMU",
+		CredentialID: "cred", CredentialAlias: "key", UpstreamModel: "claude-sonnet-5-5", ClientName: "opencode",
+		Status: api.AttemptCompleted, StartedAt: now, FinishedAt: &now, LatencyMs: 300,
+		InputTokens: 100_000, OutputTokens: 1_000, CachedTokens: 80_000, TokenProvenance: api.TokenMeasured,
+		CostMicroUSD: ptr(int64(77_777)), CacheSavingsMicroUSD: 0, CostProvenance: api.CostEstimatedLocal,
+	}))
+	updated, err := s.BackfillUnknownCosts()
+	must(t, err)
+	if updated != 1 {
+		t.Fatalf("BackfillUnknownCosts updated %d rows, want 1", updated)
+	}
+	got, err := s.GetAttempt("legacy-cost-no-savings")
+	must(t, err)
+	if got.CostMicroUSD == nil || *got.CostMicroUSD != 77_777 || got.CacheSavingsMicroUSD <= 0 {
+		t.Fatalf("backfill corrupted cost or missed cache_savings: %+v", got)
+	}
+
+	// Changing source_url on failed RecordCatalogSyncMeta must not retain previous URL's ETag.
+	must(t, s.RecordCatalogSyncMeta(api.PricingCatalogStatus{
+		SourceURL: "https://other.example/pricing.json",
+		LastError: "network error",
+	}))
+	st2, err := s.GetCatalogStatus("")
+	must(t, err)
+	if st2.SourceURL != "https://other.example/pricing.json" || st2.ETag != "" {
+		t.Fatalf("stale ETag leaked across source_url change: %+v", st2)
+	}
+}
+
+func TestMigrateV1ToV2PreservesAttempts(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "v1.db")
+	// Create a genuine v1 database without cache_savings or catalog tables.
+	raw, err := sql.Open("sqlite", dbPath)
+	must(t, err)
+	v1Schema := strings.Replace(schema, "cost INTEGER, cache_savings INTEGER NOT NULL DEFAULT 0,", "cost INTEGER,", 1)
+	if idx := strings.Index(v1Schema, "CREATE TABLE catalog_prices"); idx > 0 {
+		rest := v1Schema[strings.Index(v1Schema, "CREATE TABLE session_pins"):]
+		v1Schema = v1Schema[:idx] + rest
+	}
+	_, err = raw.Exec(v1Schema)
+	must(t, err)
+	_, err = raw.Exec(`INSERT INTO owners (id,name,kind,created_at) VALUES ('default','Default','individual',1)`)
+	must(t, err)
+	_, err = raw.Exec(`INSERT INTO attempts (id,request_id,local_request_id,attempt_number,account_id,account_name,credential_id,credential_alias,bucket_id,bucket_key,client_name,upstream_model,status,http_status,reason_code,started_at,finished_at,latency_ms,input_tokens,output_tokens,cached_tokens,reasoning_tokens,token_provenance,cost,cost_provenance,reserved,finalized,boot_id)
+		VALUES ('a1','r1','r1',1,'acc','TAMU','c1','k1','commercial_cloud','commercial_cloud','opencode','claude-sonnet-5-5','completed',200,'completed',100,200,50,1000,100,800,0,'measured',500,'estimated_local',0,1,'boot')`)
+	must(t, err)
+	_, err = raw.Exec(`PRAGMA user_version = 1`)
+	must(t, err)
+	must(t, raw.Close())
+
+	// Opening with current Store must migrate cleanly to v2 and preserve row a1.
+	s, err := Open(dbPath)
+	must(t, err)
+	defer s.Close()
+	got, err := s.GetAttempt("a1")
+	must(t, err)
+	if got.InputTokens != 1000 || got.CachedTokens != 800 || got.CacheSavingsMicroUSD != 0 {
+		t.Fatalf("migrated attempt mismatch: %+v", got)
+	}
+	st, err := s.GetCatalogStatus("")
+	must(t, err)
+	if st.SyncedCount != 0 || st.EmbeddedCount < 50 {
+		t.Fatalf("unexpected catalog status after migration: %+v", st)
 	}
 }

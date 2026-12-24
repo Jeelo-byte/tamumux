@@ -53,24 +53,35 @@ func ExportUsageCSV(report api.UsageReport) ([]byte, error) {
 		"input_tokens", "output_tokens", "cached_tokens", "reasoning_tokens",
 		"known_cost_microusd", "known_cost_usd", "unknown_cost_count",
 		"measured_count", "estimated_count", "avg_latency_ms",
+		"uncached_input_tokens", "processed_tokens", "cache_savings_microusd", "cache_savings_usd",
 	}); err != nil {
 		return nil, err
 	}
 	n := func(v int64) string { return strconv.FormatInt(v, 10) }
 	write := func(section string, r api.UsageBreakdownRow, measured, estimated, latency string) error {
+		uncached := r.UncachedInputTokens
+		if uncached == 0 && r.InputTokens > r.CachedTokens {
+			uncached = r.InputTokens - r.CachedTokens
+		}
+		processed := r.ProcessedTokens
+		if processed == 0 {
+			processed = r.InputTokens + r.OutputTokens
+		}
 		return w.Write([]string{
 			csvCell(report.Range), report.From.Format(time.RFC3339), report.To.Format(time.RFC3339),
 			section, csvCell(r.Key), csvCell(r.Label), n(r.Requests), n(r.Attempts), n(r.Failures),
 			n(r.InputTokens), n(r.OutputTokens), n(r.CachedTokens), n(r.ReasoningTokens),
 			n(r.KnownCostMicroUSD), decimalUSD(r.KnownCostMicroUSD), n(r.UnknownCostCount),
 			measured, estimated, latency,
+			n(uncached), n(processed), n(r.CacheSavingsMicroUSD), decimalUSD(r.CacheSavingsMicroUSD),
 		})
 	}
 	total := api.UsageBreakdownRow{
 		Key: "total", Label: "Total", Requests: report.TotalRequests, Attempts: report.TotalAttempts,
-		Failures: report.TotalFailures, InputTokens: report.InputTokens, OutputTokens: report.OutputTokens,
-		CachedTokens: report.CachedTokens, ReasoningTokens: report.ReasoningTokens,
-		KnownCostMicroUSD: report.KnownCostMicroUSD, UnknownCostCount: report.UnknownCostCount,
+		Failures: report.TotalFailures, InputTokens: report.InputTokens, UncachedInputTokens: report.UncachedInputTokens,
+		OutputTokens: report.OutputTokens, CachedTokens: report.CachedTokens, ReasoningTokens: report.ReasoningTokens,
+		ProcessedTokens: report.ProcessedTokens, KnownCostMicroUSD: report.KnownCostMicroUSD,
+		CacheSavingsMicroUSD: report.CacheSavingsMicroUSD, UnknownCostCount: report.UnknownCostCount,
 	}
 	// The report carries no totals for these three, so the cells stay empty
 	// rather than claiming zero.

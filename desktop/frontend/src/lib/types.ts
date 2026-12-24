@@ -133,6 +133,16 @@ export interface ModelPrice {
   updated_at?: ISODate;
 }
 
+export interface PricingCatalogStatus {
+  source_url: string;
+  last_synced_at?: ISODate | null;
+  catalog_updated_at?: string;
+  etag?: string;
+  synced_count: number;
+  embedded_count: number;
+  last_error?: string;
+}
+
 export interface BalanceSnapshot {
   id: string;
   bucket_id: string;
@@ -275,10 +285,13 @@ export interface UsageBreakdownRow {
   attempts: number;
   failures: number;
   input_tokens: number;
+  uncached_input_tokens?: number;
   output_tokens: number;
   cached_tokens: number;
   reasoning_tokens: number;
+  processed_tokens?: number;
   known_cost_microusd: number;
+  cache_savings_microusd?: number;
   unknown_cost_count: number;
   estimated_count: number;
   measured_count: number;
@@ -291,7 +304,9 @@ export interface UsageDailyRow {
   failures: number;
   input_tokens: number;
   output_tokens: number;
+  cached_tokens?: number;
   known_cost_microusd: number;
+  cache_savings_microusd?: number;
 }
 
 export interface AccountUsageSummary {
@@ -326,10 +341,13 @@ export interface UsageReport {
   total_attempts: number;
   total_failures: number;
   input_tokens: number;
+  uncached_input_tokens?: number;
   output_tokens: number;
   cached_tokens: number;
   reasoning_tokens: number;
+  processed_tokens?: number;
   known_cost_microusd: number;
+  cache_savings_microusd?: number;
   unknown_cost_count: number;
   measured_coverage_pct: number;
   coverage_label: string;
@@ -370,8 +388,10 @@ export interface ServiceStatus {
   today_requests?: number;
   today_input_tokens?: number;
   today_output_tokens?: number;
+  today_cached_tokens?: number;
   today_total_tokens?: number;
   today_cost_microusd?: number;
+  today_cache_savings_microusd?: number;
   account_summaries?: AccountUsageSummary[] | null;
 }
 

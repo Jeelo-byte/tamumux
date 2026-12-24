@@ -17,6 +17,7 @@ import type {
   ModelPrice,
   Notice,
   Owner,
+  PricingCatalogStatus,
   RequestRecord,
   RouteCandidateScore,
   CandidateExclusion,
@@ -457,10 +458,14 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
         entry.attempts += row.requests;
         entry.failures += row.failures;
         entry.input_tokens += row.input_tokens;
+        const cached = Math.floor(row.input_tokens / 4);
         entry.output_tokens += row.output_tokens;
-        entry.cached_tokens += Math.floor(row.input_tokens / 4);
+        entry.cached_tokens += cached;
+        entry.uncached_input_tokens = (entry.uncached_input_tokens ?? 0) + Math.max(0, row.input_tokens - cached);
+        entry.processed_tokens = (entry.processed_tokens ?? 0) + row.input_tokens + row.output_tokens;
         entry.reasoning_tokens += Math.floor(row.output_tokens / 5);
         entry.known_cost_microusd += row.known_cost_microusd;
+        entry.cache_savings_microusd = (entry.cache_savings_microusd ?? 0) + Math.round(cached * 1.125);
         entry.unknown_cost_count += row.unknown;
         entry.measured_count += row.requests;
         result.set(id, entry);
@@ -480,8 +485,10 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
       today_requests: today?.requests ?? 0,
       today_input_tokens: today?.input_tokens ?? 0,
       today_output_tokens: today?.output_tokens ?? 0,
+      today_cached_tokens: Math.floor((today?.input_tokens ?? 0) / 4),
       today_total_tokens: (today?.input_tokens ?? 0) + (today?.output_tokens ?? 0),
       today_cost_microusd: today?.known_cost_microusd ?? 0,
+      today_cache_savings_microusd: Math.round(Math.floor((today?.input_tokens ?? 0) / 4) * 1.125),
       account_summaries: state.accounts.map((account) => {
         const keys = state.credentials.filter((c) => c.account_id === account.id);
         const bucket = buckets.find((bs) => bs.bucket.id === account.budget_bucket_id);
@@ -801,8 +808,33 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
         else state.prices.push(out);
         const m = state.models.find((x) => x.id === p.model_id);
         if (m) m.has_known_price = true;
-        publish("models", `price for ${p.model_id} saved`, out);
+        publish("price", `price for ${p.model_id} saved`, out);
         return out;
+      }),
+    DeleteModelPrice: (id) =>
+      needRunning(() => {
+        state.prices = state.prices.filter((x) => x.id !== id);
+        publish("price", "price override removed", { id });
+      }),
+    GetPricingCatalogStatus: () =>
+      needRunning((): PricingCatalogStatus => ({
+        source_url: "https://jeelo-byte.github.io/tamumux/pricing.json",
+        last_synced_at: new Date(now() - 3600_000).toISOString(),
+        catalog_updated_at: "2026-12-24T00:00:00Z",
+        synced_count: state.prices.length,
+        embedded_count: 97,
+      })),
+    SyncPricingCatalog: () =>
+      needRunning((): PricingCatalogStatus => {
+        const st: PricingCatalogStatus = {
+          source_url: "https://jeelo-byte.github.io/tamumux/pricing.json",
+          last_synced_at: new Date(now()).toISOString(),
+          catalog_updated_at: "2026-12-24T00:00:00Z",
+          synced_count: Math.max(state.prices.length, 97),
+          embedded_count: 97,
+        };
+        publish("price", `synced ${st.synced_count} online model prices`);
+        return st;
       }),
 
     UsageReport: (q) =>
@@ -810,8 +842,21 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
         const { from, to, daily, group } = usage(q);
         const byModel = group((r) => r.model);
         const tot = byModel.reduce(
-          (a, r) => ({ req: a.req + r.requests, att: a.att + r.attempts, fail: a.fail + r.failures, inp: a.inp + r.input_tokens, out: a.out + r.output_tokens, cache: a.cache + r.cached_tokens, reas: a.reas + r.reasoning_tokens, cost: a.cost + r.known_cost_microusd, unk: a.unk + r.unknown_cost_count }),
-          { req: 0, att: 0, fail: 0, inp: 0, out: 0, cache: 0, reas: 0, cost: 0, unk: 0 },
+          (a, r) => ({
+            req: a.req + r.requests,
+            att: a.att + r.attempts,
+            fail: a.fail + r.failures,
+            inp: a.inp + r.input_tokens,
+            unc: a.unc + (r.uncached_input_tokens ?? Math.max(0, r.input_tokens - r.cached_tokens)),
+            out: a.out + r.output_tokens,
+            cache: a.cache + r.cached_tokens,
+            reas: a.reas + r.reasoning_tokens,
+            proc: a.proc + (r.processed_tokens ?? r.input_tokens + r.output_tokens),
+            cost: a.cost + r.known_cost_microusd,
+            saved: a.saved + (r.cache_savings_microusd ?? 0),
+            unk: a.unk + r.unknown_cost_count,
+          }),
+          { req: 0, att: 0, fail: 0, inp: 0, unc: 0, out: 0, cache: 0, reas: 0, proc: 0, cost: 0, saved: 0, unk: 0 },
         );
         return {
           range: q.range,
@@ -822,10 +867,13 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
           total_attempts: tot.att,
           total_failures: tot.fail,
           input_tokens: tot.inp,
+          uncached_input_tokens: tot.unc,
           output_tokens: tot.out,
           cached_tokens: tot.cache,
           reasoning_tokens: tot.reas,
+          processed_tokens: tot.proc,
           known_cost_microusd: tot.cost,
+          cache_savings_microusd: tot.saved,
           unknown_cost_count: tot.unk,
           measured_coverage_pct: tot.req ? 100 : 0,
           coverage_label: tot.unk ? "Partial — some models have no known price" : "Complete",

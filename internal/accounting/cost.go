@@ -53,6 +53,30 @@ func ComputeCost(inputTok, outputTok, cachedTok, reasoningTok int64, price *api.
 	return &cost, api.CostEstimatedLocal
 }
 
+// ComputeCacheSavings returns the estimated microdollar savings from prompt
+// caching: min(cachedTok, inputTok) * (inputRate - cachedRate) / 1_000_000,
+// rounded half up. Returns 0 when no discount applies or price is unknown.
+func ComputeCacheSavings(inputTok, cachedTok int64, price *api.ModelPrice) int64 {
+	if price == nil || price.CachedInputMicroUSDPerMTok == nil {
+		return 0
+	}
+	if price.InputMicroUSDPerMTok < 0 || *price.CachedInputMicroUSDPerMTok < 0 {
+		return 0
+	}
+	discount := price.InputMicroUSDPerMTok - *price.CachedInputMicroUSDPerMTok
+	if discount <= 0 || inputTok <= 0 || cachedTok <= 0 {
+		return 0
+	}
+	effectiveCached := min(inputTok, cachedTok)
+	sum := new(big.Int).Mul(big.NewInt(effectiveCached), big.NewInt(discount))
+	sum.Add(sum, big.NewInt(tokensPerPriceUnit/2))
+	sum.Quo(sum, big.NewInt(tokensPerPriceUnit))
+	if !sum.IsInt64() {
+		return 0
+	}
+	return sum.Int64()
+}
+
 // ComputeBucketStatus applies the TAMU_REFERENCE.md evidence hierarchy.
 //
 // With a balance snapshot from the current window:

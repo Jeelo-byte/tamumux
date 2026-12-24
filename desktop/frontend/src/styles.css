@@ -259,6 +259,18 @@ td .row { gap: 5px; }
 .report-summary { padding: 14px 0; border-block: 1px solid var(--border); }
 .report-summary strong { font-size: 22px; }
 .report-summary .muted { font-size: 12px; }
+.grid.five { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.token-bar { display: flex; width: 100%; height: 9px; border-radius: 999px; overflow: hidden; background: var(--bar-track); margin: 10px 0 8px; }
+.token-seg { height: 100%; min-width: 2px; }
+.token-seg.cached { background: var(--ok); }
+.token-seg.uncached { background: var(--bar-fill); }
+.token-seg.output { background: var(--second); }
+.token-legend { gap: 14px; flex-wrap: wrap; }
+.token-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; vertical-align: middle; }
+.token-dot.cached { background: var(--ok); }
+.token-dot.uncached { background: var(--bar-fill); }
+.token-dot.output { background: var(--second); }
+.savings-value { color: var(--ok); }
 .trend { gap: 6px; }
 .trend svg { width: 100%; height: 126px; color: var(--bar-fill); }
 .trend.tokens svg { color: var(--second); }
@@ -297,7 +309,7 @@ td .row { gap: 5px; }
 .help-list li { margin: 6px 0; }
 
 @container (max-width: 755px) {
-  .metrics, .grid.four { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .metrics, .grid.four, .grid.five { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .grid.three { grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); }
 }
 @media (max-width: 990px) {
