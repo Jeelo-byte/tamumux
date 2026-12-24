@@ -4,7 +4,7 @@ This roadmap tracks upcoming product milestones, distribution improvements, and 
 
 ---
 
-## Milestone 1 — Seamless Local UX & One-Click Clients *(Current / v2.2.3)*
+## Milestone 1 — Seamless Local UX & One-Click Clients *(Current / v2.2.4)*
 
 - [x] **Zero console window flashing on Windows**: `CREATE_NO_WINDOW` (without conflicting `DETACHED_PROCESS`) across daemon, integration probes, and updater; cached OpenCode detection; trimmed SSE integration polling; hidden installer init.
 - [x] **Automatic reference model pricing**: Built-in 55-model pricing catalog (`internal/accounting/catalog.go`) with TAMU prefix/version normalization so spend tracking works out of the box while letting manual overrides and balance reconciliation take precedence.

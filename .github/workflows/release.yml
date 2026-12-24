@@ -105,7 +105,7 @@ jobs:
   build-macos:
     name: macos-arm64
     needs: resolve-tag
-    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
     permissions:
       contents: read
     steps:
