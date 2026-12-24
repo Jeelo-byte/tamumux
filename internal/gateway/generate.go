@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -89,12 +90,19 @@ func (f input) stateless() bool {
 	}
 	return true
 }
-func (f input) body(raw []byte, model string) []byte {
-	if f.Model == model {
+func (f input) body(raw []byte, model string, responses bool) []byte {
+	needUsage := !responses && f.Stream && f.fields["stream_options"] == nil
+	if f.Model == model && !needUsage {
 		return raw
 	}
-	f.fields["model"], _ = json.Marshal(model)
-	b, _ := json.Marshal(f.fields)
+	fields := maps.Clone(f.fields)
+	if f.Model != model {
+		fields["model"], _ = json.Marshal(model)
+	}
+	if needUsage {
+		fields["stream_options"] = json.RawMessage(`{"include_usage":true}`)
+	}
+	b, _ := json.Marshal(fields)
 	return b
 }
 
@@ -213,7 +221,7 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request, id, client str
 			s.mu.Unlock()
 			w.Header().Set("X-TamuMux-Actual-Model", res.ResolvedModel)
 			w.Header().Set("X-TamuMux-Route-Reason", api.RedactSecrets(res.RouteReason))
-			last, retry, abort = s.dispatch(w, r, res, form.body(raw, res.ResolvedModel), responses, form.Stream, in, partial, &out, anthropic)
+			last, retry, abort = s.dispatch(w, r, res, form.body(raw, res.ResolvedModel, responses), responses, form.Stream, in, partial, &out, anthropic)
 		}
 		if last.code != "" {
 			out.ReasonCode = last.code

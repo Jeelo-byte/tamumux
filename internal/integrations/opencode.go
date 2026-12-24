@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -229,7 +230,7 @@ func (m *Manager) removeOpenCodeAccounts(ctx context.Context, bin, configPath st
 	return nil
 }
 
-func editOpenCode(src fileContents, path string, owned *ownership, plugin string, port int, modelsToAdd []string, remove bool) (string, []string, error) {
+func editOpenCode(src fileContents, path string, owned *ownership, plugin string, port int, modelsToAdd []string, adopt, remove bool) (string, []string, error) {
 	if !src.exists && remove {
 		return "", nil, nil
 	}
@@ -268,7 +269,12 @@ func editOpenCode(src fileContents, path string, owned *ownership, plugin string
 			return "", nil, fmt.Errorf("OpenCode already has a native V2 tamumux provider; it remains under your control")
 		}
 		if current != nil && !slices.Contains(owned.Provider, canonical(current.value)) {
-			return "", nil, fmt.Errorf("OpenCode already has an existing or customized tamumux provider")
+			if adopt || isTamuMuxGeneratedOpenCodeProvider(current.value) {
+				owned.Provider = addOwned(owned.Provider, canonical(current.value))
+				warnings = append(warnings, "Adopted existing TamuMux provider block and refreshed configuration.")
+			} else {
+				return "", nil, fmt.Errorf("OpenCode already has an existing or customized tamumux provider (rerun with --adopt to replace)")
+			}
 		}
 		models := map[string]any{}
 		if current != nil {
@@ -326,13 +332,64 @@ func editOpenCode(src fileContents, path string, owned *ownership, plugin string
 	return out, warnings, err
 }
 
+func isTamuMuxGeneratedOpenCodeProvider(v any) bool {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return false
+	}
+	for k := range m {
+		switch k {
+		case "name", "npm", "options", "models", "headers":
+		default:
+			return false
+		}
+	}
+	name, _ := m["name"].(string)
+	npm, _ := m["npm"].(string)
+	if name != "TamuMux" || npm != "@ai-sdk/openai-compatible" {
+		return false
+	}
+	opts, ok := m["options"].(map[string]any)
+	if !ok {
+		return false
+	}
+	for k, val := range opts {
+		switch k {
+		case "baseURL", "apiKey":
+		case "includeUsage":
+			if b, ok := val.(bool); !ok || !b {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	baseURL, _ := opts["baseURL"].(string)
+	apiKey, _ := opts["apiKey"].(string)
+	if apiKey != "{env:"+LocalKeyEnv+"}" {
+		return false
+	}
+	u, err := url.Parse(baseURL)
+	if err != nil || u.Scheme != "http" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+		(u.Hostname() != "127.0.0.1" && u.Hostname() != "localhost" && u.Hostname() != "::1") || u.Path != "/v1" {
+		return false
+	}
+	headers, ok := m["headers"].(map[string]any)
+	if !ok || len(headers) != 1 {
+		return false
+	}
+	clientHeader, _ := headers["X-TamuMux-Client"].(string)
+	return clientHeader == "opencode"
+}
+
 func openCodeProvider(port int, models map[string]any) map[string]any {
 	return map[string]any{
 		"name": "TamuMux",
 		"npm":  "@ai-sdk/openai-compatible",
-		"options": map[string]string{
-			"baseURL": inferenceURL(port),
-			"apiKey":  "{env:" + LocalKeyEnv + "}",
+		"options": map[string]any{
+			"baseURL":      inferenceURL(port),
+			"apiKey":       "{env:" + LocalKeyEnv + "}",
+			"includeUsage": true,
 		},
 		"models":  models,
 		"headers": map[string]string{"X-TamuMux-Client": "opencode"},

@@ -84,24 +84,32 @@ type CatalogDocument struct {
 
 // CatalogModelRecord represents one priced model entry in pricing.json.
 type CatalogModelRecord struct {
-	Key                        string        `json:"key"`
-	BucketKey                  api.BucketKey `json:"bucket_key"`
-	InputMicroUSDPerMTok       int64         `json:"input_microusd_per_mtok"`
-	OutputMicroUSDPerMTok      int64         `json:"output_microusd_per_mtok"`
-	CachedInputMicroUSDPerMTok *int64        `json:"cached_input_microusd_per_mtok,omitempty"`
-	ReasoningMicroUSDPerMTok   *int64        `json:"reasoning_microusd_per_mtok,omitempty"`
-	SupportsPromptCaching      bool          `json:"supports_prompt_caching,omitempty"`
-	Notes                      string        `json:"notes,omitempty"`
+	Key                            string        `json:"key"`
+	BucketKey                      api.BucketKey `json:"bucket_key"`
+	InputMicroUSDPerMTok           int64         `json:"input_microusd_per_mtok"`
+	OutputMicroUSDPerMTok          int64         `json:"output_microusd_per_mtok"`
+	CachedInputMicroUSDPerMTok     *int64        `json:"cached_input_microusd_per_mtok,omitempty"`
+	ReasoningMicroUSDPerMTok       *int64        `json:"reasoning_microusd_per_mtok,omitempty"`
+	LongContextThresholdTokens     *int64        `json:"long_context_threshold_tokens,omitempty"`
+	LongInputMicroUSDPerMTok       *int64        `json:"long_input_microusd_per_mtok,omitempty"`
+	LongOutputMicroUSDPerMTok      *int64        `json:"long_output_microusd_per_mtok,omitempty"`
+	LongCachedInputMicroUSDPerMTok *int64        `json:"long_cached_input_microusd_per_mtok,omitempty"`
+	SupportsPromptCaching          bool          `json:"supports_prompt_caching,omitempty"`
+	Notes                          string        `json:"notes,omitempty"`
 }
 
 type catalogEntry struct {
-	key       string
-	normKey   string
-	bucketKey api.BucketKey
-	in        int64
-	out       int64
-	cached    *int64
-	reasoning *int64
+	key        string
+	normKey    string
+	bucketKey  api.BucketKey
+	in         int64
+	out        int64
+	cached     *int64
+	reasoning  *int64
+	longThresh *int64
+	longIn     *int64
+	longOut    *int64
+	longCached *int64
 }
 
 // ParseCatalogJSON validates and parses a pricing.json document.
@@ -128,8 +136,21 @@ func ParseCatalogJSON(raw []byte) (CatalogDocument, error) {
 		}
 		if m.InputMicroUSDPerMTok < 0 || m.OutputMicroUSDPerMTok < 0 ||
 			(m.CachedInputMicroUSDPerMTok != nil && *m.CachedInputMicroUSDPerMTok < 0) ||
-			(m.ReasoningMicroUSDPerMTok != nil && *m.ReasoningMicroUSDPerMTok < 0) {
+			(m.ReasoningMicroUSDPerMTok != nil && *m.ReasoningMicroUSDPerMTok < 0) ||
+			(m.LongInputMicroUSDPerMTok != nil && *m.LongInputMicroUSDPerMTok < 0) ||
+			(m.LongOutputMicroUSDPerMTok != nil && *m.LongOutputMicroUSDPerMTok < 0) ||
+			(m.LongCachedInputMicroUSDPerMTok != nil && *m.LongCachedInputMicroUSDPerMTok < 0) {
 			return CatalogDocument{}, fmt.Errorf("negative price for catalog model %q", m.Key)
+		}
+		hasLongRate := m.LongInputMicroUSDPerMTok != nil || m.LongOutputMicroUSDPerMTok != nil || m.LongCachedInputMicroUSDPerMTok != nil
+		if m.LongContextThresholdTokens != nil && *m.LongContextThresholdTokens <= 0 {
+			return CatalogDocument{}, fmt.Errorf("long_context_threshold_tokens must be positive for model %q", m.Key)
+		}
+		if hasLongRate && m.LongContextThresholdTokens == nil {
+			return CatalogDocument{}, fmt.Errorf("long-context rates require long_context_threshold_tokens for model %q", m.Key)
+		}
+		if m.LongContextThresholdTokens != nil && !hasLongRate {
+			return CatalogDocument{}, fmt.Errorf("long_context_threshold_tokens requires at least one long-context rate for model %q", m.Key)
 		}
 		switch m.BucketKey {
 		case "", api.BucketCommercialCloud, api.BucketTAMUSHosted, api.BucketUnknown:
@@ -175,6 +196,22 @@ func CatalogPrices(doc CatalogDocument, sourceLabel string, effectiveFrom time.T
 		if m.ReasoningMicroUSDPerMTok != nil {
 			v := *m.ReasoningMicroUSDPerMTok
 			p.ReasoningMicroUSDPerMTok = &v
+		}
+		if m.LongContextThresholdTokens != nil {
+			v := *m.LongContextThresholdTokens
+			p.LongContextThresholdTokens = &v
+		}
+		if m.LongInputMicroUSDPerMTok != nil {
+			v := *m.LongInputMicroUSDPerMTok
+			p.LongInputMicroUSDPerMTok = &v
+		}
+		if m.LongOutputMicroUSDPerMTok != nil {
+			v := *m.LongOutputMicroUSDPerMTok
+			p.LongOutputMicroUSDPerMTok = &v
+		}
+		if m.LongCachedInputMicroUSDPerMTok != nil {
+			v := *m.LongCachedInputMicroUSDPerMTok
+			p.LongCachedInputMicroUSDPerMTok = &v
 		}
 		out = append(out, p)
 	}
@@ -279,6 +316,22 @@ func buildEntries(doc CatalogDocument) []catalogEntry {
 			v := *m.ReasoningMicroUSDPerMTok
 			e.reasoning = &v
 		}
+		if m.LongContextThresholdTokens != nil {
+			v := *m.LongContextThresholdTokens
+			e.longThresh = &v
+		}
+		if m.LongInputMicroUSDPerMTok != nil {
+			v := *m.LongInputMicroUSDPerMTok
+			e.longIn = &v
+		}
+		if m.LongOutputMicroUSDPerMTok != nil {
+			v := *m.LongOutputMicroUSDPerMTok
+			e.longOut = &v
+		}
+		if m.LongCachedInputMicroUSDPerMTok != nil {
+			v := *m.LongCachedInputMicroUSDPerMTok
+			e.longCached = &v
+		}
 		entries = append(entries, e)
 	}
 	slices.SortFunc(entries, func(a, b catalogEntry) int {
@@ -369,6 +422,22 @@ func (e catalogEntry) toModelPrice(modelID string, bucketKey api.BucketKey, idPr
 		v := *e.reasoning
 		p.ReasoningMicroUSDPerMTok = &v
 	}
+	if e.longThresh != nil {
+		v := *e.longThresh
+		p.LongContextThresholdTokens = &v
+	}
+	if e.longIn != nil {
+		v := *e.longIn
+		p.LongInputMicroUSDPerMTok = &v
+	}
+	if e.longOut != nil {
+		v := *e.longOut
+		p.LongOutputMicroUSDPerMTok = &v
+	}
+	if e.longCached != nil {
+		v := *e.longCached
+		p.LongCachedInputMicroUSDPerMTok = &v
+	}
 	return p
 }
 
@@ -387,6 +456,22 @@ func cloneModelPrice(src api.ModelPrice, modelID string, bucketKey api.BucketKey
 	if src.ReasoningMicroUSDPerMTok != nil {
 		v := *src.ReasoningMicroUSDPerMTok
 		p.ReasoningMicroUSDPerMTok = &v
+	}
+	if src.LongContextThresholdTokens != nil {
+		v := *src.LongContextThresholdTokens
+		p.LongContextThresholdTokens = &v
+	}
+	if src.LongInputMicroUSDPerMTok != nil {
+		v := *src.LongInputMicroUSDPerMTok
+		p.LongInputMicroUSDPerMTok = &v
+	}
+	if src.LongOutputMicroUSDPerMTok != nil {
+		v := *src.LongOutputMicroUSDPerMTok
+		p.LongOutputMicroUSDPerMTok = &v
+	}
+	if src.LongCachedInputMicroUSDPerMTok != nil {
+		v := *src.LongCachedInputMicroUSDPerMTok
+		p.LongCachedInputMicroUSDPerMTok = &v
 	}
 	return p
 }

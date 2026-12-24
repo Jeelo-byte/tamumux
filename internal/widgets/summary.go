@@ -122,15 +122,26 @@ func FormatSummary(st api.ServiceStatus) MenuBarSummary {
 	if st.TodayCostMicroUSD > 0 {
 		subtitleParts = append(subtitleParts, api.FormatMicroUSD(st.TodayCostMicroUSD)+" est")
 	}
+	if st.TodayCacheSavingsMicroUSD > 0 {
+		subtitleParts = append(subtitleParts, "saved "+api.FormatMicroUSD(st.TodayCacheSavingsMicroUSD))
+	}
 	if primary != nil && primary.SecondsUntilReset > 0 {
 		subtitleParts = append(subtitleParts, "resets "+FormatDurationCompact(primary.SecondsUntilReset))
 	}
 
+	todayLine := fmt.Sprintf("Today: %s tokens (%s in / %s out) · %d requests · %s",
+		FormatTokens(st.TodayTotalTokens), FormatTokens(st.TodayInputTokens), FormatTokens(st.TodayOutputTokens),
+		st.TodayRequests, api.FormatMicroUSD(st.TodayCostMicroUSD))
+	if st.TodayCachedTokens > 0 && st.TodayInputTokens > 0 {
+		hitPct := min(100.0, float64(st.TodayCachedTokens)*100/float64(st.TodayInputTokens))
+		todayLine += fmt.Sprintf(" · %.0f%% cached", hitPct)
+		if st.TodayCacheSavingsMicroUSD > 0 {
+			todayLine += " (saved " + api.FormatMicroUSD(st.TodayCacheSavingsMicroUSD) + ")"
+		}
+	}
 	lines := []string{
 		fmt.Sprintf("Status: Running (%d active · %d accounts · %d keys)", st.ActiveInFlight, st.AccountsCount, st.CredentialsCount),
-		fmt.Sprintf("Today: %s tokens (%s in / %s out) · %d requests · %s",
-			FormatTokens(st.TodayTotalTokens), FormatTokens(st.TodayInputTokens), FormatTokens(st.TodayOutputTokens),
-			st.TodayRequests, api.FormatMicroUSD(st.TodayCostMicroUSD)),
+		todayLine,
 	}
 	if st.LastRouteModel != "" {
 		lines = append(lines, fmt.Sprintf("Last route: %s (%s)", api.RedactSecrets(st.LastRouteModel), api.RedactSecrets(st.LastRouteAlias)))

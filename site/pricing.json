@@ -19,7 +19,11 @@
       "output_microusd_per_mtok": 500000,
       "cached_input_microusd_per_mtok": 10000,
       "supports_prompt_caching": true,
-      "notes": "Anthropic standard list price (<=100k context)"
+      "notes": "Anthropic standard list price (<=100k context)",
+      "long_context_threshold_tokens": 100000,
+      "long_input_microusd_per_mtok": 500000,
+      "long_output_microusd_per_mtok": 2500000,
+      "long_cached_input_microusd_per_mtok": 50000
     },
     {
       "key": "claude-opus-4-1",
@@ -190,7 +194,11 @@
       "output_microusd_per_mtok": 40000000,
       "cached_input_microusd_per_mtok": 400000,
       "supports_prompt_caching": true,
-      "notes": "OpenAI standard short-context list price"
+      "notes": "OpenAI standard short-context list price",
+      "long_context_threshold_tokens": 272000,
+      "long_input_microusd_per_mtok": 16000000,
+      "long_output_microusd_per_mtok": 60000000,
+      "long_cached_input_microusd_per_mtok": 800000
     },
     {
       "key": "gpt-6.2-astra",
@@ -199,7 +207,11 @@
       "output_microusd_per_mtok": 40000000,
       "cached_input_microusd_per_mtok": 400000,
       "supports_prompt_caching": true,
-      "notes": "OpenAI standard short-context list price"
+      "notes": "OpenAI standard short-context list price",
+      "long_context_threshold_tokens": 272000,
+      "long_input_microusd_per_mtok": 16000000,
+      "long_output_microusd_per_mtok": 60000000,
+      "long_cached_input_microusd_per_mtok": 800000
     },
     {
       "key": "gpt-6.2-sol",
@@ -208,7 +220,11 @@
       "output_microusd_per_mtok": 10000000,
       "cached_input_microusd_per_mtok": 100000,
       "supports_prompt_caching": true,
-      "notes": "OpenAI standard short-context list price"
+      "notes": "OpenAI standard short-context list price",
+      "long_context_threshold_tokens": 272000,
+      "long_input_microusd_per_mtok": 4000000,
+      "long_output_microusd_per_mtok": 15000000,
+      "long_cached_input_microusd_per_mtok": 200000
     },
     {
       "key": "gpt-6.1-sol",
@@ -217,7 +233,11 @@
       "output_microusd_per_mtok": 10000000,
       "cached_input_microusd_per_mtok": 100000,
       "supports_prompt_caching": true,
-      "notes": "OpenAI standard short-context list price"
+      "notes": "OpenAI standard short-context list price",
+      "long_context_threshold_tokens": 272000,
+      "long_input_microusd_per_mtok": 4000000,
+      "long_output_microusd_per_mtok": 15000000,
+      "long_cached_input_microusd_per_mtok": 200000
     },
     {
       "key": "gpt-6.1-terra",
@@ -226,7 +246,11 @@
       "output_microusd_per_mtok": 5000000,
       "cached_input_microusd_per_mtok": 50000,
       "supports_prompt_caching": true,
-      "notes": "OpenAI standard short-context list price"
+      "notes": "OpenAI standard short-context list price",
+      "long_context_threshold_tokens": 272000,
+      "long_input_microusd_per_mtok": 2000000,
+      "long_output_microusd_per_mtok": 7500000,
+      "long_cached_input_microusd_per_mtok": 100000
     },
     {
       "key": "gpt-6-astra",
@@ -235,7 +259,11 @@
       "output_microusd_per_mtok": 50000000,
       "cached_input_microusd_per_mtok": 1000000,
       "supports_prompt_caching": true,
-      "notes": "OpenAI standard short-context list price"
+      "notes": "OpenAI standard short-context list price",
+      "long_context_threshold_tokens": 272000,
+      "long_input_microusd_per_mtok": 20000000,
+      "long_output_microusd_per_mtok": 75000000,
+      "long_cached_input_microusd_per_mtok": 2000000
     },
     {
       "key": "gpt-6-sol",
@@ -244,7 +272,11 @@
       "output_microusd_per_mtok": 10000000,
       "cached_input_microusd_per_mtok": 200000,
       "supports_prompt_caching": true,
-      "notes": "OpenAI standard short-context list price"
+      "notes": "OpenAI standard short-context list price",
+      "long_context_threshold_tokens": 272000,
+      "long_input_microusd_per_mtok": 4000000,
+      "long_output_microusd_per_mtok": 15000000,
+      "long_cached_input_microusd_per_mtok": 400000
     },
     {
       "key": "gpt-6-luna",
@@ -253,7 +285,11 @@
       "output_microusd_per_mtok": 500000,
       "cached_input_microusd_per_mtok": 10000,
       "supports_prompt_caching": true,
-      "notes": "OpenAI standard short-context list price"
+      "notes": "OpenAI standard short-context list price",
+      "long_context_threshold_tokens": 272000,
+      "long_input_microusd_per_mtok": 200000,
+      "long_output_microusd_per_mtok": 750000,
+      "long_cached_input_microusd_per_mtok": 20000
     },
     {
       "key": "gpt-5.6-sol",
@@ -262,7 +298,11 @@
       "output_microusd_per_mtok": 30000000,
       "cached_input_microusd_per_mtok": 500000,
       "supports_prompt_caching": true,
-      "notes": "OpenAI standard short-context list price"
+      "notes": "OpenAI standard short-context list price",
+      "long_context_threshold_tokens": 272000,
+      "long_input_microusd_per_mtok": 10000000,
+      "long_output_microusd_per_mtok": 45000000,
+      "long_cached_input_microusd_per_mtok": 1000000
     },
     {
       "key": "gpt-5.6-terra",
@@ -271,7 +311,11 @@
       "output_microusd_per_mtok": 12000000,
       "cached_input_microusd_per_mtok": 200000,
       "supports_prompt_caching": true,
-      "notes": "OpenAI standard short-context list price"
+      "notes": "OpenAI standard short-context list price",
+      "long_context_threshold_tokens": 272000,
+      "long_input_microusd_per_mtok": 4000000,
+      "long_output_microusd_per_mtok": 18000000,
+      "long_cached_input_microusd_per_mtok": 400000
     },
     {
       "key": "gpt-5.6-luna",
@@ -280,7 +324,11 @@
       "output_microusd_per_mtok": 1200000,
       "cached_input_microusd_per_mtok": 20000,
       "supports_prompt_caching": true,
-      "notes": "OpenAI standard short-context list price"
+      "notes": "OpenAI standard short-context list price",
+      "long_context_threshold_tokens": 272000,
+      "long_input_microusd_per_mtok": 400000,
+      "long_output_microusd_per_mtok": 1800000,
+      "long_cached_input_microusd_per_mtok": 40000
     },
     {
       "key": "gpt-5.5",
@@ -289,7 +337,11 @@
       "output_microusd_per_mtok": 30000000,
       "cached_input_microusd_per_mtok": 500000,
       "supports_prompt_caching": true,
-      "notes": "OpenAI standard short-context list price"
+      "notes": "OpenAI standard short-context list price",
+      "long_context_threshold_tokens": 272000,
+      "long_input_microusd_per_mtok": 10000000,
+      "long_output_microusd_per_mtok": 45000000,
+      "long_cached_input_microusd_per_mtok": 1000000
     },
     {
       "key": "gpt-5.4-mini",
@@ -316,7 +368,11 @@
       "output_microusd_per_mtok": 15000000,
       "cached_input_microusd_per_mtok": 250000,
       "supports_prompt_caching": true,
-      "notes": "OpenAI standard short-context list price"
+      "notes": "OpenAI standard short-context list price",
+      "long_context_threshold_tokens": 272000,
+      "long_input_microusd_per_mtok": 5000000,
+      "long_output_microusd_per_mtok": 22500000,
+      "long_cached_input_microusd_per_mtok": 500000
     },
     {
       "key": "gpt-5.2",

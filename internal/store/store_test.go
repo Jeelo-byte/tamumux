@@ -980,10 +980,11 @@ func TestCatalogSyncPrecedenceAndCacheSavings(t *testing.T) {
 func TestMigrateV1ToV2PreservesAttempts(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "v1.db")
-	// Create a genuine v1 database without cache_savings or catalog tables.
+	// Create a genuine v1 database without cache_savings, catalog tables, or long-context columns.
 	raw, err := sql.Open("sqlite", dbPath)
 	must(t, err)
 	v1Schema := strings.Replace(schema, "cost INTEGER, cache_savings INTEGER NOT NULL DEFAULT 0,", "cost INTEGER,", 1)
+	v1Schema = strings.ReplaceAll(v1Schema, "  long_context_threshold INTEGER, long_input_rate INTEGER, long_output_rate INTEGER, long_cached_rate INTEGER,\n", "")
 	if idx := strings.Index(v1Schema, "CREATE TABLE catalog_prices"); idx > 0 {
 		rest := v1Schema[strings.Index(v1Schema, "CREATE TABLE session_pins"):]
 		v1Schema = v1Schema[:idx] + rest
@@ -1012,5 +1013,25 @@ func TestMigrateV1ToV2PreservesAttempts(t *testing.T) {
 	must(t, err)
 	if st.SyncedCount != 0 || st.EmbeddedCount < 50 {
 		t.Fatalf("unexpected catalog status after migration: %+v", st)
+	}
+	// Verify long-context tiered price columns round-trip after v1->v3 migration.
+	saved, err := s.UpsertModelPrice(api.ModelPrice{
+		ModelID:                        "gpt-5.4",
+		BucketKey:                      api.BucketCommercialCloud,
+		EffectiveFrom:                  time.Now().UTC().Add(-time.Hour),
+		InputMicroUSDPerMTok:           2_500_000,
+		OutputMicroUSDPerMTok:          15_000_000,
+		CachedInputMicroUSDPerMTok:     ptr(int64(250_000)),
+		LongContextThresholdTokens:     ptr(int64(272_000)),
+		LongInputMicroUSDPerMTok:       ptr(int64(5_000_000)),
+		LongOutputMicroUSDPerMTok:      ptr(int64(22_500_000)),
+		LongCachedInputMicroUSDPerMTok: ptr(int64(500_000)),
+		SourceLabel:                    "manual",
+	})
+	must(t, err)
+	eff, err := s.FindEffectivePriceForBucket("gpt-5.4", api.BucketCommercialCloud, time.Now().UTC())
+	must(t, err)
+	if eff == nil || eff.ID != saved.ID || eff.LongContextThresholdTokens == nil || *eff.LongContextThresholdTokens != 272_000 || eff.LongInputMicroUSDPerMTok == nil || *eff.LongInputMicroUSDPerMTok != 5_000_000 {
+		t.Fatalf("long-context columns did not round-trip: %+v", eff)
 	}
 }

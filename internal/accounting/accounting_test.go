@@ -243,6 +243,29 @@ func TestComputeCacheSavings(t *testing.T) {
 	}
 }
 
+func TestLongContextTieredPricing(t *testing.T) {
+	p := LookupDefaultPrice("gpt-5.4", api.BucketCommercialCloud)
+	if p == nil || p.LongContextThresholdTokens == nil || *p.LongContextThresholdTokens != 272_000 {
+		t.Fatalf("expected gpt-5.4 long-context threshold 272000, got %+v", p)
+	}
+	// At threshold (272k): standard rates ($2.50 in / $0.25 cached / $15 out).
+	shortCost, _ := ComputeCost(272_000, 1_000, 200_000, 0, p)
+	// 72k * $2.50 + 200k * $0.25 + 1k * $15 = 180_000 + 50_000 + 15_000 = 245_000
+	if shortCost == nil || *shortCost != 245_000 {
+		t.Fatalf("at-threshold cost = %v, want 245000", shortCost)
+	}
+	// Above threshold (300k): long rates ($5.00 in / $0.50 cached / $22.50 out).
+	longCost, _ := ComputeCost(300_000, 1_000, 200_000, 0, p)
+	// 100k * $5.00 + 200k * $0.50 + 1k * $22.50 = 500_000 + 100_000 + 22_500 = 622_500
+	if longCost == nil || *longCost != 622_500 {
+		t.Fatalf("long-context cost = %v, want 622500", longCost)
+	}
+	// Cache savings above threshold: 200k * ($5.00 - $0.50) = 900_000.
+	if saved := ComputeCacheSavings(300_000, 200_000, p); saved != 900_000 {
+		t.Fatalf("long-context cache savings = %d, want 900000", saved)
+	}
+}
+
 func testBucket() api.BudgetBucket {
 	return api.BudgetBucket{ID: "b", DailyLimitMicroUSD: 20_000_000, ResetTimezone: chicago, WarnThresholdPct: 80}
 }

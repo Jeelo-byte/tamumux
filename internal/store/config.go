@@ -588,14 +588,16 @@ func (s *Store) UpsertRoutingPolicy(p api.RoutingPolicy) (api.RoutingPolicy, err
 
 // --- Prices ---
 
-const priceCols = `id, model_id, bucket_key, effective_from, input_rate, output_rate, cached_rate, reasoning_rate, source_label, updated_at`
+const priceCols = `id, model_id, bucket_key, effective_from, input_rate, output_rate, cached_rate, reasoning_rate, long_context_threshold, long_input_rate, long_output_rate, long_cached_rate, source_label, updated_at`
 
 func scanPrice(r scanner) (p api.ModelPrice, err error) {
-	var cached, reasoning sql.NullInt64
+	var cached, reasoning, longThresh, longIn, longOut, longCached sql.NullInt64
 	var from, updated int64
 	err = r.Scan(&p.ID, &p.ModelID, &p.BucketKey, &from, &p.InputMicroUSDPerMTok, &p.OutputMicroUSDPerMTok,
-		&cached, &reasoning, &p.SourceLabel, &updated)
+		&cached, &reasoning, &longThresh, &longIn, &longOut, &longCached, &p.SourceLabel, &updated)
 	p.CachedInputMicroUSDPerMTok, p.ReasoningMicroUSDPerMTok = fromNullInt(cached), fromNullInt(reasoning)
+	p.LongContextThresholdTokens, p.LongInputMicroUSDPerMTok = fromNullInt(longThresh), fromNullInt(longIn)
+	p.LongOutputMicroUSDPerMTok, p.LongCachedInputMicroUSDPerMTok = fromNullInt(longOut), fromNullInt(longCached)
 	p.EffectiveFrom, p.UpdatedAt = fromNS(from), fromNS(updated)
 	return p, err
 }
@@ -613,8 +615,21 @@ func (s *Store) UpsertModelPrice(p api.ModelPrice) (api.ModelPrice, error) {
 	}
 	if p.InputMicroUSDPerMTok < 0 || p.OutputMicroUSDPerMTok < 0 ||
 		(p.CachedInputMicroUSDPerMTok != nil && *p.CachedInputMicroUSDPerMTok < 0) ||
-		(p.ReasoningMicroUSDPerMTok != nil && *p.ReasoningMicroUSDPerMTok < 0) {
+		(p.ReasoningMicroUSDPerMTok != nil && *p.ReasoningMicroUSDPerMTok < 0) ||
+		(p.LongInputMicroUSDPerMTok != nil && *p.LongInputMicroUSDPerMTok < 0) ||
+		(p.LongOutputMicroUSDPerMTok != nil && *p.LongOutputMicroUSDPerMTok < 0) ||
+		(p.LongCachedInputMicroUSDPerMTok != nil && *p.LongCachedInputMicroUSDPerMTok < 0) {
 		return p, invalid("prices cannot be negative")
+	}
+	hasLongRate := p.LongInputMicroUSDPerMTok != nil || p.LongOutputMicroUSDPerMTok != nil || p.LongCachedInputMicroUSDPerMTok != nil
+	if p.LongContextThresholdTokens != nil && *p.LongContextThresholdTokens <= 0 {
+		return p, invalid("long-context token threshold must be positive")
+	}
+	if hasLongRate && p.LongContextThresholdTokens == nil {
+		return p, invalid("long-context rates require a positive token threshold")
+	}
+	if p.LongContextThresholdTokens != nil && !hasLongRate {
+		return p, invalid("long-context threshold requires at least one long-context rate")
 	}
 	if err := rejectSecrets(map[string]string{"price source": p.SourceLabel}); err != nil {
 		return p, err
@@ -631,9 +646,12 @@ func (s *Store) UpsertModelPrice(p api.ModelPrice) (api.ModelPrice, error) {
 			p.ID, p.ModelID, p.BucketKey, toNS(p.EffectiveFrom)); err != nil {
 			return err
 		}
-		_, err := tx.Exec(`INSERT INTO model_prices (`+priceCols+`) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		_, err := tx.Exec(`INSERT INTO model_prices (`+priceCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			p.ID, p.ModelID, p.BucketKey, toNS(p.EffectiveFrom), p.InputMicroUSDPerMTok, p.OutputMicroUSDPerMTok,
-			toNullInt(p.CachedInputMicroUSDPerMTok), toNullInt(p.ReasoningMicroUSDPerMTok), p.SourceLabel, toNS(p.UpdatedAt))
+			toNullInt(p.CachedInputMicroUSDPerMTok), toNullInt(p.ReasoningMicroUSDPerMTok),
+			toNullInt(p.LongContextThresholdTokens), toNullInt(p.LongInputMicroUSDPerMTok),
+			toNullInt(p.LongOutputMicroUSDPerMTok), toNullInt(p.LongCachedInputMicroUSDPerMTok),
+			p.SourceLabel, toNS(p.UpdatedAt))
 		return err
 	})
 	return p, err
@@ -683,15 +701,17 @@ func (s *Store) DeleteModelPrice(id string) error {
 	})
 }
 
-const catalogPriceCols = `model_id, bucket_key, input_rate, output_rate, cached_rate, reasoning_rate, source_label, updated_at`
+const catalogPriceCols = `model_id, bucket_key, input_rate, output_rate, cached_rate, reasoning_rate, long_context_threshold, long_input_rate, long_output_rate, long_cached_rate, source_label, updated_at`
 
 func scanCatalogPrice(r scanner) (p api.ModelPrice, err error) {
-	var cached, reasoning sql.NullInt64
+	var cached, reasoning, longThresh, longIn, longOut, longCached sql.NullInt64
 	var updated int64
 	err = r.Scan(&p.ModelID, &p.BucketKey, &p.InputMicroUSDPerMTok, &p.OutputMicroUSDPerMTok,
-		&cached, &reasoning, &p.SourceLabel, &updated)
+		&cached, &reasoning, &longThresh, &longIn, &longOut, &longCached, &p.SourceLabel, &updated)
 	p.ID = "online:" + p.ModelID
 	p.CachedInputMicroUSDPerMTok, p.ReasoningMicroUSDPerMTok = fromNullInt(cached), fromNullInt(reasoning)
+	p.LongContextThresholdTokens, p.LongInputMicroUSDPerMTok = fromNullInt(longThresh), fromNullInt(longIn)
+	p.LongOutputMicroUSDPerMTok, p.LongCachedInputMicroUSDPerMTok = fromNullInt(longOut), fromNullInt(longCached)
 	p.UpdatedAt = fromNS(updated)
 	p.EffectiveFrom = p.UpdatedAt
 	return p, err
@@ -728,9 +748,12 @@ func (s *Store) ReplaceCatalogPrices(prices []api.ModelPrice, meta api.PricingCa
 			if src == "" {
 				src = accounting.OnlineCatalogPriceSourceLabel
 			}
-			if _, err := tx.Exec(`INSERT INTO catalog_prices (`+catalogPriceCols+`) VALUES (?,?,?,?,?,?,?,?)`,
+			if _, err := tx.Exec(`INSERT INTO catalog_prices (`+catalogPriceCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
 				p.ModelID, p.BucketKey, p.InputMicroUSDPerMTok, p.OutputMicroUSDPerMTok,
-				toNullInt(p.CachedInputMicroUSDPerMTok), toNullInt(p.ReasoningMicroUSDPerMTok), src, toNS(upd)); err != nil {
+				toNullInt(p.CachedInputMicroUSDPerMTok), toNullInt(p.ReasoningMicroUSDPerMTok),
+				toNullInt(p.LongContextThresholdTokens), toNullInt(p.LongInputMicroUSDPerMTok),
+				toNullInt(p.LongOutputMicroUSDPerMTok), toNullInt(p.LongCachedInputMicroUSDPerMTok),
+				src, toNS(upd)); err != nil {
 				return err
 			}
 		}

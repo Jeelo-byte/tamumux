@@ -341,3 +341,35 @@ func TestUsageParsesCacheReadInputTokensFallback(t *testing.T) {
 		t.Fatalf("unexpected parsed usage: %+v", out)
 	}
 }
+
+func TestChatStreamInjectsIncludeUsageWhenAbsent(t *testing.T) {
+	f := setup(t, mocktamu.Options{})
+	var seenBodies []string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			b, _ := io.ReadAll(r.Body)
+			seenBodies = append(seenBodies, string(b))
+			r.Body = io.NopCloser(bytes.NewReader(b))
+		}
+		f.mock.ServeHTTP(w, r)
+	}))
+	defer up.Close()
+	f.accounts[0].BaseURL = up.URL
+
+	// Stream without stream_options -> gateway injects include_usage:true.
+	if w := f.do("POST", chatPath, streaming); w.Code != 200 {
+		t.Fatalf("chat stream status=%d body=%s", w.Code, w.Body.String())
+	}
+	if len(seenBodies) != 1 || !strings.Contains(seenBodies[0], `"stream_options":{"include_usage":true}`) {
+		t.Fatalf("expected injected stream_options, got %v", seenBodies)
+	}
+
+	// Explicit stream_options:{"include_usage":false} is preserved untouched.
+	explicit := `{"model":"mock-commercial","stream":true,"stream_options":{"include_usage":false},"messages":[{"role":"user","content":"hi"}]}`
+	if w := f.do("POST", chatPath, explicit); w.Code != 200 {
+		t.Fatalf("explicit stream status=%d", w.Code)
+	}
+	if len(seenBodies) != 2 || seenBodies[1] != explicit {
+		t.Fatalf("explicit stream_options modified: %s", seenBodies[1])
+	}
+}

@@ -658,6 +658,17 @@ func (m *Model) modelAction(key string, selected row) tea.Cmd {
 			}
 			return actionResult{message: fmt.Sprintf("Refreshed %d model(s).", len(mods))}
 		})
+	case "y":
+		return m.do(func() tea.Msg {
+			st, err := client.SyncPricingCatalog(ctx)
+			if err != nil {
+				return actionResult{err: err}
+			}
+			if st.SourceURL == "disabled" {
+				return actionResult{message: "Online pricing catalog sync is disabled."}
+			}
+			return actionResult{message: fmt.Sprintf("Synced %d online model prices.", st.SyncedCount)}
+		})
 	case "p":
 		if model, ok := selected.payload.(api.ModelInfo); ok {
 			m.form = &form{

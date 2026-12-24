@@ -133,6 +133,14 @@ export function ActivityView({
               Log max rows
               <input type="number" value={draft.log_max_rows} onChange={(e) => setEdits({ ...edits, log_max_rows: Number(e.target.value) })} />
             </label>
+            <label style={{ gridColumn: "1 / -1" }}>
+              Online pricing catalog URL
+              <input
+                value={draft.pricing_catalog_url ?? ""}
+                placeholder="https://jeelo-byte.github.io/tamumux/pricing.json (blank = default, or 'disabled')"
+                onChange={(e) => setEdits({ ...edits, pricing_catalog_url: e.target.value })}
+              />
+            </label>
             <label className="inline">
               <input type="checkbox" checked={draft.start_at_login} onChange={(e) => setEdits({ ...edits, start_at_login: e.target.checked })} />
               Start at login

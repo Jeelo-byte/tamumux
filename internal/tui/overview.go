@@ -18,11 +18,20 @@ func (m *Model) overviewHeader() []string {
 		anthropic = "unavailable"
 	}
 	accounts := max(s.AccountsCount, len(m.data.accounts), len(s.AccountSummaries))
+	costLine := fmt.Sprintf("Cost: %s · Requests: %d", api.FormatMicroUSD(s.TodayCostMicroUSD), s.TodayRequests)
+	if s.TodayCacheSavingsMicroUSD > 0 {
+		costLine += fmt.Sprintf(" · Saved %s from cache", api.FormatMicroUSD(s.TodayCacheSavingsMicroUSD))
+	}
+	tokLine := tokenLine(s.TodayInputTokens, s.TodayOutputTokens, s.TodayTotalTokens)
+	if s.TodayCachedTokens > 0 && s.TodayInputTokens > 0 {
+		hitPct := min(100.0, float64(s.TodayCachedTokens)*100/float64(s.TodayInputTokens))
+		tokLine += fmt.Sprintf(" · %d cached (%.0f%%)", s.TodayCachedTokens, hitPct)
+	}
 	lines := []string{
 		"OpenAI: " + openAI + "   Anthropic: " + anthropic,
 		fmt.Sprintf("%d in flight · %d accounts · %d keys · %d models", s.ActiveInFlight, accounts, s.CredentialsCount, s.ModelsCachedCount),
-		tokenLine(s.TodayInputTokens, s.TodayOutputTokens, s.TodayTotalTokens),
-		fmt.Sprintf("Cost: %s · Requests: %d", api.FormatMicroUSD(s.TodayCostMicroUSD), s.TodayRequests),
+		tokLine,
+		costLine,
 	}
 	if s.LastRouteModel != "" {
 		lines = append(lines, "Last route: "+s.LastRouteModel+"  "+s.LastRouteReason)

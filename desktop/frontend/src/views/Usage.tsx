@@ -177,6 +177,10 @@ type PriceDraft = {
   cached: string;
   output: string;
   reasoning: string;
+  long_threshold: string;
+  long_input: string;
+  long_cached: string;
+  long_output: string;
   source_label: string;
 };
 
@@ -332,6 +336,10 @@ export function UsageView({
         cached: "",
         output: "",
         reasoning: "",
+        long_threshold: "",
+        long_input: "",
+        long_cached: "",
+        long_output: "",
         source_label: "User-entered",
       });
       return;
@@ -345,6 +353,10 @@ export function UsageView({
       cached: microToRateInput(p.cached_input_microusd_per_mtok),
       output: microToRateInput(p.output_microusd_per_mtok),
       reasoning: microToRateInput(p.reasoning_microusd_per_mtok),
+      long_threshold: p.long_context_threshold_tokens != null ? String(p.long_context_threshold_tokens) : "",
+      long_input: microToRateInput(p.long_input_microusd_per_mtok),
+      long_cached: microToRateInput(p.long_cached_input_microusd_per_mtok),
+      long_output: microToRateInput(p.long_output_microusd_per_mtok),
       source_label: isCustom ? p.source_label : "User-entered",
     });
   };
@@ -374,6 +386,29 @@ export function UsageView({
         reasoningMicro = dollarsToMicro(priceDraft.reasoning);
         if (!Number.isSafeInteger(reasoningMicro) || reasoningMicro < 0) throw new Error("Enter a valid reasoning price.");
       }
+      let longThreshold: number | null = null;
+      if (priceDraft.long_threshold.trim() !== "") {
+        const parsed = Number(priceDraft.long_threshold.trim());
+        if (!Number.isSafeInteger(parsed) || parsed < 1) throw new Error("Long-context threshold must be a positive whole token count.");
+        longThreshold = parsed;
+      }
+      const parseOptionalRate = (raw: string, label: string): number | null => {
+        if (raw.trim() === "") return null;
+        if (!/\d/.test(raw)) throw new Error(`Enter a valid ${label}.`);
+        const v = dollarsToMicro(raw);
+        if (!Number.isSafeInteger(v) || v < 0) throw new Error(`Enter a valid ${label}.`);
+        return v;
+      };
+      const longInputMicro = parseOptionalRate(priceDraft.long_input, "long-context input price");
+      const longCachedMicro = parseOptionalRate(priceDraft.long_cached, "long-context cached input price");
+      const longOutputMicro = parseOptionalRate(priceDraft.long_output, "long-context output price");
+      const hasLongRate = longInputMicro != null || longCachedMicro != null || longOutputMicro != null;
+      if (hasLongRate && longThreshold == null) {
+        throw new Error("Enter a positive long-context token threshold when specifying long-context rates.");
+      }
+      if (longThreshold != null && !hasLongRate) {
+        throw new Error("Enter at least one long-context rate when setting a long-context threshold.");
+      }
       // Reuse existing custom override ID for the same model+bucket to avoid duplicates.
       let targetId = priceDraft.id;
       if (!targetId) {
@@ -391,6 +426,10 @@ export function UsageView({
         output_microusd_per_mtok: outputMicro,
         cached_input_microusd_per_mtok: cachedMicro,
         reasoning_microusd_per_mtok: reasoningMicro,
+        long_context_threshold_tokens: longThreshold,
+        long_input_microusd_per_mtok: longInputMicro,
+        long_output_microusd_per_mtok: longOutputMicro,
+        long_cached_input_microusd_per_mtok: longCachedMicro,
         source_label: priceDraft.source_label.trim() || "User-entered",
       });
       setPriceDraft(null);
@@ -592,7 +631,12 @@ export function UsageView({
                   const isCustom = !p.id.startsWith("catalog:") && !p.id.startsWith("online:");
                   return (
                     <tr key={`${p.id}-${p.model_id}-${p.bucket_key}`}>
-                      <td>{p.model_id}</td>
+                      <td>
+                        {p.model_id}
+                        {p.long_context_threshold_tokens ? (
+                          <span className="muted small"> · &gt;{formatTokens(p.long_context_threshold_tokens)} tier</span>
+                        ) : null}
+                      </td>
                       <td>{bucketLabel(p.bucket_key)}</td>
                       <td>{formatMicroUSD(p.input_microusd_per_mtok)}</td>
                       <td>{p.cached_input_microusd_per_mtok != null ? formatMicroUSD(p.cached_input_microusd_per_mtok) : "—"}</td>
@@ -692,6 +736,47 @@ export function UsageView({
               />
             </label>
           </div>
+          <details open={Boolean(priceDraft.long_threshold)}>
+            <summary className="muted small">Long-context tiered rates (optional)</summary>
+            <div className="grid two" style={{ marginTop: 8 }}>
+              <label>
+                Threshold (input tokens)
+                <input
+                  inputMode="numeric"
+                  placeholder="e.g. 272000"
+                  value={priceDraft.long_threshold}
+                  onChange={(e) => setPriceDraft({ ...priceDraft, long_threshold: e.target.value })}
+                />
+              </label>
+              <label>
+                Long input ($ / 1M)
+                <input
+                  inputMode="decimal"
+                  placeholder="e.g. 5.00"
+                  value={priceDraft.long_input}
+                  onChange={(e) => setPriceDraft({ ...priceDraft, long_input: e.target.value })}
+                />
+              </label>
+              <label>
+                Long cached input ($ / 1M)
+                <input
+                  inputMode="decimal"
+                  placeholder="e.g. 0.50"
+                  value={priceDraft.long_cached}
+                  onChange={(e) => setPriceDraft({ ...priceDraft, long_cached: e.target.value })}
+                />
+              </label>
+              <label>
+                Long output ($ / 1M)
+                <input
+                  inputMode="decimal"
+                  placeholder="e.g. 22.50"
+                  value={priceDraft.long_output}
+                  onChange={(e) => setPriceDraft({ ...priceDraft, long_output: e.target.value })}
+                />
+              </label>
+            </div>
+          </details>
           <label>
             Source label
             <input

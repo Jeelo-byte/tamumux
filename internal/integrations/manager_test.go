@@ -154,6 +154,26 @@ func TestOpenCodePreservesCustomizedEntries(t *testing.T) {
 		fixtureContents(t, command) != "my own command\n" {
 		t.Fatalf("customized removal: %+v, %v", result, err)
 	}
+	// Installing over a truly customized provider still refuses unless Adopt is set.
+	if _, err := m.Install(ctx, "opencode", req); err == nil {
+		t.Fatal("expected install over customized provider to fail without Adopt")
+	}
+	adoptPath := filepath.Join(root, "adopt-dir", "opencode.json")
+	writeFixture(t, adoptPath, `{"provider":{"tamumux":{"name":"Family provider","npm":"@ai-sdk/openai-compatible","options":{"baseURL":"http://127.0.0.1:4000/v1"}}}}`)
+	if _, err := m.Install(ctx, "opencode", ipc.IntegrationActionRequest{ConfigPath: adoptPath, ModelID: "added"}); err == nil {
+		t.Fatal("expected customized provider in adopt-dir to fail without Adopt")
+	}
+	if _, err := m.Install(ctx, "opencode", ipc.IntegrationActionRequest{ConfigPath: adoptPath, ModelID: "added", Adopt: true}); err != nil {
+		t.Fatalf("install with Adopt failed: %v", err)
+	}
+	// Auto-adopt a stale TamuMux-generated loopback provider even with empty ownership (e.g. after profile reset).
+	stalePath := filepath.Join(root, "stale-dir", "opencode.jsonc")
+	writeFixture(t, stalePath, `{"provider":{"tamumux":{"name":"TamuMux","npm":"@ai-sdk/openai-compatible","options":{"baseURL":"http://127.0.0.1:4000/v1","apiKey":"{env:TAMUMUX_LOCAL_API_KEY}"},"headers":{"X-TamuMux-Client":"opencode"},"models":{"gpt-5":{"name":"gpt-5","tool_call":true}}}}}`)
+	if res, err := m.Install(ctx, "opencode", ipc.IntegrationActionRequest{ConfigPath: stalePath, ModelID: "claude-sonnet-5-5"}); err != nil {
+		t.Fatalf("auto-adopt stale TamuMux provider failed: %v", err)
+	} else if !strings.Contains(res.Message, "Adopted") || !strings.Contains(fixtureContents(t, stalePath), `"includeUsage":true`) {
+		t.Fatalf("unexpected auto-adopt result: %+v / %s", res, fixtureContents(t, stalePath))
+	}
 }
 
 func TestOpenCodePreviewRedactsCompactProviderSecret(t *testing.T) {

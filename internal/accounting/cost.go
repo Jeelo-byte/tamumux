@@ -9,27 +9,50 @@ import (
 
 const tokensPerPriceUnit = 1_000_000
 
+// effectiveRates selects standard or long-context tiered rates based on inputTok.
+func effectiveRates(inputTok int64, price *api.ModelPrice) (inRate, outRate int64, cachedRatePtr *int64) {
+	inRate = price.InputMicroUSDPerMTok
+	outRate = price.OutputMicroUSDPerMTok
+	cachedRatePtr = price.CachedInputMicroUSDPerMTok
+	if price.LongContextThresholdTokens != nil && *price.LongContextThresholdTokens > 0 && inputTok > *price.LongContextThresholdTokens {
+		if price.LongInputMicroUSDPerMTok != nil {
+			inRate = *price.LongInputMicroUSDPerMTok
+			// Never silently reuse a short-context cached rate when the long-context
+			// input rate changed without an explicit long-context cached rate.
+			cachedRatePtr = price.LongCachedInputMicroUSDPerMTok
+		} else if price.LongCachedInputMicroUSDPerMTok != nil {
+			cachedRatePtr = price.LongCachedInputMicroUSDPerMTok
+		}
+		if price.LongOutputMicroUSDPerMTok != nil {
+			outRate = *price.LongOutputMicroUSDPerMTok
+		}
+	}
+	return inRate, outRate, cachedRatePtr
+}
+
 // ComputeCost returns the cost in integer microdollars, rounded half up once
 // after summing every component.
 //
 // OpenAI-style usage reports cached tokens inside inputTok and reasoning tokens
 // inside outputTok, so both are carved out before pricing rather than added on
 // top. A missing cached or reasoning rate bills those tokens at the ordinary
-// input or output rate.
+// input or output rate. When LongContextThresholdTokens is set and inputTok
+// exceeds it, the long-context tier rates apply.
 //
 // A nil (or malformed) price yields nil and CostUnknown, never a zero cost.
 func ComputeCost(inputTok, outputTok, cachedTok, reasoningTok int64, price *api.ModelPrice) (*int64, api.CostProvenance) {
 	if price == nil {
 		return nil, api.CostUnknown
 	}
-	cachedRate, reasoningRate := price.InputMicroUSDPerMTok, price.OutputMicroUSDPerMTok
-	if price.CachedInputMicroUSDPerMTok != nil {
-		cachedRate = *price.CachedInputMicroUSDPerMTok
+	inRate, outRate, cachedPtr := effectiveRates(inputTok, price)
+	cachedRate, reasoningRate := inRate, outRate
+	if cachedPtr != nil {
+		cachedRate = *cachedPtr
 	}
 	if price.ReasoningMicroUSDPerMTok != nil {
 		reasoningRate = *price.ReasoningMicroUSDPerMTok
 	}
-	if price.InputMicroUSDPerMTok < 0 || price.OutputMicroUSDPerMTok < 0 || cachedRate < 0 || reasoningRate < 0 {
+	if inRate < 0 || outRate < 0 || cachedRate < 0 || reasoningRate < 0 {
 		return nil, api.CostUnknown
 	}
 	inputTok, outputTok = max(0, inputTok), max(0, outputTok)
@@ -39,9 +62,9 @@ func ComputeCost(inputTok, outputTok, cachedTok, reasoningTok int64, price *api.
 	add := func(tok, rate int64) {
 		sum.Add(sum, new(big.Int).Mul(big.NewInt(tok), big.NewInt(rate)))
 	}
-	add(max(0, inputTok-cachedTok), price.InputMicroUSDPerMTok)
+	add(max(0, inputTok-cachedTok), inRate)
 	add(cachedTok, cachedRate)
-	add(max(0, outputTok-reasoningTok), price.OutputMicroUSDPerMTok)
+	add(max(0, outputTok-reasoningTok), outRate)
 	add(reasoningTok, reasoningRate)
 
 	sum.Add(sum, big.NewInt(tokensPerPriceUnit/2))
@@ -55,15 +78,20 @@ func ComputeCost(inputTok, outputTok, cachedTok, reasoningTok int64, price *api.
 
 // ComputeCacheSavings returns the estimated microdollar savings from prompt
 // caching: min(cachedTok, inputTok) * (inputRate - cachedRate) / 1_000_000,
-// rounded half up. Returns 0 when no discount applies or price is unknown.
+// rounded half up. Uses long-context tier rates when inputTok exceeds the
+// model's threshold. Returns 0 when no discount applies or price is unknown.
 func ComputeCacheSavings(inputTok, cachedTok int64, price *api.ModelPrice) int64 {
-	if price == nil || price.CachedInputMicroUSDPerMTok == nil {
+	if price == nil {
 		return 0
 	}
-	if price.InputMicroUSDPerMTok < 0 || *price.CachedInputMicroUSDPerMTok < 0 {
+	inRate, _, cachedPtr := effectiveRates(inputTok, price)
+	if cachedPtr == nil {
 		return 0
 	}
-	discount := price.InputMicroUSDPerMTok - *price.CachedInputMicroUSDPerMTok
+	if inRate < 0 || *cachedPtr < 0 {
+		return 0
+	}
+	discount := inRate - *cachedPtr
 	if discount <= 0 || inputTok <= 0 || cachedTok <= 0 {
 		return 0
 	}

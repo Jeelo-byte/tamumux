@@ -29,7 +29,7 @@ const (
 	DefaultHostedBucketID     = "tamus_hosted"
 	DefaultUnknownBucketID    = "unknown"
 
-	schemaVersion = 2
+	schemaVersion = 3
 )
 
 var (
@@ -89,6 +89,7 @@ CREATE TABLE routing_policy (id TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at
 CREATE TABLE model_prices (
   id TEXT PRIMARY KEY, model_id TEXT NOT NULL, bucket_key TEXT NOT NULL, effective_from INTEGER NOT NULL,
   input_rate INTEGER NOT NULL, output_rate INTEGER NOT NULL, cached_rate INTEGER, reasoning_rate INTEGER,
+  long_context_threshold INTEGER, long_input_rate INTEGER, long_output_rate INTEGER, long_cached_rate INTEGER,
   source_label TEXT NOT NULL, updated_at INTEGER NOT NULL,
   UNIQUE (model_id, bucket_key, effective_from)
 );
@@ -121,6 +122,7 @@ CREATE INDEX attempts_request ON attempts(request_id);
 CREATE TABLE catalog_prices (
   model_id TEXT PRIMARY KEY, bucket_key TEXT NOT NULL,
   input_rate INTEGER NOT NULL, output_rate INTEGER NOT NULL, cached_rate INTEGER, reasoning_rate INTEGER,
+  long_context_threshold INTEGER, long_input_rate INTEGER, long_output_rate INTEGER, long_cached_rate INTEGER,
   source_label TEXT NOT NULL, updated_at INTEGER NOT NULL
 );
 CREATE TABLE catalog_meta (
@@ -202,6 +204,11 @@ func (s *Store) migrate() error {
 					return fmt.Errorf("migrate v1->v2: %w", err)
 				}
 			}
+			if version < 3 {
+				if err := migrateV2ToV3(tx); err != nil {
+					return fmt.Errorf("migrate v2->v3: %w", err)
+				}
+			}
 		}
 		_, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion))
 		return err
@@ -227,6 +234,10 @@ func migrateV1ToV2(tx *sql.Tx) error {
 			hasSavings = true
 		}
 	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
 	if err := rows.Close(); err != nil {
 		return err
 	}
@@ -246,6 +257,42 @@ CREATE TABLE IF NOT EXISTS catalog_meta (
   catalog_updated_at TEXT NOT NULL, last_synced_at INTEGER, last_error TEXT NOT NULL
 );`)
 	return err
+}
+
+func migrateV2ToV3(tx *sql.Tx) error {
+	for _, table := range []string{"model_prices", "catalog_prices"} {
+		cols := map[string]bool{}
+		rows, err := tx.Query(`PRAGMA table_info(` + table + `)`)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var cid int
+			var name, typ string
+			var notnull, pk int
+			var dflt sql.NullString
+			if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			cols[name] = true
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		for _, col := range []string{"long_context_threshold", "long_input_rate", "long_output_rate", "long_cached_rate"} {
+			if !cols[col] {
+				if _, err := tx.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + col + ` INTEGER`); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func seed(tx *sql.Tx) error {

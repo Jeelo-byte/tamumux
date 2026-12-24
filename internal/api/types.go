@@ -203,16 +203,20 @@ type RoutingPolicy struct {
 }
 
 type ModelPrice struct {
-	ID                         string    `json:"id"`
-	ModelID                    string    `json:"model_id"`
-	BucketKey                  BucketKey `json:"bucket_key"`
-	EffectiveFrom              time.Time `json:"effective_from"`
-	InputMicroUSDPerMTok       int64     `json:"input_microusd_per_mtok"`
-	OutputMicroUSDPerMTok      int64     `json:"output_microusd_per_mtok"`
-	CachedInputMicroUSDPerMTok *int64    `json:"cached_input_microusd_per_mtok,omitempty"`
-	ReasoningMicroUSDPerMTok   *int64    `json:"reasoning_microusd_per_mtok,omitempty"`
-	SourceLabel                string    `json:"source_label"`
-	UpdatedAt                  time.Time `json:"updated_at"`
+	ID                             string    `json:"id"`
+	ModelID                        string    `json:"model_id"`
+	BucketKey                      BucketKey `json:"bucket_key"`
+	EffectiveFrom                  time.Time `json:"effective_from"`
+	InputMicroUSDPerMTok           int64     `json:"input_microusd_per_mtok"`
+	OutputMicroUSDPerMTok          int64     `json:"output_microusd_per_mtok"`
+	CachedInputMicroUSDPerMTok     *int64    `json:"cached_input_microusd_per_mtok,omitempty"`
+	ReasoningMicroUSDPerMTok       *int64    `json:"reasoning_microusd_per_mtok,omitempty"`
+	LongContextThresholdTokens     *int64    `json:"long_context_threshold_tokens,omitempty"`
+	LongInputMicroUSDPerMTok       *int64    `json:"long_input_microusd_per_mtok,omitempty"`
+	LongOutputMicroUSDPerMTok      *int64    `json:"long_output_microusd_per_mtok,omitempty"`
+	LongCachedInputMicroUSDPerMTok *int64    `json:"long_cached_input_microusd_per_mtok,omitempty"`
+	SourceLabel                    string    `json:"source_label"`
+	UpdatedAt                      time.Time `json:"updated_at"`
 }
 
 type PricingCatalogStatus struct {

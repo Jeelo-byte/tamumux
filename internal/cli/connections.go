@@ -34,6 +34,9 @@ func (a *app) integration(group string, args []string) error {
 		if integrations.FileBacked(id) {
 			f.BoolVar(&req.SyncServiceEnv, "sync-env", true, "sync the local bearer key to the client")
 			f.BoolVar(&noSyncKey, "no-sync-key", false, "skip local bearer key sync")
+			if id == "opencode" {
+				f.BoolVar(&req.Adopt, "adopt", false, "adopt and replace an existing tamumux provider block")
+			}
 		}
 	}
 	if op != "demo" && op != "status" {

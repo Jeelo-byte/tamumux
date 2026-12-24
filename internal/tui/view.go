@@ -97,8 +97,16 @@ func (m *Model) rows() []row {
 			rows = append(rows, budgetRow(bucket))
 		}
 		for _, item := range m.data.usage.ByModel {
-			rows = append(rows, row{text: fmt.Sprintf("%s  %d requests  %s  %d unknown  %d ms avg",
-				item.Label, item.Requests, api.FormatMicroUSD(item.KnownCostMicroUSD), item.UnknownCostCount, item.AvgLatencyMs)})
+			extra := ""
+			if item.InputTokens > 0 && item.CachedTokens > 0 {
+				mHit := max(0.0, min(100.0, float64(item.CachedTokens)*100/float64(item.InputTokens)))
+				extra = fmt.Sprintf("  cached %.0f%%", mHit)
+				if item.CacheSavingsMicroUSD > 0 {
+					extra += " (saved " + api.FormatMicroUSD(item.CacheSavingsMicroUSD) + ")"
+				}
+			}
+			rows = append(rows, row{text: fmt.Sprintf("%s  %d requests  %s%s  %d unknown  %d ms avg",
+				item.Label, item.Requests, api.FormatMicroUSD(item.KnownCostMicroUSD), extra, item.UnknownCostCount, item.AvgLatencyMs)})
 		}
 	case Events:
 		for _, ev := range m.live {
@@ -185,7 +193,7 @@ func budgetRow(status api.BucketStatus) row {
 var footer = [...]string{
 	"Enter detail · a add · m models · o setup · b snap · l key · r rot · s stop",
 	"a add · n acct · t test · x repl · e edit · p pause · d del · r rot · P pool",
-	"r refresh · Enter simulate · p set price · s strategy · P pool",
+	"r refresh · Enter simulate · p set price · y sync prices · s strategy · P pool",
 	"t today · m month · d 30 days · b snapshot",
 	"Enter details · / filter",
 	"i one-click setup · p preview · v verify · c custom · d disconnect",
@@ -336,9 +344,17 @@ func (m *Model) body(height int) []string {
 		empty = "No cached models. Press r to refresh discovery."
 	case Usage:
 		r := m.data.usage
-		header = []string{fmt.Sprintf("Usage (%s)  •  %d requests  •  %d failures", m.usageRange, r.TotalRequests, r.TotalFailures),
-			fmt.Sprintf("Estimated local cost %s  •  %d unknown  •  %s", api.FormatMicroUSD(r.KnownCostMicroUSD), r.UnknownCostCount, r.CoverageLabel),
-			fmt.Sprintf("Tokens  input %d  output %d  cached %d  reasoning %d", r.InputTokens, r.OutputTokens, r.CachedTokens, r.ReasoningTokens)}
+		hitPct := 0.0
+		if r.InputTokens > 0 {
+			hitPct = max(0.0, min(100.0, float64(r.CachedTokens)*100/float64(r.InputTokens)))
+		}
+		header = []string{
+			fmt.Sprintf("Usage (%s)  •  %d requests  •  %d failures", m.usageRange, r.TotalRequests, r.TotalFailures),
+			fmt.Sprintf("Estimated local cost %s  •  Est. saved %s  •  %d unknown  •  %s",
+				api.FormatMicroUSD(r.KnownCostMicroUSD), api.FormatMicroUSD(r.CacheSavingsMicroUSD), r.UnknownCostCount, r.CoverageLabel),
+			fmt.Sprintf("Tokens  processed %d  uncached %d  cached %d (%.0f%%)  output %d  reasoning %d",
+				r.ProcessedTokens, r.UncachedInputTokens, r.CachedTokens, hitPct, r.OutputTokens, r.ReasoningTokens),
+		}
 		empty = "No recorded usage."
 	case Events:
 		header = []string{"Live events and recent activity"}

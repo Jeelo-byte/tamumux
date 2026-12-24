@@ -129,6 +129,10 @@ export interface ModelPrice {
   output_microusd_per_mtok: number;
   cached_input_microusd_per_mtok?: number | null;
   reasoning_microusd_per_mtok?: number | null;
+  long_context_threshold_tokens?: number | null;
+  long_input_microusd_per_mtok?: number | null;
+  long_output_microusd_per_mtok?: number | null;
+  long_cached_input_microusd_per_mtok?: number | null;
   source_label: string;
   updated_at?: ISODate;
 }
@@ -428,6 +432,7 @@ export interface IntegrationActionRequest {
   model_id?: string;
   model_ids?: string[];
   sync_service_env?: boolean;
+  adopt?: boolean;
 }
 
 export interface IntegrationActionResult {
@@ -500,6 +505,7 @@ export interface Settings {
   auto_check_updates: boolean;
   update_repo?: string;
   update_channel: string;
+  pricing_catalog_url?: string;
   default_reset_timezone: string;
   models_cache_ttl_seconds: number;
   connect_timeout_seconds: number;

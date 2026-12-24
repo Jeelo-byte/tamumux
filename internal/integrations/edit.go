@@ -273,7 +273,7 @@ func (m *Manager) change(ctx context.Context, id string, req ipc.IntegrationActi
 			modelsToAdd = append(modelsToAdd, req.ModelID)
 		}
 		modelsToAdd = append(modelsToAdd, req.ModelIDs...)
-		configEdit.after.data, warnings, err = editOpenCode(src, path, &owned, pluginPath, settings.InferencePort, modelsToAdd, remove)
+		configEdit.after.data, warnings, err = editOpenCode(src, path, &owned, pluginPath, settings.InferencePort, modelsToAdd, req.Adopt, remove)
 		if err != nil {
 			return result, err
 		}

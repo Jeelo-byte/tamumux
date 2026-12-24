@@ -420,6 +420,7 @@ type IntegrationActionRequest struct {
 	ModelID        string   `json:"model_id,omitempty"`
 	ModelIDs       []string `json:"model_ids,omitempty"`
 	SyncServiceEnv bool     `json:"sync_service_env,omitempty"`
+	Adopt          bool     `json:"adopt,omitempty"`
 }
 
 type IntegrationActionResult struct {
