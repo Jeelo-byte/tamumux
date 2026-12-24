@@ -13,7 +13,7 @@
   "info": {
     "companyName": "TamuMux",
     "productName": "TamuMux",
-    "productVersion": "2.2.3",
+    "productVersion": "2.2.4",
     "copyright": "Copyright © 2026 TamuMux contributors",
     "comments": "Local OpenAI & Anthropic gateway control center for TAMU"
   }

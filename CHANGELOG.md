@@ -2,6 +2,16 @@
 
 All notable changes to TamuMux are documented in this file.
 
+## [2.2.4] - 2026-12-24
+
+### Fixed
+- A single confirmed update now installs the service, CLI/TUI, updater, desktop app and bundled OpenCode plugin together. The desktop app reopens after updates started there.
+- Direct macOS installs now replace the complete app from a verified DMG. Windows Setup, portable archives, AppImage and managed installations use their own update paths.
+- If automatic installation fails, TamuMux tries to show the verified download in the system file manager and displays recovery steps. Updates allow more time for slow downloads and check the restarted service version.
+
+### Upgrading from an older release
+- If the old updater stops after downloading a DMG, choose **File > Stop Service & Quit**, open the v2.2.4 DMG, drag TamuMux into Applications and choose **Replace**. Reopen the app and start the service if needed. Homebrew users can run `brew upgrade --cask tamumux`.
+
 ## [2.2.3] - 2026-12-23
 
 ### Fixed

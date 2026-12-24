@@ -82,5 +82,5 @@ sha256sum -c dist/SHA256SUMS-linux.txt
 If GitHub cancels the macOS job before assigning a runner, run the **Release** workflow from `master` with the existing tag. Select `macos-15-intel` if the Apple Silicon runners are unavailable. The workflow cross-compiles for Apple Silicon, verifies the packaged architecture and uses the standard signing and publishing steps.
 
 ```bash
-gh workflow run release.yml --ref master -f release_tag=v2.2.3 -f macos_runner=macos-15-intel
+gh workflow run release.yml --ref master -f release_tag=v2.2.4 -f macos_runner=macos-15-intel
 ```

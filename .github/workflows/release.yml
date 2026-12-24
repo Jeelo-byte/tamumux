@@ -309,7 +309,7 @@ jobs:
               "version": version,
               "channel": "stable",
               "published_at": datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-              "release_notes": f"TamuMux {version}",
+              "release_notes": f"TamuMux {version} updates all bundled components together. If your current updater stops at the DMG, choose File > Stop Service & Quit, open the DMG, drag TamuMux to Applications and choose Replace.",
               "artifacts": artifacts,
           }
           (dist / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -356,21 +356,17 @@ jobs:
 
           Per-user local Texas A&M (\`chat-api.tamu.ai\`) AI gateway, desktop app, keyboard TUI, and CLI for Windows (amd64), macOS (arm64), and Linux (amd64).
 
-          ### What's fixed
-          - Claude Code v2.1.242 and later can show all discovered chat models in \`/model\`. Rerun \`tamumux connect claude-code\` and restart Claude Code to refresh the list. Setup preserves custom pickers and keeps the existing list if discovery fails.
-          - The prices view now loads reference rates on first use. Unlisted GPT-5 and Claude variants stay unpriced unless you have saved a rate for them.
-          - On startup, TamuMux estimates missing costs for completed requests using saved rates effective at the time or built-in reference prices. Existing costs stay unchanged.
+          ### Updating to this release
+          Older updaters may stop after downloading the installer. On macOS, choose **File > Stop Service & Quit**, open the ${VERSION} DMG, drag **TamuMux** into **Applications** and choose **Replace**. Reopen TamuMux and click **Start Service** if needed. For Homebrew, run **brew upgrade --cask tamumux**.
 
-          **These estimates can increase reported spend and trigger an enabled budget cap.**
+          ### What's fixed
+          - One confirmation updates the service, CLI/TUI, updater, bundled desktop app and OpenCode plugin together. A desktop update reopens the app automatically.
+          - The macOS updater now replaces the complete app from a verified DMG. Windows and Linux use the installer or archive for the current installation.
+          - If automatic installation fails, TamuMux tries to reveal the verified download in your file manager and shows recovery steps. It also checks the service version after restarting.
 
           ### Install
           - **Windows (amd64):** Run \`TamuMux-Setup-${VERSION#v}-windows-amd64.exe\` (or extract the portable \`.zip\`). If Windows SmartScreen warns about an unrecognized publisher, click **More info → Run anyway**. WinGet manifests are attached in \`winget-manifests-${VERSION#v}.tar.gz\`.
-          - **macOS (arm64):** Open \`TamuMux-${VERSION#v}-macos-arm64.dmg\` and drag **TamuMux** into **Applications** (or install the \`.pkg\` or attached Homebrew Cask \`tamumux.rb\`). Because macOS builds are ad-hoc signed rather than Apple-notarized, clear the browser quarantine flag once before first launch:
-            \`\`\`bash
-            xattr -dr com.apple.quarantine /Applications/TamuMux.app
-            open /Applications/TamuMux.app
-            \`\`\`
-            *(Or open it once, then allow it under **System Settings → Privacy & Security → Open Anyway**.)*
+          - **macOS (arm64):** Open \`TamuMux-${VERSION#v}-macos-arm64.dmg\` and drag **TamuMux** into **Applications** (or install the \`.pkg\` or attached Homebrew Cask \`tamumux.rb\`). The app is ad-hoc signed and is not Apple-notarized. If macOS blocks a verified download, use **System Settings > Privacy & Security > Open Anyway**.
           - **Linux (amd64):** Install \`tamumux_${VERSION#v}_amd64.deb\`, run \`TamuMux-${VERSION#v}-linux-amd64.AppImage\` (\`chmod +x\` and execute), or use the headless CLI \`.tar.gz\`.
 
           ### Verification
