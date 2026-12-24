@@ -139,11 +139,10 @@ nav a:hover { text-decoration: underline; }
   color: var(--ink);
   font-size: .86rem;
   font-weight: 700;
-  opacity: 0;
+  text-decoration: underline;
+  text-underline-offset: .2em;
 }
-#simulate:is(:hover, :focus-visible, .routing) #route { opacity: 1; }
 @media (hover: none) {
-  #route { opacity: 1; text-decoration: underline; text-underline-offset: .2em; }
   .gateway { margin-bottom: .75rem; }
 }
 .actions, .version-line, .packages, .verification, .paths, .tabs { flex-wrap: wrap; }
@@ -317,25 +316,32 @@ footer > a { margin-left: auto; }
   .limits { grid-template-columns: 1fr; }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  #simulate.routing path { opacity: .8; }
+}
+
 @media (prefers-reduced-motion: no-preference) {
   html { scroll-behavior: smooth; }
   .button, .copy { transition: transform .12s ease-out, background-color .16s; }
   .button:active, .copy:active { transform: scale(.97); }
   .tabs button { transition: color .16s, border-color .16s; }
-  #route { transition: opacity .2s; }
   .theme:focus-within svg { transform: rotate(180deg); }
   .theme svg { transition: transform .2s ease-out; }
-  #simulate.routing path {
+  #simulate path {
     stroke-linecap: round;
     stroke-dasharray: .13 1;
     filter: drop-shadow(0 0 6px #42efc9);
-    animation: signal .52s ease-in-out;
+    animation: signal 2.4s infinite;
+    animation-play-state: paused;
   }
-  #simulate.routing path:nth-child(n+4) { animation-delay: .45s; }
-  #simulate.routing path:last-child { animation-delay: .88s; }
+  #simulate.routing path { animation-play-state: running; }
+  #simulate path:nth-child(n+4) { animation-delay: .45s; }
+  #simulate path:last-child { animation-delay: .88s; }
+  /* Each pulse travels for .52s, then waits for the next request. */
   @keyframes signal {
     from { stroke-dashoffset: .14; opacity: 0; }
-    25%, 75% { opacity: 1; }
-    to { stroke-dashoffset: -1; opacity: 0; }
+    5.417% { stroke-dashoffset: -.145; opacity: 1; }
+    16.25% { stroke-dashoffset: -.715; opacity: 1; }
+    21.667%, to { stroke-dashoffset: -1; opacity: 0; }
   }
 }

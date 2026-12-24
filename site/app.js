@@ -40,22 +40,25 @@ setInterval(tick, 1000);
 
 const simulate = document.querySelector("#simulate");
 const route = document.querySelector("#route");
-let routingTimeout;
-function showRoute() {
-  clearTimeout(routingTimeout);
-  simulate.classList.remove("routing");
-  route.textContent = "Simulating 127.0.0.1:4000 to chat-api.tamu.ai";
-  requestAnimationFrame(() => simulate.classList.add("routing"));
-  routingTimeout = setTimeout(() => {
-    simulate.classList.remove("routing");
-    route.textContent = "Simulate a request";
-  }, 2400);
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+
+function setRouteActive(active) {
+  simulate.classList.toggle("routing", active);
+  if (reducedMotion.matches) {
+    route.textContent = active ? "Hide request path" : "Show request path";
+  } else {
+    route.textContent = active ? "Pause simulation" : "Resume simulation";
+  }
 }
+
+function resetRoute() {
+  setRouteActive(!reducedMotion.matches);
+}
+
+resetRoute();
 simulate.hidden = false;
-simulate.addEventListener("click", showRoute);
-if (matchMedia("(prefers-reduced-motion: no-preference)").matches) {
-  setTimeout(showRoute, 900);
-}
+simulate.addEventListener("click", () => setRouteActive(!simulate.classList.contains("routing")));
+reducedMotion.addEventListener("change", resetRoute);
 
 const clients = [
   ["OpenCode", "tamumux opencode install", document.querySelector("#client-tip").textContent],
