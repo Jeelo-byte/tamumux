@@ -105,7 +105,7 @@ jobs:
   build-macos:
     name: macos-arm64
     needs: resolve-tag
-    runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
     permissions:
       contents: read
     steps:
@@ -360,10 +360,10 @@ jobs:
           Older updaters may stop after downloading the installer. On macOS, choose **File > Stop Service & Quit**, open the ${VERSION} DMG, drag **TamuMux** into **Applications** and choose **Replace**. Reopen TamuMux and click **Start Service** if needed. For Homebrew, run **brew upgrade --cask tamumux**.
 
           ### Highlights
-          - **Live Online + Embedded 97-Model Pricing Catalog with Long-Context Tiers**: Covers the live Texas A&M (\`chat-api.tamu.ai\`) model catalog (Claude 4.5–5.6, GPT-4.1/5.x/6.x, Gemini 2.5–4.x, and open-weights reference rates) including verified \`>100k\`/\`>272k\` long-context pricing tiers, automatic ETag sync from GitHub Pages (\`https://jeelo-byte.github.io/tamumux/pricing.json\`), configurable catalog URL in Settings, offline embedded fallback, and full custom override editing/reset in the Desktop UI and CLI.
-          - **Token & Prompt-Cache Breakdown + Estimated Savings (GUI, TUI, Menu Bar & CLI)**: Tracks processed tokens, uncached vs. cached input, cache hit rate %, output/reasoning tokens, and estimated USD cache savings (with automatic backfill on upgrade and automatic \`stream_options.include_usage\` injection on streaming chat completions).
-          - **Smarter OpenCode Repair & Auto-Adopt**: Automatically adopts stale TamuMux loopback provider blocks after profile resets and supports explicit \`--adopt\` while protecting manually customized configs.
-          - **Full Bundled Updates & Recovery**: One confirmation updates the service, CLI/TUI, updater, bundled desktop app and OpenCode plugin together with automatic desktop reopen and recovery guidance.
+          - **Strict Model-to-Bucket Usage Attribution**: Fixes cross-bucket usage splitting (such as Commercial Cloud models like Claude Opus 5.5 counting toward TAMUS Hosted). Every model is classified into its true bucket (**Commercial Cloud** vs. **TAMUS Hosted** open-source models like Muse-Glimmer-30B, Mistral-Medium-3.5-128B, NVIDIA Nemotron, Ornith-1.5-397B, Laguna-S-2.1, and TAMU Study Mode) and charged strictly to that bucket.
+          - **Per-Key Dual Buckets & Isolated Groups / Pools (SQLite v4)**: Each TAMU API key is stored once with its own independent **\$20/day Commercial Cloud** and **\$100/day TAMUS Hosted** usage buckets (automatically migrating legacy split Commercial/Hosted accounts while preserving usage history). Create additional Groups / Pools alongside **Default**, each with its own local API key (\`tmx_local_...\`) to control which local key can access which TAMU keys.
+          - **Active-Key Mode & Per-Group Experimental Pooling Failover**: In normal mode, pick the active TAMU key in each group; when Experimental Pooling is enabled, TamuMux automatically routes and fails over within the authenticated group on rate limits (\`429\`), cooldowns, daily budget limits, invalid keys, or pre-stream upstream API errors (\`5xx\`).
+          - **Consistent Group Management Across GUI, TUI & CLI + Refined UI**: Manage groups, independent limits, active keys, and per-group local keys identically from the Desktop GUI, interactive TUI, and CLI (\`tamumux groups ...\`), with a Global Pool Breakdown on Overview and single-row icon action buttons with hover tooltips.
 
           ### Install
           - **Windows (amd64):** Run \`TamuMux-Setup-${VERSION#v}-windows-amd64.exe\` (or extract the portable \`.zip\`). If Windows SmartScreen warns about an unrecognized publisher, click **More info → Run anyway**. WinGet manifests are attached in \`winget-manifests-${VERSION#v}.tar.gz\`.

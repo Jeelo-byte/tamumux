@@ -2,6 +2,16 @@
 
 All notable changes to TamuMux are documented in this file.
 
+## [2.3.2] - 2026-12-24
+
+### Added
+- **Groups / Pools with Isolated Local API Keys & Per-Key Dual Buckets (SQLite v4)**: Restructured accounts & keys around Groups / Pools (`Default` plus user-created groups). Each group has its own local bearer API key (`tmx_local_...`) that strictly scopes `/v1/models` and inference routing to that group's TAMU keys, and each TAMU API key is stored once with its own dedicated **$20/day Commercial Cloud** and **$100/day TAMUS Hosted** budgets. Legacy split Commercial/Hosted accounts are automatically merged on upgrade while preserving historical attempts and snapshots.
+- **Active-Key Mode & Per-Group Experimental Pooling Failover**: In normal mode, each group routes through its selected active TAMU key. When Experimental Pooling is enabled, TamuMux automatically routes and fails over across enabled keys within the authenticated group on HTTP `429` rate limits, cooldowns, daily quota/budget limits, invalid keys, and pre-stream upstream `5xx` API errors.
+- **Full Group Management Parity Across GUI, TUI & CLI**: Added `tamumux groups` (`list`, `add`, `rename`, `remove`, `add-key`, `set-active`, `local-key`, `rotate-key`, `limits`), interactive TUI group & pool management shortcuts (`g`, `a`, `A`, `L`, `l`, `r`, `e`, `d`, `P`), and Desktop GUI group cards with per-group local key controls, independent limits editor, **Global Pool Breakdown** on Overview, per-key status badges (`Active`/`Ready`, `Rate limited`, `Cooldown`, `Limit reached`, `Invalid`, `Paused`), and single-row icon action buttons with hover tooltips.
+
+### Fixed
+- **Strict Model-to-Bucket Classification & Accounting**: Added `ClassifyModelBucket` so Commercial Cloud models (e.g. `claude-opus-5-5`, GPT/o-series, Gemini) always route and bill exclusively to `commercial_cloud`, while TAMU-hosted open-source models (`meta-models/Muse-Glimmer-30B`, `mistralai/Mistral-Medium-3.5-128B`, `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B`, `ornith-ai/Ornith-1.5-397B`, `poolside/Laguna-S-2.1`, `TAMU: Study Mode`, Gemma, Llama, DeepSeek, Qwen, gpt-oss) always route and bill exclusively to `tamus_hosted`.
+
 ## [2.3.1] - 2026-12-24
 
 ### Added
