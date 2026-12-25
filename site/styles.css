@@ -130,9 +130,14 @@ nav a:hover { text-decoration: underline; }
               linear-gradient(0deg, transparent, black 15%);
   mask-composite: intersect;
 }
-#simulate { position: absolute; inset: 0; width: 100%; border-radius: 1rem; }
+#simulate { position: absolute; inset: 0; width: 100%; border-radius: 1rem; --cycle: 3.2s; }
 #simulate svg { position: absolute; inset: 0; fill: none; }
-#simulate path { stroke: #71ffde; stroke-width: 7; opacity: 0; }
+#simulate .signal { stroke: #71ffde; stroke-width: 7; stroke-linecap: round; opacity: 0; }
+#simulate .star-halo,
+#simulate .star-bloom,
+#simulate .star-core { opacity: 0; }
+#simulate .star-bloom { fill: #42efc9; }
+#simulate .star-core { fill: url(#star-core-grad); stroke: #71ffde; stroke-width: .7; stroke-linejoin: round; }
 #route {
   position: absolute;
   inset: auto 0 3%;
@@ -317,7 +322,10 @@ footer > a { margin-left: auto; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  #simulate.routing path { opacity: .8; }
+  #simulate.routing .signal { opacity: .8; }
+  #simulate.routing .star-halo { opacity: .5; }
+  #simulate.routing .star-bloom { opacity: .55; }
+  #simulate.routing .star-core { opacity: .95; }
 }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -327,21 +335,94 @@ footer > a { margin-left: auto; }
   .tabs button { transition: color .16s, border-color .16s; }
   .theme:focus-within svg { transform: rotate(180deg); }
   .theme svg { transition: transform .2s ease-out; }
-  #simulate path {
-    stroke-linecap: round;
-    stroke-dasharray: .13 1;
-    filter: drop-shadow(0 0 6px #42efc9);
-    animation: signal 2.4s infinite;
+  #simulate .signal.in {
+    stroke-dasharray: .22 1.3;
+    animation:
+      signal-in-flow var(--cycle) linear infinite both,
+      signal-in-fade var(--cycle) ease-in-out infinite both;
     animation-play-state: paused;
   }
-  #simulate.routing path { animation-play-state: running; }
-  #simulate path:nth-child(n+4) { animation-delay: .45s; }
-  #simulate path:last-child { animation-delay: .88s; }
-  /* Each pulse travels for .52s, then waits for the next request. */
-  @keyframes signal {
-    from { stroke-dashoffset: .14; opacity: 0; }
-    5.417% { stroke-dashoffset: -.145; opacity: 1; }
-    16.25% { stroke-dashoffset: -.715; opacity: 1; }
-    21.667%, to { stroke-dashoffset: -1; opacity: 0; }
+  #simulate .signal.mid {
+    stroke-dasharray: .26 1.3;
+    animation:
+      signal-mid-flow var(--cycle) linear .56s infinite both,
+      signal-mid-fade var(--cycle) ease-in-out .56s infinite both;
+    animation-play-state: paused;
+  }
+  #simulate .signal.out {
+    stroke-dasharray: .24 1.3;
+    animation:
+      signal-out-flow var(--cycle) linear 1.74s infinite both,
+      signal-out-fade var(--cycle) ease-in-out 1.74s infinite both;
+    animation-play-state: paused;
+  }
+  #simulate .star-halo {
+    animation: star-halo var(--cycle) ease-in-out infinite both;
+    animation-play-state: paused;
+  }
+  #simulate .star-bloom {
+    animation: star-bloom var(--cycle) ease-in-out infinite both;
+    animation-play-state: paused;
+  }
+  #simulate .star-core {
+    animation: star-core var(--cycle) ease-in-out infinite both;
+    animation-play-state: paused;
+  }
+  #simulate.routing .signal,
+  #simulate.routing .star-halo,
+  #simulate.routing .star-bloom,
+  #simulate.routing .star-core { animation-play-state: running; }
+  /* Continuous single-curve travel keeps each pulse smooth without mid-path easing hitches. */
+  @keyframes signal-in-flow {
+    0% { stroke-dashoffset: .24; animation-timing-function: cubic-bezier(.32, 0, .68, 1); }
+    24%, 100% { stroke-dashoffset: -1.02; }
+  }
+  @keyframes signal-in-fade {
+    0% { opacity: 0; }
+    3.5% { opacity: 1; }
+    19.5% { opacity: 1; }
+    24%, 100% { opacity: 0; }
+  }
+  @keyframes signal-mid-flow {
+    0% { stroke-dashoffset: .28; animation-timing-function: cubic-bezier(.3, 0, .65, 1); }
+    20%, 100% { stroke-dashoffset: -1.02; }
+  }
+  @keyframes signal-mid-fade {
+    0% { opacity: 0; }
+    3% { opacity: 1; }
+    16% { opacity: 1; }
+    20%, 100% { opacity: 0; }
+  }
+  @keyframes signal-out-flow {
+    0% { stroke-dashoffset: .26; animation-timing-function: cubic-bezier(.22, .1, .58, 1); }
+    23%, 100% { stroke-dashoffset: -1.02; }
+  }
+  @keyframes signal-out-fade {
+    0% { opacity: 0; }
+    3% { opacity: 1; }
+    18.5% { opacity: 1; }
+    23%, 100% { opacity: 0; }
+  }
+  /* Star catches the incoming pulses, blooms briefly while "thinking", then releases outward. */
+  @keyframes star-core {
+    0%, 31.5% { opacity: 0; transform: scale(.96); }
+    38% { opacity: .94; transform: scale(1.02); }
+    46.5% { opacity: .82; transform: scale(.99); }
+    55.5% { opacity: 1; transform: scale(1.05); }
+    67%, 100% { opacity: 0; transform: scale(1); }
+  }
+  @keyframes star-bloom {
+    0%, 31.5% { opacity: 0; transform: scale(.75); }
+    38.5% { opacity: .82; transform: scale(1.08); }
+    46.5% { opacity: .62; transform: scale(.98); }
+    55.5% { opacity: 1; transform: scale(1.28); }
+    69%, 100% { opacity: 0; transform: scale(1.42); }
+  }
+  @keyframes star-halo {
+    0%, 31.5% { opacity: 0; transform: scale(.55); }
+    38.5% { opacity: .78; transform: scale(1.02); }
+    46.5% { opacity: .58; transform: scale(.93); }
+    55.5% { opacity: 1; transform: scale(1.24); }
+    69%, 100% { opacity: 0; transform: scale(1.38); }
   }
 }
