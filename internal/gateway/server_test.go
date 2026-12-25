@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/jeelo-byte/tamumux/internal/api"
 	"github.com/jeelo-byte/tamumux/internal/config"
 	"github.com/jeelo-byte/tamumux/internal/mocktamu"
+	"github.com/jeelo-byte/tamumux/internal/store"
 )
 
 func TestListenCollision(t *testing.T) {
@@ -353,9 +355,16 @@ func TestExperimentalMultiAccountPoolDiscoveryAndFailover(t *testing.T) {
 		if _, stale := f.CachedModels(); !stale {
 			t.Fatal("toggling ExperimentalMultiAccountPool on did not invalidate model cache")
 		}
+		models, err := f.RefreshModels(t.Context())
+		if err != nil || !slices.ContainsFunc(models, func(m api.ModelInfo) bool { return m.ID == "owner2-special" }) {
+			t.Fatalf("pooled control-plane refresh should discover models across owners: %v %v", models, err)
+		}
 		w = f.do("GET", "/v1/models", "")
-		if w.Code != 200 || !strings.Contains(w.Body.String(), "owner2-special") || !strings.Contains(w.Body.String(), "mock-commercial") {
-			t.Fatalf("enabled pooling should discover models across owners: %d %s", w.Code, w.Body.String())
+		if w.Code != 200 || strings.Contains(w.Body.String(), "owner2-special") {
+			t.Fatalf("default local key should see only its group's models: %d %s", w.Code, w.Body.String())
+		}
+		if _, err := f.RefreshModels(t.Context()); err != nil {
+			t.Fatal(err)
 		}
 
 		// Toggling pooling off immediately invalidates cache and hides owner2's models again.
@@ -369,14 +378,14 @@ func TestExperimentalMultiAccountPoolDiscoveryAndFailover(t *testing.T) {
 		}
 	})
 
-	t.Run("swaps to second owner bucket on daily_quota_exhausted without fallback consent", func(t *testing.T) {
+	t.Run("swaps to second bucket in the same group on daily_quota_exhausted without fallback consent", func(t *testing.T) {
 		const keyD = "upstream-private-D"
 		f := setup(t, mocktamu.Options{KeyFaults: map[string]string{keyA: "quota-commercial"}})
 		f.policy.ExperimentalMultiAccountPool = true
 		f.policy.FallbackConsent = false
 		f.policy.MaxAttempts = 1 // verify pooling allows failover even when MaxAttempts is small
-		f.buckets["commercial2"] = api.BudgetBucket{ID: "commercial2", OwnerID: "owner2", BucketKey: api.BucketCommercialCloud, ResetTimezone: "America/Chicago"}
-		f.accounts = append(f.accounts, api.Account{ID: "commercial2", OwnerID: "owner2", BudgetBucketID: "commercial2", Enabled: true, ProviderType: api.ProviderMock, BaseURL: f.mock.URL(), UpstreamPrefix: "/openai", SupportsResponses: true, SupportsStreaming: true, SupportsTools: true})
+		f.buckets["commercial2"] = api.BudgetBucket{ID: "commercial2", OwnerID: store.DefaultOwnerID, BucketKey: api.BucketCommercialCloud, ResetTimezone: "America/Chicago"}
+		f.accounts = append(f.accounts, api.Account{ID: "commercial2", OwnerID: store.DefaultOwnerID, BudgetBucketID: "commercial2", Enabled: true, ProviderType: api.ProviderMock, BaseURL: f.mock.URL(), UpstreamPrefix: "/openai", SupportsResponses: true, SupportsStreaming: true, SupportsTools: true})
 		f.creds = append(f.creds, api.Credential{ID: "d", Alias: "alias-d", AccountID: "commercial2", VaultRef: "cred_d", Enabled: true, State: api.CredStateActive, HasSecret: true})
 		_ = f.v.Set("cred_d", keyD)
 
@@ -388,20 +397,20 @@ func TestExperimentalMultiAccountPoolDiscoveryAndFailover(t *testing.T) {
 			t.Fatalf("expected primary commercial bucket marked exhausted, got %+v", f.exhausted)
 		}
 		if _, _, alias := f.LastRoute(); alias != "alias-d" {
-			t.Fatalf("expected request served by second owner's alias-d, got %q", alias)
+			t.Fatalf("expected request served by second account's alias-d, got %q", alias)
 		}
 		if f.mock.Count() != 2 {
 			t.Fatalf("expected 2 upstream attempts (quota fail + pooled retry), got %d", f.mock.Count())
 		}
 	})
 
-	t.Run("swaps to second owner bucket on 429 rate_limited", func(t *testing.T) {
+	t.Run("swaps to second bucket in the same group on 429 rate_limited", func(t *testing.T) {
 		const keyD = "upstream-private-D"
 		f := setup(t, mocktamu.Options{RetryAfter: 10 * time.Second, KeyFaults: map[string]string{keyA: "rate"}})
 		f.policy.ExperimentalMultiAccountPool = true
 		f.policy.FallbackConsent = false
-		f.buckets["commercial2"] = api.BudgetBucket{ID: "commercial2", OwnerID: "owner2", BucketKey: api.BucketCommercialCloud, ResetTimezone: "America/Chicago"}
-		f.accounts = append(f.accounts, api.Account{ID: "commercial2", OwnerID: "owner2", BudgetBucketID: "commercial2", Enabled: true, ProviderType: api.ProviderMock, BaseURL: f.mock.URL(), UpstreamPrefix: "/openai", SupportsResponses: true, SupportsStreaming: true, SupportsTools: true})
+		f.buckets["commercial2"] = api.BudgetBucket{ID: "commercial2", OwnerID: store.DefaultOwnerID, BucketKey: api.BucketCommercialCloud, ResetTimezone: "America/Chicago"}
+		f.accounts = append(f.accounts, api.Account{ID: "commercial2", OwnerID: store.DefaultOwnerID, BudgetBucketID: "commercial2", Enabled: true, ProviderType: api.ProviderMock, BaseURL: f.mock.URL(), UpstreamPrefix: "/openai", SupportsResponses: true, SupportsStreaming: true, SupportsTools: true})
 		f.creds = append(f.creds, api.Credential{ID: "d", Alias: "alias-d", AccountID: "commercial2", VaultRef: "cred_d", Enabled: true, State: api.CredStateActive, HasSecret: true})
 		_ = f.v.Set("cred_d", keyD)
 
@@ -413,7 +422,7 @@ func TestExperimentalMultiAccountPoolDiscoveryAndFailover(t *testing.T) {
 			t.Fatalf("expected primary credential marked rate-limit cooldown, got %+v", f.cooldown)
 		}
 		if _, _, alias := f.LastRoute(); alias != "alias-d" {
-			t.Fatalf("expected request served by second owner's alias-d, got %q", alias)
+			t.Fatalf("expected request served by second account's alias-d, got %q", alias)
 		}
 		if f.mock.Count() != 2 {
 			t.Fatalf("expected 2 upstream attempts (429 + pooled retry), got %d", f.mock.Count())

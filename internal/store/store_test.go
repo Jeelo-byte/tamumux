@@ -63,7 +63,7 @@ func settle(t *testing.T, s *Store, id string, at time.Time, cost *int64, status
 
 func TestOpenSeedsDefaultsOnceWithPragmas(t *testing.T) {
 	s, path := openTest(t)
-	for pragma, want := range map[string]string{"journal_mode": "wal", "busy_timeout": "5000", "foreign_keys": "1"} {
+	for pragma, want := range map[string]string{"journal_mode": "wal", "busy_timeout": "5000", "foreign_keys": "1", "user_version": "4"} {
 		var got string
 		must(t, s.db.QueryRow("PRAGMA "+pragma).Scan(&got))
 		if got != want {
@@ -72,8 +72,8 @@ func TestOpenSeedsDefaultsOnceWithPragmas(t *testing.T) {
 	}
 	owner, err := s.GetOwner(DefaultOwnerID)
 	must(t, err)
-	if owner.Kind != api.OwnerIndividual {
-		t.Fatalf("owner kind %s", owner.Kind)
+	if owner.Kind != api.OwnerIndividual || owner.Name != "Default" || owner.LocalKeyVaultRef != "local_bearer_key" || owner.ActiveCredentialID != "" {
+		t.Fatalf("default owner: %+v", owner)
 	}
 	want := map[string]int64{DefaultCommercialBucketID: 20_000_000, DefaultHostedBucketID: 100_000_000, DefaultUnknownBucketID: 0}
 	buckets, err := s.ListBuckets()
@@ -180,9 +180,7 @@ func TestStoreEnforcesOwnerIsolation(t *testing.T) {
 		t.Errorf("account joined another owner's bucket: %v", err)
 	}
 	_, err = s.UpsertBucket(api.BudgetBucket{OwnerID: DefaultOwnerID, BucketKey: api.BucketCommercialCloud})
-	if !errors.Is(err, ErrIsolation) {
-		t.Errorf("individual got a second commercial allowance: %v", err)
-	}
+	must(t, err)
 	b, err := s.GetBucket(DefaultCommercialBucketID)
 	must(t, err)
 	b.OwnerID = other.ID
@@ -197,9 +195,8 @@ func TestStoreEnforcesOwnerIsolation(t *testing.T) {
 		must(t, err)
 	}
 	pool.Kind = api.OwnerIndividual
-	if _, err = s.UpsertOwner(pool); !errors.Is(err, ErrIsolation) {
-		t.Errorf("pool with several allowances became an individual: %v", err)
-	}
+	_, err = s.UpsertOwner(pool)
+	must(t, err)
 }
 
 func TestPriceVersions(t *testing.T) {
@@ -744,9 +741,9 @@ func TestAccountProviderMatchesBucket(t *testing.T) {
 	}
 }
 
-func TestIndividualTAMUBucketsAreCanonicalAndUnique(t *testing.T) {
+func TestIndividualTAMUBucketsRequireCanonicalCategories(t *testing.T) {
 	s, _ := openTest(t)
-	for _, key := range []api.BucketKey{"", api.BucketUnknown, api.BucketCommercialCloud, api.BucketTAMUSHosted, api.BucketCustom, "commercial_cloud_2"} {
+	for _, key := range []api.BucketKey{"", api.BucketUnknown, api.BucketCustom, "commercial_cloud_2"} {
 		if _, err := s.UpsertBucket(api.BudgetBucket{OwnerID: DefaultOwnerID, BucketKey: key}); !errors.Is(err, ErrIsolation) {
 			t.Errorf("extra TAMU bucket %q: %v", key, err)
 		}
@@ -815,9 +812,8 @@ func TestFutureSnapshotsCannotHideSpend(t *testing.T) {
 func TestExperimentalPoolingRelaxesIndividualTAMUBuckets(t *testing.T) {
 	s, _ := openTest(t)
 
-	// Disabled by default: individual cannot add a second commercial or custom TAMU bucket.
-	if _, err := s.UpsertBucket(api.BudgetBucket{OwnerID: DefaultOwnerID, ProviderType: api.ProviderTAMU, BucketKey: api.BucketCommercialCloud, Name: "Second TAMU"}); !errors.Is(err, ErrIsolation) {
-		t.Fatalf("expected ErrIsolation with pooling disabled, got %v", err)
+	if _, err := s.UpsertBucket(api.BudgetBucket{OwnerID: DefaultOwnerID, BucketKey: api.BucketCustom}); !errors.Is(err, ErrIsolation) {
+		t.Fatalf("expected custom TAMU bucket rejection with pooling disabled, got %v", err)
 	}
 
 	// Enable experimental multi-account pooling.
@@ -835,13 +831,11 @@ func TestExperimentalPoolingRelaxesIndividualTAMUBuckets(t *testing.T) {
 	_, err = s.UpsertBucket(api.BudgetBucket{OwnerID: DefaultOwnerID, ProviderType: api.ProviderTAMU, BucketKey: api.BucketCustom, Name: "Custom TAMU"})
 	must(t, err)
 
-	// Converting an org_pool with duplicate TAMU buckets to individual is allowed when pooling is enabled.
+	// Converting an org_pool with custom TAMU buckets to individual is allowed when pooling is enabled.
 	pool, err := s.UpsertOwner(api.Owner{ID: "pool2", Name: "Pool 2", Kind: api.OwnerOrgPool})
 	must(t, err)
-	for i := 0; i < 2; i++ {
-		_, err = s.UpsertBucket(api.BudgetBucket{OwnerID: pool.ID, ProviderType: api.ProviderTAMU, BucketKey: api.BucketCommercialCloud})
-		must(t, err)
-	}
+	_, err = s.UpsertBucket(api.BudgetBucket{OwnerID: pool.ID, BucketKey: api.BucketCustom})
+	must(t, err)
 	pool.Kind = api.OwnerIndividual
 	_, err = s.UpsertOwner(pool)
 	must(t, err)
@@ -859,11 +853,11 @@ func TestExperimentalPoolingRelaxesIndividualTAMUBuckets(t *testing.T) {
 		t.Fatalf("provider mismatch on bucket in use allowed under pooling: %v", err)
 	}
 
-	// Disabling pooling restores the individual TAMU bucket uniqueness guard.
+	// Disabling pooling restores the custom TAMU bucket guard.
 	p.ExperimentalMultiAccountPool = false
 	_, err = s.UpsertRoutingPolicy(p)
 	must(t, err)
-	if _, err := s.UpsertBucket(api.BudgetBucket{OwnerID: DefaultOwnerID, ProviderType: api.ProviderTAMU, BucketKey: api.BucketCommercialCloud, Name: "Third TAMU"}); !errors.Is(err, ErrIsolation) {
+	if _, err := s.UpsertBucket(api.BudgetBucket{OwnerID: DefaultOwnerID, ProviderType: api.ProviderTAMU, BucketKey: api.BucketCustom, Name: "Another custom TAMU"}); !errors.Is(err, ErrIsolation) {
 		t.Fatalf("expected ErrIsolation after disabling pooling, got %v", err)
 	}
 }
@@ -1000,7 +994,7 @@ func TestMigrateV1ToV2PreservesAttempts(t *testing.T) {
 	must(t, err)
 	must(t, raw.Close())
 
-	// Opening with current Store must migrate cleanly to v2 and preserve row a1.
+	// Opening with the current Store migrates through v4 and preserves row a1.
 	s, err := Open(dbPath)
 	must(t, err)
 	defer s.Close()
@@ -1033,5 +1027,259 @@ func TestMigrateV1ToV2PreservesAttempts(t *testing.T) {
 	must(t, err)
 	if eff == nil || eff.ID != saved.ID || eff.LongContextThresholdTokens == nil || *eff.LongContextThresholdTokens != 272_000 || eff.LongInputMicroUSDPerMTok == nil || *eff.LongInputMicroUSDPerMTok != 5_000_000 {
 		t.Fatalf("long-context columns did not round-trip: %+v", eff)
+	}
+}
+
+func TestMigrateV3ToV4MergesSplitTAMUAccounts(t *testing.T) {
+	s, path := openTest(t)
+	commercial := addAccount(t, s, "commercial")
+	commercial.Name = "TAMU Commercial"
+	_, err := s.UpsertAccount(commercial)
+	must(t, err)
+	hostedBucket, err := s.UpsertBucket(api.BudgetBucket{
+		OwnerID: DefaultOwnerID, BucketKey: api.BucketTAMUSHosted, Name: "Legacy hosted allowance", DailyLimitMicroUSD: 100_000_000,
+	})
+	must(t, err)
+	hosted := commercial
+	hosted.ID, hosted.Name, hosted.BudgetBucketID = "hosted", "TAMU Hosted", hostedBucket.ID
+	_, err = s.UpsertAccount(hosted)
+	must(t, err)
+	for _, c := range []api.Credential{
+		{ID: "keep", AccountID: commercial.ID, Alias: "Jeelo", VaultRef: "commercial_ref", Enabled: true, Priority: 1},
+		{ID: "duplicate", AccountID: hosted.ID, Alias: "Jeelo", VaultRef: "hosted_ref", Enabled: true},
+		{ID: "second", AccountID: commercial.ID, Alias: "Second", Enabled: true, Priority: 2},
+	} {
+		_, err := s.UpsertCredential(c)
+		must(t, err)
+	}
+	_, err = s.UpsertOwner(api.Owner{ID: "other", Name: "Other"})
+	must(t, err)
+	p, err := s.GetRoutingPolicy()
+	must(t, err)
+	p.FallbackAccountID = hosted.ID
+	_, err = s.UpsertRoutingPolicy(p)
+	must(t, err)
+
+	at := time.Now().UTC().Add(-time.Minute)
+	snapshot, err := s.RecordSnapshot(api.BalanceSnapshot{
+		BucketID: hostedBucket.ID, ReportedRemainingMicroUSD: 80_000_000, CapturedAt: at,
+	})
+	must(t, err)
+	must(t, s.FinalizeAttempt(api.AttemptRecord{
+		ID: "legacy-attempt", AccountID: hosted.ID, CredentialID: "duplicate",
+		BucketID: hostedBucket.ID, BucketKey: api.BucketTAMUSHosted,
+		Status: api.AttemptCompleted, StartedAt: at, FinishedAt: &at, CostMicroUSD: ptr(int64(15)),
+	}))
+	for _, statement := range []string{
+		`ALTER TABLE owners DROP COLUMN local_key_vault_ref`,
+		`ALTER TABLE owners DROP COLUMN active_credential_id`,
+		`ALTER TABLE credentials DROP COLUMN commercial_bucket_id`,
+		`ALTER TABLE credentials DROP COLUMN hosted_bucket_id`,
+		`PRAGMA user_version=3`,
+	} {
+		_, err := s.db.Exec(statement)
+		must(t, err)
+	}
+	must(t, s.Close())
+
+	migrated, err := Open(path)
+	must(t, err)
+	defer migrated.Close()
+	var version int
+	must(t, migrated.db.QueryRow(`PRAGMA user_version`).Scan(&version))
+	if version != 4 {
+		t.Fatalf("schema version = %d", version)
+	}
+	c, err := migrated.GetCredential("keep")
+	must(t, err)
+	if c.AccountID != commercial.ID || c.VaultRef != "commercial_ref" || c.CommercialBucketID != DefaultCommercialBucketID || c.HostedBucketID != hostedBucket.ID {
+		t.Fatalf("kept credential: %+v", c)
+	}
+	second, err := migrated.GetCredential("second")
+	must(t, err)
+	if second.CommercialBucketID == "" || second.HostedBucketID == "" ||
+		second.CommercialBucketID == c.CommercialBucketID || second.HostedBucketID == c.HostedBucketID {
+		t.Fatalf("second key did not get independent buckets: %+v", second)
+	}
+	if _, err := migrated.GetCredential("duplicate"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("duplicate credential lookup: %v", err)
+	}
+	if _, err := migrated.GetAccount(hosted.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("empty hosted account lookup: %v", err)
+	}
+	p, err = migrated.GetRoutingPolicy()
+	must(t, err)
+	if p.FallbackAccountID != commercial.ID {
+		t.Fatalf("fallback account = %q", p.FallbackAccountID)
+	}
+	owner, err := migrated.GetOwner(DefaultOwnerID)
+	must(t, err)
+	if owner.ActiveCredentialID != c.ID || owner.LocalKeyVaultRef != "local_bearer_key" {
+		t.Fatalf("migrated default group: %+v", owner)
+	}
+	other, err := migrated.GetOwner("other")
+	must(t, err)
+	if other.LocalKeyVaultRef != "local_key_group_other" || other.ActiveCredentialID != "" {
+		t.Fatalf("migrated other group: %+v", other)
+	}
+	attempt, err := migrated.GetAttempt("legacy-attempt")
+	must(t, err)
+	if attempt.CredentialID != "duplicate" || attempt.AccountID != hosted.ID || attempt.BucketID != hostedBucket.ID {
+		t.Fatalf("historical attempt changed: %+v", attempt)
+	}
+	snapshots, err := migrated.ListSnapshots(hostedBucket.ID)
+	must(t, err)
+	if len(snapshots) != 1 || snapshots[0].ID != snapshot.ID {
+		t.Fatalf("historical snapshots changed: %+v", snapshots)
+	}
+}
+
+func TestEnsureCredentialBucketsKeepsIndependentLedgers(t *testing.T) {
+	s, _ := openTest(t)
+	a := addAccount(t, s, "tamu")
+	claimed := make(map[string]bool)
+	at := instant(t, "2025-12-22T14:00:00-06:00")
+	for _, id := range []string{"first", "second", "third"} {
+		c, err := s.UpsertCredential(api.Credential{ID: id, AccountID: a.ID, Alias: id, Enabled: true})
+		must(t, err)
+		commercial, hosted, err := s.EnsureCredentialBuckets(c.ID)
+		must(t, err)
+		for _, b := range []api.BudgetBucket{commercial, hosted} {
+			if claimed[b.ID] || b.OwnerID != a.OwnerID || b.ResetTimezone != "America/Chicago" || b.WarnThresholdPct != 80 {
+				t.Fatalf("unexpected per-key bucket: %+v", b)
+			}
+			claimed[b.ID] = true
+			spend, _, err := s.SumWindowSpend(b.ID, at.Add(-time.Minute), at.Add(time.Minute))
+			must(t, err)
+			if spend != 0 {
+				t.Fatalf("new bucket %s picked up another key's spend: %d", b.ID, spend)
+			}
+			must(t, s.FinalizeAttempt(api.AttemptRecord{
+				ID: b.ID + "-usage", AccountID: a.ID, CredentialID: c.ID,
+				BucketID: b.ID, BucketKey: b.BucketKey, Status: api.AttemptCompleted,
+				StartedAt: at, FinishedAt: &at, CostMicroUSD: ptr(int64(30)),
+			}))
+			spend, _, err = s.SumWindowSpend(b.ID, at.Add(-time.Minute), at.Add(time.Minute))
+			must(t, err)
+			if spend != 30 {
+				t.Fatalf("bucket %s spend = %d", b.ID, spend)
+			}
+			status, err := s.BucketStatus(b, 0, 0, at.Add(time.Minute))
+			must(t, err)
+			if status.LocalSpendWindowMicroUSD != 30 {
+				t.Fatalf("unexpected bucket status: %+v", status)
+			}
+			usage, err := s.QueryUsage(api.UsageQuery{BucketID: b.ID, OwnerID: a.OwnerID}, at)
+			must(t, err)
+			if usage.KnownCostMicroUSD != 30 || usage.TotalAttempts != 1 {
+				t.Fatalf("unexpected usage for %s: %+v", b.ID, usage)
+			}
+		}
+		if commercial.BucketKey != api.BucketCommercialCloud || commercial.DailyLimitMicroUSD != 20_000_000 ||
+			hosted.BucketKey != api.BucketTAMUSHosted || hosted.DailyLimitMicroUSD != 100_000_000 {
+			t.Fatalf("unexpected allowances: %+v / %+v", commercial, hosted)
+		}
+		c, err = s.UpsertCredential(c) // Caller omitted both IDs.
+		must(t, err)
+		if c.CommercialBucketID != commercial.ID || c.HostedBucketID != hosted.ID {
+			t.Fatalf("upsert lost bucket links: %+v", c)
+		}
+		retryCommercial, retryHosted, err := s.EnsureCredentialBuckets(c.ID)
+		must(t, err)
+		if retryCommercial.ID != commercial.ID || retryHosted.ID != hosted.ID {
+			t.Fatalf("retry changed buckets: %+v / %+v", retryCommercial, retryHosted)
+		}
+	}
+	if _, err := s.UpsertCredential(api.Credential{AccountID: a.ID, Alias: "Duplicate", CommercialBucketID: DefaultCommercialBucketID}); !errors.Is(err, ErrIsolation) {
+		t.Fatalf("shared credential bucket: %v", err)
+	}
+	owner, err := s.GetOwner(a.OwnerID)
+	must(t, err)
+	if owner.ActiveCredentialID != "first" {
+		t.Fatalf("active key = %q", owner.ActiveCredentialID)
+	}
+}
+
+func TestGroupActiveCredentialAndDeletion(t *testing.T) {
+	s, _ := openTest(t)
+	owner, err := s.UpsertOwner(api.Owner{ID: "group", Name: "Group", LocalKeyVaultRef: "custom_group_ref"})
+	must(t, err)
+	baseBucket, err := s.UpsertBucket(DefaultTAMUBuckets(owner.ID)[0])
+	must(t, err)
+	a, err := s.UpsertAccount(api.Account{OwnerID: owner.ID, BudgetBucketID: baseBucket.ID, Name: "Group account"})
+	must(t, err)
+	for _, c := range []api.Credential{
+		{ID: "selected", AccountID: a.ID, Alias: "Selected", Enabled: true, Priority: 3},
+		{ID: "next", AccountID: a.ID, Alias: "Next", Enabled: true, Priority: 2},
+		{ID: "disabled", AccountID: a.ID, Alias: "Disabled", Priority: 1},
+	} {
+		_, err := s.UpsertCredential(c)
+		must(t, err)
+	}
+	if err := s.SetOwnerActiveCredential(DefaultOwnerID, "selected"); !errors.Is(err, ErrIsolation) {
+		t.Fatalf("cross-owner key selection: %v", err)
+	}
+	if err := s.SetOwnerActiveCredential(owner.ID, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing credential selection: %v", err)
+	}
+	if err := s.SetOwnerActiveCredential("missing", ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing owner selection: %v", err)
+	}
+	must(t, s.SetOwnerActiveCredential(owner.ID, "selected"))
+	owner, err = s.UpsertOwner(api.Owner{ID: owner.ID, Name: "Renamed"})
+	must(t, err)
+	if owner.ActiveCredentialID != "selected" || owner.LocalKeyVaultRef != "custom_group_ref" {
+		t.Fatalf("upsert lost group metadata: %+v", owner)
+	}
+	must(t, s.DeleteCredential("selected"))
+	owner, err = s.GetOwner(owner.ID)
+	must(t, err)
+	if owner.ActiveCredentialID != "next" {
+		t.Fatalf("active key after deletion = %q", owner.ActiveCredentialID)
+	}
+	must(t, s.DeleteCredential("next"))
+	owner, err = s.GetOwner(owner.ID)
+	must(t, err)
+	if owner.ActiveCredentialID != "" {
+		t.Fatalf("disabled key promoted: %q", owner.ActiveCredentialID)
+	}
+	must(t, s.SetOwnerActiveCredential(owner.ID, "disabled"))
+	must(t, s.SetOwnerActiveCredential(owner.ID, ""))
+	owner, err = s.GetOwner(owner.ID)
+	must(t, err)
+	if owner.ActiveCredentialID != "" {
+		t.Fatalf("active selection was not cleared: %+v", owner)
+	}
+
+	_, hosted, err := s.EnsureCredentialBuckets("disabled")
+	must(t, err)
+	_, err = s.RecordSnapshot(api.BalanceSnapshot{BucketID: hosted.ID, ReportedRemainingMicroUSD: 42})
+	must(t, err)
+	must(t, s.CreateRequest(api.RequestRecord{ID: "request", OwnerID: owner.ID}))
+	must(t, s.FinalizeAttempt(api.AttemptRecord{ID: "attempt", RequestID: "request", AccountID: a.ID, CredentialID: "disabled", BucketID: hosted.ID}))
+	must(t, s.AppendAudit(api.AuditEvent{Category: "group", MessageRedacted: "saved"}))
+	p, err := s.GetRoutingPolicy()
+	must(t, err)
+	p.ActiveOwnerID, p.FallbackAccountID = owner.ID, a.ID
+	_, err = s.UpsertRoutingPolicy(p)
+	must(t, err)
+	if err := s.DeleteOwner(DefaultOwnerID); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("default owner deletion: %v", err)
+	}
+	must(t, s.DeleteOwner(owner.ID))
+	if err := s.DeleteOwner(owner.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("repeated owner deletion: %v", err)
+	}
+	p, err = s.GetRoutingPolicy()
+	must(t, err)
+	if p.ActiveOwnerID != DefaultOwnerID || p.FallbackAccountID != "" {
+		t.Fatalf("routing policy after deletion: %+v", p)
+	}
+	for table, count := range map[string]int{"owners": 1, "buckets": 3, "accounts": 0, "credentials": 0, "snapshots": 0, "requests": 1, "attempts": 1, "audit_events": 1} {
+		var got int
+		must(t, s.db.QueryRow(`SELECT COUNT(*) FROM `+table).Scan(&got))
+		if got != count {
+			t.Errorf("%s has %d rows, want %d", table, got, count)
+		}
 	}
 }

@@ -2,8 +2,8 @@ import { useEffect, useState } from "react";
 import type { Bridge } from "../lib/bridge";
 import { copyToClipboard, toError } from "../lib/bridge";
 import { anthropicURL, formatDateTime, matchesQuery } from "../lib/format";
-import type { IntegrationStatus, ModelInfo, ServiceStatus } from "../lib/types";
-import { Badge, Empty, Modal } from "../ui";
+import type { IntegrationStatus, ModelInfo, PoolGroupSummary, ServiceStatus } from "../lib/types";
+import { Badge, ConfirmDialog, Empty, Modal } from "../ui";
 
 export function ConnectionsView({
   onCopyKey,
@@ -11,6 +11,7 @@ export function ConnectionsView({
   integrations,
   models,
   status,
+  groups: poolGroups,
   query,
   onToast,
   onRefresh,
@@ -20,6 +21,7 @@ export function ConnectionsView({
   integrations: IntegrationStatus[];
   models: ModelInfo[];
   status: ServiceStatus | null;
+  groups?: PoolGroupSummary[];
   query: string;
   onToast: (level: string, message: string) => void;
   onRefresh: () => Promise<void>;
@@ -29,6 +31,10 @@ export function ConnectionsView({
   const [openCodeModelChoice, setOpenCodeModelChoice] = useState("__all__");
   const [syncLocalKey, setSyncLocalKey] = useState(true);
   const [continueModel, setContinueModel] = useState("");
+  const availableGroups = poolGroups?.length ? poolGroups : status?.groups?.length ? status.groups : [];
+  const [selectedGroupId, setSelectedGroupId] = useState(availableGroups[0]?.owner.id ?? "");
+  const [copyGroupConfirm, setCopyGroupConfirm] = useState<PoolGroupSummary | null>(null);
+  const selectedGroup = availableGroups.find((g) => g.owner.id === selectedGroupId) ?? availableGroups[0];
 
   const chatModels = models.filter((m) => m.supports_chat);
   useEffect(() => {
@@ -92,6 +98,35 @@ export function ConnectionsView({
         TamuMux binds only to 127.0.0.1. Clients that send custom-endpoint traffic from cloud servers cannot reach this gateway.
         TamuMux never opens public tunnels.
       </p>
+
+      {availableGroups.length > 1 ? (
+        <div className="card row" data-testid="connections-group-picker">
+          <label className="inline" style={{ gap: 8 }}>
+            <span>Group local key:</span>
+            <select
+              aria-label="Group local key"
+              value={selectedGroup?.owner.id ?? ""}
+              onChange={(e) => setSelectedGroupId(e.target.value)}
+            >
+              {availableGroups.map((g) => (
+                <option key={g.owner.id} value={g.owner.id}>
+                  {g.owner.name} ({g.local_key_masked || "local key"})
+                </option>
+              ))}
+            </select>
+          </label>
+          <span className="spacer" />
+          <button
+            type="button"
+            onClick={() => {
+              if (selectedGroup) setCopyGroupConfirm(selectedGroup);
+              else onCopyKey();
+            }}
+          >
+            Copy Group Key
+          </button>
+        </div>
+      ) : null}
 
       {groups.map(
         ({ name, clients }) =>
@@ -307,6 +342,26 @@ export function ConnectionsView({
               </div>
             </section>
           ),
+      )}
+      {copyGroupConfirm && (
+        <ConfirmDialog
+          title={`Copy local key for ${copyGroupConfirm.owner.name}?`}
+          confirmLabel="Copy key to clipboard"
+          onCancel={() => setCopyGroupConfirm(null)}
+          onConfirm={() => {
+            const target = copyGroupConfirm;
+            setCopyGroupConfirm(null);
+            void bridge
+              .GetGroupLocalKey(target.owner.id, true)
+              .then((res) => onToast("success", `Local key copied for ${target.owner.name} (${res.masked}).`))
+              .catch((e) => onToast("error", toError(e).message));
+          }}
+        >
+          <p>
+            Requests using this key route only to keys in <strong>{copyGroupConfirm.owner.name}</strong>. The full key goes to the OS clipboard
+            and is never shown here.
+          </p>
+        </ConfirmDialog>
       )}
       {preview && (
         <Modal title={preview.title} onClose={() => setPreview(null)}>

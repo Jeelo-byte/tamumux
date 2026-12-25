@@ -58,17 +58,25 @@ describe("TamuMux desktop parity", () => {
     const user = userEvent.setup();
     const { bridge } = mount();
     await ready();
-    for (const key of ["2", "5"]) {
-      await user.keyboard(key);
-      const button = screen.getAllByRole("button", { name: "Copy Local Key" })[0];
-      await user.click(button);
-      const dialog = screen.getByRole("dialog", { name: "Copy local key?" });
-      await user.tab({ shift: true });
-      expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
-      await user.keyboard("{Escape}");
-      expect(button).toHaveFocus();
-    }
-    expect(bridge.calls.some((call) => call.method === "GetLocalKey")).toBe(false);
+    await user.keyboard("2");
+    const acctBtn = screen.getAllByRole("button", { name: "Copy Local Key" })[0];
+    await user.click(acctBtn);
+    const acctDialog = screen.getByRole("dialog", { name: /Copy local key for Default\?/ });
+    await user.tab({ shift: true });
+    expect(within(acctDialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(acctBtn).toHaveFocus();
+
+    await user.keyboard("5");
+    const connBtn = screen.getAllByRole("button", { name: "Copy Local Key" })[0];
+    await user.click(connBtn);
+    const connDialog = screen.getByRole("dialog", { name: "Copy local key?" });
+    await user.tab({ shift: true });
+    expect(within(connDialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(connBtn).toHaveFocus();
+
+    expect(bridge.calls.some((call) => call.method === "GetLocalKey" || call.method === "GetGroupLocalKey")).toBe(false);
     expect(bridge.clipboard).toEqual([]);
   });
 
@@ -116,21 +124,29 @@ describe("TamuMux desktop parity", () => {
     await waitFor(() => expect(bridge.calls.filter((c) => c.method === "GetStatus").length).toBeGreaterThan(before));
   });
 
-  it("never reveals saved upstream secrets on Accounts & Keys", async () => {
+  it("never reveals saved upstream secrets on Accounts & Keys and renders single-row keys with status badges", async () => {
     const user = userEvent.setup();
-    mount();
+    const { bridge } = mount();
     await ready();
     await user.keyboard("2");
-    expect(await screen.findByText("TAMU Commercial")).toBeInTheDocument();
-    expect(screen.getByText(/never pools another person/i)).toBeInTheDocument();
-    expect(screen.getAllByText("active").length).toBeGreaterThan(0);
-    expect(screen.getByText("cooldown")).toBeInTheDocument();
-    expect(screen.getByText("invalid")).toBeInTheDocument();
-    expect(screen.getAllByText(/saved in OS vault/).length).toBeGreaterThan(0);
+    expect(await screen.findByTestId("group-owner-individual")).toBeInTheDocument();
+    expect(screen.getByTestId("group-owner-lab")).toBeInTheDocument();
+    expect(screen.getByText(/Single active key mode/i)).toBeInTheDocument();
+    expect(screen.getAllByText("Active").length).toBeGreaterThan(0);
+    expect(screen.getByText("Rate limited")).toBeInTheDocument();
+    expect(screen.getByText("Invalid")).toBeInTheDocument();
+    // Flip cred-lab from invalid to active to verify the Commercial limit reached badge renders cleanly.
+    const labKey = bridge.state.credentials.find((c) => c.id === "cred-lab")!;
+    labKey.state = "active";
+    act(() => bridge.emit({ type: "credential", summary: "updated lab key state" }));
+    expect(await screen.findByText("Limit reached")).toBeInTheDocument();
+    expect(screen.getByText("Commercial limit reached")).toBeInTheDocument();
     expect(document.body.textContent).not.toContain("fixture-secret");
     expect(screen.queryByDisplayValue(/fixture-secret/)).not.toBeInTheDocument();
 
-    await user.click(screen.getAllByRole("button", { name: "Replace" })[0]);
+    const replaceBtn = screen.getAllByRole("button", { name: "Replace secret" })[0];
+    expect(replaceBtn).toHaveAttribute("data-tooltip", "Replace secret");
+    await user.click(replaceBtn);
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText(/never shown again/i)).toBeInTheDocument();
     expect(within(dialog).getByLabelText("Secret")).toHaveAttribute("type", "password");
@@ -143,7 +159,10 @@ describe("TamuMux desktop parity", () => {
     await ready();
     await user.keyboard("2");
     await screen.findByText("primary");
-    await user.click(screen.getAllByRole("button", { name: "Remove" })[1]);
+    const row = screen.getByTestId("key-row-cred-primary");
+    const removeBtn = within(row).getByRole("button", { name: "Remove key locally" });
+    expect(removeBtn).toHaveAttribute("data-tooltip", "Remove key locally");
+    await user.click(removeBtn);
     const dialog = await screen.findByRole("dialog", { name: /Remove primary locally/i });
     expect(dialog).toHaveTextContent(/does not revoke the key at TAMU/i);
   });
@@ -311,7 +330,7 @@ describe("TamuMux desktop parity", () => {
     expect(results.violations.map((v) => v.id)).toEqual([]);
   });
 
-  it("supports Quick Add API Key preset flow without exposing secrets in DOM", async () => {
+  it("adds ONE API key to a group as a single row without exposing secrets in DOM", async () => {
     const user = userEvent.setup();
     const { bridge } = mount();
     await ready();
@@ -319,83 +338,56 @@ describe("TamuMux desktop parity", () => {
     await screen.findByRole("heading", { name: "Accounts & Keys" });
 
     await user.click(screen.getByRole("button", { name: "Add API Key" }));
-    const dialog = await screen.findByRole("dialog", { name: "Quick Add API Key" });
-    await user.selectOptions(within(dialog).getByLabelText("Account or new preset"), "__new_tamu_commercial__");
+    const dialog = await screen.findByRole("dialog", { name: "Add API Key" });
+    expect(within(dialog).getByLabelText("Group")).toHaveValue("owner-individual");
     await user.clear(within(dialog).getByLabelText("Key alias"));
     await user.type(within(dialog).getByLabelText("Key alias"), "quick-key");
     const secret = "sk-canary-quick-add-987654";
     await user.type(within(dialog).getByLabelText("API key"), secret);
     await user.click(within(dialog).getByRole("button", { name: "Save API Key" }));
 
-    await waitFor(() => expect(bridge.calls.some((c) => c.method === "UpsertAccount")).toBe(true));
-    await waitFor(() => expect(bridge.calls.some((c) => c.method === "UpsertCredential")).toBe(true));
-    await waitFor(() => expect(bridge.calls.some((c) => c.method === "TestCredential")).toBe(true));
-    expect(await screen.findByText("quick-key")).toBeInTheDocument();
+    await waitFor(() => expect(bridge.calls.some((c) => c.method === "AddGroupKey")).toBe(true));
+    expect(await screen.findAllByText("quick-key")).toHaveLength(1);
     expect(document.body.textContent).not.toContain(secret);
     expect(screen.getByTestId("local-gateway-key")).toBeInTheDocument();
     expect(JSON.stringify(bridge.calls)).not.toContain(secret);
   });
 
-  it("defaults Quick Add API Key to setting up both TAMU buckets with the same key and clarifies bucket model filtering", async () => {
+  it("creates a new group with its own isolated masked local key", async () => {
     const user = userEvent.setup();
-    const bridge = createMockBridge();
-    bridge.state.accounts = [];
-    bridge.state.credentials = [];
-    mount(bridge);
+    const { bridge } = mount();
     await ready();
     await user.keyboard("2");
     await screen.findByRole("heading", { name: "Accounts & Keys" });
 
-    expect(screen.getByText(/One TAMU API key grants access to both/i)).toBeInTheDocument();
-    expect(screen.getAllByText(/One TAMU API key covers both Commercial Cloud and TAMUS Hosted/i).length).toBe(2);
+    await user.click(screen.getByRole("button", { name: "New Group" }));
+    const dialog = await screen.findByRole("dialog", { name: "New Group / Pool" });
+    await user.type(within(dialog).getByLabelText("Group name"), "Research Lab");
+    await user.click(within(dialog).getByRole("button", { name: "Create group" }));
 
-    await user.click(screen.getByRole("button", { name: "Add API Key" }));
-    const dialog = await screen.findByRole("dialog", { name: "Quick Add API Key" });
-    expect(within(dialog).getByLabelText("Account or new preset")).toHaveValue("__new_tamu_both__");
-    expect(dialog).toHaveTextContent(/Commercial Cloud.*TAMUS Hosted/i);
-
-    const secret = "sk-canary-both-buckets-112233";
-    await user.type(within(dialog).getByLabelText("API key"), secret);
-    await user.click(within(dialog).getByRole("button", { name: "Save API Key" }));
-
-    await waitFor(() => expect(bridge.state.accounts).toHaveLength(2));
-    expect(bridge.state.accounts.map((a) => [a.name, a.budget_bucket_id])).toEqual([
-      ["TAMU Commercial", "bkt-commercial"],
-      ["TAMU Hosted", "bkt-hosted"],
-    ]);
-    await waitFor(() => expect(bridge.state.credentials).toHaveLength(2));
-    expect(bridge.state.credentials.every((c) => c.alias === "tamu-primary" && bridge.hasVaultSecret(c.id))).toBe(true);
-    expect(bridge.calls.filter((c) => c.method === "TestCredential")).toHaveLength(2);
-    expect(await screen.findAllByText(/discovered models in this budget/i)).toHaveLength(2);
-    expect(document.body.textContent).not.toContain(secret);
-    expect(JSON.stringify(bridge.calls)).not.toContain(secret);
+    await waitFor(() => expect(bridge.calls.some((c) => c.method === "SaveGroup")).toBe(true));
+    expect(await screen.findByRole("heading", { name: "Research Lab" })).toBeInTheDocument();
+    const newOwner = bridge.state.owners.find((o) => o.name === "Research Lab")!;
+    const card = screen.getByTestId(`group-${newOwner.id}`);
+    expect(card).toHaveTextContent(/tmx_local_••••••••/);
+    expect(within(card).getByRole("button", { name: "Copy Local Key" })).toBeInTheDocument();
   });
 
-  it("reuses an existing TAMU account when Quick Add sets up both buckets", async () => {
+  it("sets active key in single active key mode and hides star action when pooling is enabled", async () => {
     const user = userEvent.setup();
-    const bridge = createMockBridge();
-    bridge.state.accounts = bridge.state.accounts.filter((a) => a.id === "acct-commercial");
-    bridge.state.credentials = bridge.state.credentials.filter((c) => c.account_id === "acct-commercial");
-    mount(bridge);
+    const { bridge } = mount();
     await ready();
     await user.keyboard("2");
-    await screen.findByText("TAMU Commercial");
-    expect(screen.getByText(/One TAMU API key covers both Commercial Cloud and TAMUS Hosted/i)).toBeInTheDocument();
+    await screen.findByTestId("key-row-cred-hosted");
 
-    await user.click(screen.getByRole("button", { name: "Add API Key" }));
-    const dialog = await screen.findByRole("dialog", { name: "Quick Add API Key" });
-    expect(within(dialog).getByLabelText("Account or new preset")).toHaveValue("__new_tamu_both__");
-    expect(dialog).toHaveTextContent(/Reuses TAMU Commercial, creates TAMU Hosted/i);
-
-    const secret = "sk-canary-reuse-existing-445566";
-    await user.type(within(dialog).getByLabelText("API key"), secret);
-    await user.click(within(dialog).getByRole("button", { name: "Save API Key" }));
-
-    await waitFor(() => expect(bridge.state.accounts).toHaveLength(2));
-    expect(bridge.calls.filter((c) => c.method === "UpsertAccount")).toHaveLength(1);
-    expect(bridge.calls.filter((c) => c.method === "UpsertCredential")).toHaveLength(2);
-    expect(document.body.textContent).not.toContain(secret);
-    expect(JSON.stringify(bridge.calls)).not.toContain(secret);
+    const hostedRow = screen.getByTestId("key-row-cred-hosted");
+    const setActiveBtn = within(hostedRow).getByRole("button", { name: "Set active key" });
+    expect(setActiveBtn).toHaveAttribute("data-tooltip", "Set active key");
+    await user.click(setActiveBtn);
+    await waitFor(() =>
+      expect(bridge.calls.some((c) => c.method === "SetGroupActiveKey" && c.args[1] === "cred-hosted")).toBe(true),
+    );
+    expect((await within(hostedRow).findAllByText("Active")).length).toBeGreaterThan(0);
   });
 
   it("provides Quick Setup shortcuts on Overview", async () => {
@@ -454,44 +446,52 @@ describe("TamuMux desktop parity", () => {
     expect(results.violations.map((v) => v.id)).toEqual([]);
   });
 
-  it("shows live totals and health for every account, including paused accounts", async () => {
+  it("shows global pool breakdown and per-group cards on Overview", async () => {
     const { bridge } = mount();
     await ready();
-    expect(screen.getByText("184,320")).toBeInTheDocument();
+    expect(screen.getAllByText("184,320").length).toBeGreaterThan(0);
     expect(screen.getByText("184.3k tokens today")).toBeInTheDocument();
-    expect(screen.getByText("3 accounts · 4 keys")).toBeInTheDocument();
-    expect(screen.getByText("$5.60")).toBeInTheDocument();
-    for (const account of bridge.state.accounts) {
-      expect(screen.getByTestId("account-" + account.id)).toHaveTextContent(account.name);
-    }
-    const commercial = screen.getByTestId("account-acct-commercial");
-    expect(commercial).toHaveTextContent("1/2 healthy keys");
-    expect(commercial).toHaveTextContent("120,960");
-    expect(commercial).toHaveTextContent("$13.40 projected left");
-    expect(screen.getByTestId("account-acct-lab")).toHaveTextContent("Paused");
+    expect(screen.getByText("2 groups · 4 keys")).toBeInTheDocument();
+    expect(screen.getAllByText("$5.60").length).toBeGreaterThan(0);
+
+    const globalComm = screen.getByTestId("budget-commercial_cloud");
+    expect(globalComm).toHaveTextContent(/2 healthy/);
+    expect(globalComm).toHaveTextContent(/1 rate limited/);
+    expect(globalComm).toHaveTextContent(/4 total keys/);
+
+    const defaultCard = screen.getByTestId("group-card-owner-individual");
+    expect(defaultCard).toHaveTextContent("Default");
+    expect(defaultCard).toHaveTextContent("Active: primary");
+    expect(defaultCard).toHaveTextContent("2/3 healthy keys");
+
+    const workCard = screen.getByTestId("group-card-owner-lab");
+    expect(workCard).toHaveTextContent("Work Pool");
+    expect(workCard).toHaveTextContent("0/1 healthy keys");
+
     act(() => {
       bridge.addSpend("bkt-commercial", 500_000);
       bridge.emit({ type: "request" });
     });
     expect(await screen.findByText("$6.10")).toBeInTheDocument();
-    expect(commercial).toHaveTextContent("$2.85");
-    expect(commercial).toHaveTextContent("$12.90 projected left");
   });
 
-  it("supports missing summaries, totals and Anthropic URL without duplicating shared costs", async () => {
+  it("supports missing groups/totals and Anthropic URL fallback cleanly", async () => {
     const bridge = createMockBridge();
     const get = bridge.GetStatus;
-    bridge.GetStatus = async () => ({ ...await get(), account_summaries: [], today_total_tokens: undefined, anthropic_url: "" });
+    bridge.GetStatus = async () => ({
+      ...(await get()),
+      groups: [],
+      global_commercial: null,
+      global_hosted: null,
+      today_total_tokens: undefined,
+      anthropic_url: "",
+    });
     bridge.state.settings.inference_port = 4200;
     mount(bridge);
     await ready();
-    expect(screen.getByText("184,320")).toBeInTheDocument();
+    expect(screen.getAllByText("184,320").length).toBeGreaterThan(0);
     expect(screen.getByText("http://127.0.0.1:4200")).toBeInTheDocument();
-    const account = screen.getByTestId("account-acct-commercial");
-    expect(account).toHaveTextContent("1/2 healthy keys");
-    expect(account).toHaveTextContent("Account usage unavailable");
-    expect(account).not.toHaveTextContent("$2.35");
-    expect(account).toHaveTextContent("$13.40 projected left");
+    expect(screen.getByTestId("budget-commercial_cloud")).toHaveTextContent("$13.40");
   });
 
   it("copies only the Anthropic base URL and opens the requested snapshot bucket or quick-add form", async () => {
@@ -502,12 +502,12 @@ describe("TamuMux desktop parity", () => {
     await waitFor(() => expect(bridge.clipboard).toContain("http://127.0.0.1:4000"));
     expect(bridge.calls.some((call) => call.method === "CopyAnthropicURL")).toBe(true);
     expect(bridge.calls.some((call) => call.method === "GetLocalKey")).toBe(false);
-    await user.click(within(screen.getByTestId("account-acct-hosted")).getByRole("button", { name: "Record snapshot" }));
-    expect(screen.getByLabelText("Budget bucket")).toHaveValue("bkt-hosted");
+    await user.click(within(screen.getByTestId("group-card-owner-individual")).getByRole("button", { name: "Record snapshot" }));
+    expect(screen.getByLabelText("Budget bucket")).toHaveValue("bkt-commercial");
     expect(screen.getByLabelText("Official remaining $")).toHaveFocus();
     await user.click(screen.getByRole("button", { name: "Overview" }));
     await user.click(screen.getByRole("button", { name: "Quick Add Key" }));
-    const dialog = screen.getByRole("dialog", { name: "Quick Add API Key" });
+    const dialog = screen.getByRole("dialog", { name: "Add API Key" });
     expect(dialog).not.toHaveTextContent(/OpenAI-compatible provider/i);
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
@@ -759,15 +759,15 @@ describe("TamuMux desktop parity", () => {
     await screen.findByTestId("local-gateway-key");
 
     await user.click(screen.getByRole("button", { name: "Rotate Local Key" }));
-    await user.click(within(await screen.findByRole("dialog", { name: "Rotate local gateway key?" })).getByRole("button", { name: "Rotate key" }));
+    await user.click(within(await screen.findByRole("dialog", { name: /Rotate local key for Default\?/ })).getByRole("button", { name: "Rotate key" }));
     expect(await screen.findByText(/Local key rotated and copied .* Update connected IDE clients/)).toBeInTheDocument();
 
-    bridge.RotateLocalKey = async (confirm) => {
+    bridge.RotateGroupLocalKey = async (_groupID, confirm) => {
       if (!confirm) throw new Error("rotating the local key requires explicit confirmation");
       return { copied: false, masked: "tmx_local_••••••••fail" };
     };
     await user.click(screen.getByRole("button", { name: "Rotate Local Key" }));
-    await user.click(within(await screen.findByRole("dialog", { name: "Rotate local gateway key?" })).getByRole("button", { name: "Rotate key" }));
+    await user.click(within(await screen.findByRole("dialog", { name: /Rotate local key for Default\?/ })).getByRole("button", { name: "Rotate key" }));
     expect(await screen.findByText("Local key rotated (tmx_local_••••••••fail), but clipboard copy failed. Use Copy Local Key to copy it.")).toBeInTheDocument();
     expect(screen.queryByText(/rotated and copied \(tmx_local_••••••••fail\)/)).not.toBeInTheDocument();
   });
@@ -910,7 +910,7 @@ describe("TamuMux desktop parity", () => {
     await user.click(toggle);
     const dialog = await screen.findByRole("dialog", { name: "Enable Experimental Multi-Account Pooling?" });
     expect(dialog).toHaveTextContent(/may violate Texas A&M University AI acceptable-use policies/i);
-    expect(dialog).toHaveTextContent(/simultaneously across all enabled accounts/i);
+    expect(dialog).toHaveTextContent(/automatically routes and fails over across enabled TAMU keys/i);
     expect(bridge.state.policy.experimental_multi_account_pool).toBe(false);
 
     await user.click(within(dialog).getByRole("button", { name: /enable pooling/i }));
@@ -918,29 +918,23 @@ describe("TamuMux desktop parity", () => {
     expect(bridge.calls.some((c) => c.method === "UpdateRoutingPolicy" && (c.args[0] as { experimental_multi_account_pool?: boolean }).experimental_multi_account_pool === true)).toBe(true);
     expect(screen.getByRole("switch", { name: "Experimental: Multi-Account & Multi-Key Pooling" })).toBeChecked();
 
-    // Navigate to Accounts & Keys: active warning banner and pooled-owner Quick Add preset appear.
+    // Navigate to Accounts & Keys: active warning banner appears and Add API Key selects a group cleanly.
     await user.keyboard("2");
     const poolBanner = await screen.findByTestId("experimental-pool-banner");
     expect(poolBanner).toHaveTextContent(/Experimental Multi-Account Pooling is enabled/i);
     expect(poolBanner).toHaveTextContent(/may violate Texas A&M University AI acceptable-use policies/i);
 
     await user.click(screen.getByRole("button", { name: "Add API Key" }));
-    const quickDialog = await screen.findByRole("dialog", { name: "Quick Add API Key" });
-    const select = within(quickDialog).getByLabelText("Account or new preset");
-    await user.selectOptions(select, "__new_tamu_pooled_owner__");
-    await user.type(within(quickDialog).getByLabelText("Profile / Owner name"), "Pool Account 2");
+    const quickDialog = await screen.findByRole("dialog", { name: "Add API Key" });
+    await user.selectOptions(within(quickDialog).getByLabelText("Group"), "owner-lab");
     await user.clear(within(quickDialog).getByLabelText("Key alias"));
     await user.type(within(quickDialog).getByLabelText("Key alias"), "pool-key-2");
     const pooledSecret = "sk-canary-pooled-owner-778899";
     await user.type(within(quickDialog).getByLabelText("API key"), pooledSecret);
     await user.click(within(quickDialog).getByRole("button", { name: "Save API Key" }));
 
-    await waitFor(() => expect(bridge.calls.some((c) => c.method === "CreateOwner")).toBe(true));
-    await waitFor(() => expect(bridge.state.owners.some((o) => o.name === "Pool Account 2" && o.kind === "individual")).toBe(true));
-    const newOwner = bridge.state.owners.find((o) => o.name === "Pool Account 2")!;
-    expect(bridge.state.buckets.filter((b) => b.bucket.owner_id === newOwner.id)).toHaveLength(2);
-    expect(bridge.state.accounts.filter((a) => a.owner_id === newOwner.id)).toHaveLength(2);
-    expect(bridge.state.credentials.filter((c) => c.alias === "pool-key-2")).toHaveLength(2);
+    await waitFor(() => expect(bridge.calls.some((c) => c.method === "AddGroupKey" && c.args[0] === "owner-lab")).toBe(true));
+    expect(bridge.state.credentials.filter((c) => c.alias === "pool-key-2")).toHaveLength(1);
     expect(document.body.textContent).not.toContain(pooledSecret);
     expect(JSON.stringify(bridge.calls)).not.toContain(pooledSecret);
 
@@ -951,5 +945,61 @@ describe("TamuMux desktop parity", () => {
     await user.click(within(screen.getByTestId("experimental-pool-banner")).getByRole("button", { name: "Disable pooling" }));
     await waitFor(() => expect(bridge.state.policy.experimental_multi_account_pool).toBe(false));
     expect(screen.queryByTestId("experimental-pool-banner")).not.toBeInTheDocument();
+  });
+
+  it("edits group daily limits, alert threshold, and opt-in hard cap via the Edit group limits dialog", async () => {
+    const user = userEvent.setup();
+    const { bridge, container } = mount();
+    await ready();
+    await user.keyboard("2");
+
+    const defaultCard = await screen.findByTestId("group-owner-individual");
+    const limitsBtn = within(defaultCard).getByRole("button", { name: "Edit group limits" });
+    expect(limitsBtn).toHaveAttribute("data-tooltip", "Edit group limits");
+    await user.click(limitsBtn);
+
+    const dialog = await screen.findByRole("dialog", { name: "Edit limits: Default" });
+    const commInput = within(dialog).getByLabelText("Commercial daily limit ($)");
+    const hostInput = within(dialog).getByLabelText("TAMUS Hosted daily limit ($)");
+    const warnInput = within(dialog).getByLabelText("Alert threshold (%)");
+    const hardCapCheckbox = within(dialog).getByLabelText("Opt-in hard cap (stop routing when limit reached)");
+
+    expect(commInput).toHaveValue(20);
+    expect(hostInput).toHaveValue(100);
+    expect(warnInput).toHaveValue(80);
+    expect(hardCapCheckbox).not.toBeChecked();
+
+    await user.clear(commInput);
+    await user.type(commInput, "35.50");
+    await user.clear(hostInput);
+    await user.type(hostInput, "150.25");
+    await user.clear(warnInput);
+    await user.type(warnInput, "90");
+    await user.click(hardCapCheckbox);
+
+    await user.click(within(dialog).getByRole("button", { name: "Save limits" }));
+
+    await waitFor(() =>
+      expect(
+        bridge.calls.some(
+          (c) =>
+            c.method === "UpdateGroupLimits" &&
+            c.args[0] === "owner-individual" &&
+            JSON.stringify(c.args[1]) ===
+              JSON.stringify({
+                commercial_daily_limit_microusd: 35_500_000,
+                hosted_daily_limit_microusd: 150_250_000,
+                warn_threshold_pct: 90,
+                hard_cap_enabled: true,
+              }),
+        ),
+      ).toBe(true),
+    );
+    expect(await screen.findByText("Group limits updated")).toBeInTheDocument();
+    expect(screen.getByTestId("group-owner-individual")).toHaveTextContent("$35.50");
+    expect(screen.getByTestId("group-owner-individual")).toHaveTextContent("$150.25");
+
+    const axeResults = await axe.run(container, { rules: { "color-contrast": { enabled: false } } });
+    expect(axeResults.violations.map((v) => v.id)).toEqual([]);
   });
 });

@@ -220,6 +220,69 @@ func (c *Client) CreateOwner(ctx context.Context, owner api.Owner) (api.Owner, e
 	return out, c.doJSON(ctx, http.MethodPost, "/control/v1/owners", owner, &out)
 }
 
+type AddGroupKeyRequest struct {
+	Alias     string `json:"alias"`
+	Secret    string `json:"secret"`
+	TestAfter bool   `json:"test_after,omitempty"`
+}
+
+type AddGroupKeyResult struct {
+	Credential api.Credential        `json:"credential"`
+	Commercial api.BudgetBucket      `json:"commercial"`
+	Hosted     api.BudgetBucket      `json:"hosted"`
+	Test       *TestCredentialResult `json:"test,omitempty"`
+}
+
+type GroupLimitsUpdate struct {
+	CommercialDailyLimitMicroUSD *int64 `json:"commercial_daily_limit_microusd,omitempty"`
+	HostedDailyLimitMicroUSD     *int64 `json:"hosted_daily_limit_microusd,omitempty"`
+	WarnThresholdPct             *int   `json:"warn_threshold_pct,omitempty"`
+	HardCapEnabled               *bool  `json:"hard_cap_enabled,omitempty"`
+}
+
+func (c *Client) ListGroups(ctx context.Context) ([]api.PoolGroupSummary, error) {
+	var out []api.PoolGroupSummary
+	return out, c.doJSON(ctx, http.MethodGet, "/control/v1/groups", nil, &out)
+}
+
+func (c *Client) SaveGroup(ctx context.Context, owner api.Owner) (api.PoolGroupSummary, error) {
+	var out api.PoolGroupSummary
+	return out, c.doJSON(ctx, http.MethodPost, "/control/v1/groups", owner, &out)
+}
+
+func (c *Client) DeleteGroup(ctx context.Context, id string) error {
+	return c.doJSON(ctx, http.MethodDelete, "/control/v1/groups/"+url.PathEscape(id), nil, nil)
+}
+
+func (c *Client) GroupLocalKey(ctx context.Context, groupID string) (string, error) {
+	var out struct {
+		LocalKey string `json:"local_key"`
+	}
+	err := c.doJSON(ctx, http.MethodPost, "/control/v1/groups/"+url.PathEscape(groupID)+"/local-key/reveal", map[string]bool{"confirm": true}, &out)
+	return out.LocalKey, err
+}
+
+func (c *Client) RotateGroupLocalKey(ctx context.Context, groupID string) (string, error) {
+	var out struct {
+		LocalKey string `json:"local_key"`
+	}
+	err := c.doJSON(ctx, http.MethodPost, "/control/v1/groups/"+url.PathEscape(groupID)+"/local-key/rotate", map[string]bool{"confirm": true}, &out)
+	return out.LocalKey, err
+}
+
+func (c *Client) SetGroupActiveKey(ctx context.Context, groupID, credID string) error {
+	return c.doJSON(ctx, http.MethodPut, "/control/v1/groups/"+url.PathEscape(groupID)+"/active-key", map[string]string{"credential_id": credID}, nil)
+}
+
+func (c *Client) AddGroupKey(ctx context.Context, groupID string, req AddGroupKeyRequest) (AddGroupKeyResult, error) {
+	var out AddGroupKeyResult
+	return out, c.doJSON(ctx, http.MethodPost, "/control/v1/groups/"+url.PathEscape(groupID)+"/keys", req, &out)
+}
+
+func (c *Client) UpdateGroupLimits(ctx context.Context, groupID string, req GroupLimitsUpdate) error {
+	return c.doJSON(ctx, http.MethodPut, "/control/v1/groups/"+url.PathEscape(groupID)+"/limits", req, nil)
+}
+
 func (c *Client) ListBuckets(ctx context.Context) ([]api.BucketStatus, error) {
 	var out []api.BucketStatus
 	return out, c.doJSON(ctx, http.MethodGet, "/control/v1/buckets", nil, &out)

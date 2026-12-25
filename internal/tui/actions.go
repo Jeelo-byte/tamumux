@@ -124,6 +124,14 @@ func (m *Model) action(key string) tea.Cmd {
 }
 
 func (m *Model) quickAddKey(selected row) {
+	if len(m.data.groups) > 0 {
+		groupID := selectedGroupID(selected)
+		if groupID == "" {
+			groupID = "default"
+		}
+		m.addGroupKeyForm(groupID)
+		return
+	}
 	client := m.client
 	if account, ok := selected.payload.(api.AccountUsageSummary); ok {
 		m.keyForm(account.AccountID, nil)
@@ -378,9 +386,26 @@ func (m *Model) testKeysBatch(accountID string) tea.Cmd {
 func (m *Model) keyAction(key string, selected row) tea.Cmd {
 	client := m.client
 	switch key {
+	case "g":
+		m.groupNameForm(api.Owner{Kind: api.OwnerIndividual})
+		return nil
 	case "a":
 		m.quickAddKey(selected)
 		return nil
+	}
+	if groupID := selectedGroupID(selected); groupID != "" {
+		if handled, cmd := m.groupAction(key, selected, groupID); handled {
+			return cmd
+		}
+	} else if len(m.data.groups) > 0 && (key == "l" || key == "r" || key == "L" || key == "A") {
+		m.feedback = "Select a group or key first."
+		return nil
+	}
+	groupKey, isGroupKey := selected.payload.(api.KeyPoolStatus)
+	if isGroupKey {
+		selected.payload = groupKey.Credential
+	}
+	switch key {
 	case "T":
 		return m.testKeysBatch("")
 	case "P":
@@ -520,7 +545,11 @@ func (m *Model) keyAction(key string, selected row) tea.Cmd {
 			req.Enabled = !req.Enabled
 			return m.do(m.saveKey(req))
 		case "d":
-			m.confirm("Remove key "+item.Alias+" locally?", "Removes it from the local vault.\nRevoke the upstream key with the provider.",
+			warning := "Removes it from the local vault.\nRevoke the upstream key with the provider."
+			if isGroupKey {
+				warning = "Removes it from the local vault. The upstream key remains valid at TAMU until you revoke it there."
+			}
+			m.confirm("Remove key "+item.Alias+" locally?", warning,
 				m.operation("Local credential removed.", func(ctx context.Context) error { return client.DeleteCredential(ctx, item.ID) }))
 		}
 	}

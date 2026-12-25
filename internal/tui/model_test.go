@@ -948,3 +948,216 @@ func TestExperimentalMultiAccountPoolingToggleInKeysAndModels(t *testing.T) {
 		t.Fatalf("pooling badge remained after disabling:\n%s", got)
 	}
 }
+
+func TestGroupRowsAndOverviewPools(t *testing.T) {
+	m := offlineModel(t)
+	m.offline, m.view = false, Keys
+	now := time.Now()
+	cooldown := now.Add(5 * time.Minute)
+	commercial := api.BucketStatus{
+		Bucket: api.BudgetBucket{DailyLimitMicroUSD: 20_000_000}, LocalSpendWindowMicroUSD: 6_180_000,
+	}
+	hosted := api.BucketStatus{
+		Bucket: api.BudgetBucket{DailyLimitMicroUSD: 100_000_000}, LocalSpendWindowMicroUSD: 12_430_000,
+	}
+	globalCommercial := api.GlobalBucketPoolSummary{
+		DailyLimitMicroUSD: 20_000_000, ObservedSpendMicroUSD: 6_180_000,
+		ResetAt: now.Add(time.Hour), KeysHealthy: 2, KeysRateLimited: 1, KeysLimitReached: 1,
+	}
+	globalHosted := api.GlobalBucketPoolSummary{DailyLimitMicroUSD: 100_000_000, ObservedSpendMicroUSD: 12_430_000}
+	m.data.status.GlobalCommercial, m.data.status.GlobalHosted = &globalCommercial, &globalHosted
+	m.data.groups = []api.PoolGroupSummary{
+		{Owner: api.Owner{ID: "research", Name: "Research"}, PoolingEnabled: true},
+		{Owner: api.Owner{ID: "default", Name: "Default"}, LocalKeyMasked: "tmx_local_••••7a73",
+			Commercial: globalCommercial, Hosted: globalHosted,
+			Keys: []api.KeyPoolStatus{
+				{Credential: api.Credential{ID: "cred_primary", Alias: "Primary"}, OwnerID: "default",
+					IsActive: true, EffectiveStatus: "active", Commercial: &commercial, Hosted: &hosted},
+				{Credential: api.Credential{ID: "cred_ready", Alias: "Spare"}, EffectiveStatus: "active"},
+				{Credential: api.Credential{ID: "cred_retry", Alias: "Retry", CooldownUntil: &cooldown}, EffectiveStatus: "rate_limited"},
+				{Credential: api.Credential{ID: "cred_spent", Alias: "Spent"}, EffectiveStatus: "limit_reached", StatusDetail: "Commercial limit reached"},
+			}},
+	}
+	m.data.keys = []api.Credential{{ID: "cred_primary"}}
+	rows := m.rows()
+	if len(rows) != 6 {
+		t.Fatalf("expected two groups and four key rows, got %d", len(rows))
+	}
+	for index, want := range []string{
+		"[GROUP] Default • Single active key (Primary) • 4 keys • Com $6.18/$20.00 · Host $12.43/$100.00 • Key tmx_local_••••7a73",
+		"[ACTIVE] Primary (cred_primary) • Com $6.18/$20.00 • Host $12.43/$100.00",
+		"[READY] Spare", "[RATE LIMITED] Retry", "[LIMIT REACHED] Spent", "[GROUP] Research • Auto-pooling",
+	} {
+		if !strings.Contains(rows[index].text, want) {
+			t.Errorf("row %d = %q, want %q", index, rows[index].text, want)
+		}
+	}
+	if !strings.Contains(rows[3].secondary, "Retry in ") || rows[4].secondary != "Commercial limit reached" {
+		t.Fatalf("missing cooldown or limit detail: %+v %+v", rows[3], rows[4])
+	}
+	if _, ok := rows[1].payload.(api.KeyPoolStatus); !ok {
+		t.Fatalf("key row payload type = %T", rows[1].payload)
+	}
+	m.view = Overview
+	rows = m.rows()
+	if !strings.Contains(rows[0].text, "Commercial  $6.18/$20.00") ||
+		!strings.Contains(rows[0].secondary, "Resets in ") ||
+		!strings.Contains(rows[0].secondary, "2 healthy · 1 rate limited · 1 limit reached") ||
+		!strings.Contains(rows[1].text, "Hosted  $12.43/$100.00") {
+		t.Fatalf("missing global pool breakdown: %+v", rows[:2])
+	}
+	for _, want := range []string{"tmx_local_••••7a73", "[RATE LIMITED] Retry", "Commercial limit reached"} {
+		if !strings.Contains(rows[2].detail, want) {
+			t.Errorf("missing %q in group detail: %s", want, rows[2].detail)
+		}
+	}
+}
+
+func TestGroupKeyboardActions(t *testing.T) {
+	const groupPath = "/control/v1/groups"
+	const researchPath = groupPath + "/research"
+	group := api.PoolGroupSummary{
+		Owner: api.Owner{ID: "research", Name: "Research", Kind: api.OwnerIndividual},
+		Keys:  []api.KeyPoolStatus{{OwnerID: "research", Credential: api.Credential{ID: "cred_primary", Alias: "Primary"}}},
+	}
+	defaultGroup := api.PoolGroupSummary{Owner: api.Owner{ID: "default", Name: "Default"}}
+	for _, tc := range []struct {
+		name, shortcut, endpoint string
+		overview                 bool
+		selection                int
+		values                   []string
+		payload                  string
+		confirm                  bool
+		detail                   string
+	}{
+		{name: "create", shortcut: "g", endpoint: "POST " + groupPath, values: []string{"New group"},
+			payload: `{"id":"","name":"New group","kind":"individual","created_at":"0001-01-01T00:00:00Z"}`},
+		{name: "rename", shortcut: "e", endpoint: "POST " + groupPath, selection: 1, values: []string{"Renamed"},
+			payload: `{"id":"research","name":"Renamed","kind":"individual","created_at":"0001-01-01T00:00:00Z"}`},
+		{name: "add", shortcut: "a", endpoint: "POST " + researchPath + "/keys", selection: 2,
+			values:  []string{"research", "Spare", "sk-upstream-canary"},
+			payload: `{"alias":"Spare","secret":"sk-upstream-canary","test_after":true}`},
+		{name: "overview add", shortcut: "a", endpoint: "POST " + groupPath + "/default/keys", overview: true,
+			values:  []string{"default", "Spare", "sk-upstream-canary"},
+			payload: `{"alias":"Spare","secret":"sk-upstream-canary","test_after":true}`},
+		{name: "active", shortcut: "A", endpoint: "PUT " + researchPath + "/active-key", selection: 2,
+			payload: `{"credential_id":"cred_primary"}`},
+		{name: "enter activates", shortcut: "enter", endpoint: "PUT " + researchPath + "/active-key", selection: 2,
+			payload: `{"credential_id":"cred_primary"}`},
+		{name: "limits", shortcut: "L", endpoint: "PUT " + researchPath + "/limits", selection: 2,
+			values:  []string{"6.180001", "100", "85", "yes"},
+			payload: `{"commercial_daily_limit_microusd":6180001,"hosted_daily_limit_microusd":100000000,"warn_threshold_pct":85,"hard_cap_enabled":true}`},
+		{name: "local key", shortcut: "l", endpoint: "POST " + researchPath + "/local-key/reveal", selection: 1,
+			payload: `{"confirm":true}`, confirm: true, detail: "tmx_local_revealed"},
+		{name: "rotate local key", shortcut: "r", endpoint: "POST " + researchPath + "/local-key/rotate", selection: 2,
+			payload: `{"confirm":true}`, confirm: true, detail: "tmx_local_rotated"},
+		{name: "delete group", shortcut: "d", endpoint: "DELETE " + researchPath, selection: 1, confirm: true},
+		{name: "delete key", shortcut: "d", endpoint: "DELETE /control/v1/credentials/cred_primary", selection: 2, confirm: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int64
+			mux := http.NewServeMux()
+			mux.HandleFunc(tc.endpoint, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if tc.payload != "" {
+					var got json.RawMessage
+					if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+						t.Errorf("decode request: %v", err)
+					}
+					if string(got) != tc.payload {
+						t.Error("unexpected request payload")
+					}
+				}
+				if tc.detail != "" {
+					_ = json.NewEncoder(w).Encode(map[string]string{"local_key": tc.detail})
+					return
+				}
+				_, _ = fmt.Fprint(w, "{}")
+			})
+			paths := setupMockControl(t, mux)
+			m := New(context.Background(), ipc.NewClient(paths))
+			m.offline, m.view, m.selection = false, Keys, tc.selection
+			if tc.overview {
+				m.view = Overview
+			}
+			m.data.groups = []api.PoolGroupSummary{defaultGroup, group}
+			var cmd tea.Cmd
+			if tc.shortcut == "enter" {
+				cmd = press(m, tea.KeyEnter)
+			} else {
+				cmd = textKey(m, tc.shortcut)
+			}
+			if tc.confirm {
+				if cmd != nil || m.dialog == nil || calls.Load() != 0 {
+					t.Fatal("operation must wait for confirmation")
+				}
+				cmd = press(m, tea.KeyEnter)
+			}
+			if len(tc.values) > 0 {
+				if cmd != nil || m.form == nil || len(m.form.fields) != len(tc.values) {
+					t.Fatal("expected an input form")
+				}
+				if tc.shortcut == "a" && m.form.fields[0].value != tc.values[0] {
+					t.Errorf("initial Group ID = %q, want %q", m.form.fields[0].value, tc.values[0])
+				}
+				for i, value := range tc.values {
+					if m.form.fields[i].value != value {
+						press(m, tea.KeyCtrlU)
+						textKey(m, value)
+					}
+					if m.form.fields[i].masked && strings.Contains(m.View(), value) {
+						t.Fatal("upstream key is visible")
+					}
+					cmd = press(m, tea.KeyEnter)
+				}
+			}
+			if cmd == nil {
+				t.Fatalf("shortcut returned no command, feedback %q", m.feedback)
+			}
+			result := cmd().(actionResult)
+			if result.err != nil || result.detail != tc.detail || calls.Load() != 1 {
+				t.Fatalf("operation error %v, detail present %t, calls %d", result.err, result.detail != "", calls.Load())
+			}
+		})
+	}
+	m := offlineModel(t)
+	m.offline, m.view = false, Keys
+	m.data.groups = []api.PoolGroupSummary{defaultGroup}
+	if cmd := textKey(m, "d"); cmd != nil || m.dialog != nil || !strings.Contains(m.feedback, "Default group cannot be deleted") {
+		t.Fatal("deleting the Default group must be blocked")
+	}
+}
+
+func TestGroupRefreshListAndStatusFallback(t *testing.T) {
+	for _, mode := range []string{"listed", "empty", "missing"} {
+		t.Run(mode, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /control/v1/status", func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(api.ServiceStatus{Groups: []api.PoolGroupSummary{{Owner: api.Owner{ID: "status"}}}})
+			})
+			mux.HandleFunc("GET /control/v1/groups", func(w http.ResponseWriter, _ *http.Request) {
+				switch mode {
+				case "listed":
+					_ = json.NewEncoder(w).Encode([]api.PoolGroupSummary{{Owner: api.Owner{ID: "listed"}}})
+				case "empty":
+					_, _ = fmt.Fprint(w, "[]")
+				case "missing":
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+			paths := setupMockControl(t, mux)
+			for _, view := range []View{Overview, Keys} {
+				m := New(context.Background(), ipc.NewClient(paths))
+				m.view = view
+				result := m.refresh()().(loaded)
+				want := "status"
+				if mode == "listed" {
+					want = "listed"
+				}
+				if result.err != nil || len(result.data.groups) != 1 || result.data.groups[0].Owner.ID != want {
+					t.Fatalf("%v refresh: err %v, groups %+v, want %s", view, result.err, result.data.groups, want)
+				}
+			}
+		})
+	}
+}

@@ -106,7 +106,7 @@ func (f input) body(raw []byte, model string, responses bool) []byte {
 	return b
 }
 
-func (s *Server) generate(w http.ResponseWriter, r *http.Request, id, client string) {
+func (s *Server) generate(w http.ResponseWriter, r *http.Request, id, client, groupID string) {
 	raw, err := readLimited(r.Body, maxBody)
 	if err != nil {
 		writeProblem(w, r, 413, "body_too_large", "Request exceeds the input limit or could not be read.")
@@ -145,8 +145,13 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request, id, client str
 			return
 		}
 	}
+	targetOwnerID := groupID
+	if targetOwnerID == "" {
+		targetOwnerID = policy.ActiveOwnerID
+	}
+	poolAcrossOwners := groupID == "" && policy.ExperimentalMultiAccountPool
 	now := s.opts.Now()
-	record := api.RequestRecord{ID: id, LocalRequestID: id, ClientName: client, Endpoint: r.URL.Path, RequestedModel: form.Model, OwnerID: policy.ActiveOwnerID, CreatedAt: now, Status: "pending"}
+	record := api.RequestRecord{ID: id, LocalRequestID: id, ClientName: client, Endpoint: r.URL.Path, RequestedModel: form.Model, OwnerID: targetOwnerID, CreatedAt: now, Status: "pending"}
 	if err := s.opts.Store.CreateRequest(record); err != nil {
 		writeProblem(w, r, 503, "ledger_unavailable", "Unable to record this request. Check local storage.")
 		return
@@ -161,16 +166,16 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request, id, client str
 		_ = s.opts.Store.CompleteRequest(record)
 	}()
 	in, partial := s.opts.Accounting.Estimate(raw, responses)
-	q := RouteRequest{RequestID: id, LocalRequestID: id, ClientName: client, OwnerID: policy.ActiveOwnerID, Endpoint: r.URL.Path, Model: form.Model, Stream: form.Stream, NeedsTools: len(form.Tools) > 0, PreviousResponseID: form.Previous,
+	q := RouteRequest{RequestID: id, LocalRequestID: id, ClientName: client, OwnerID: targetOwnerID, Endpoint: r.URL.Path, Model: form.Model, Stream: form.Stream, NeedsTools: len(form.Tools) > 0, PreviousResponseID: form.Previous,
 		InputTokens: in, MaxOutputTokens: form.outputLimit(responses), Choices: form.Choices,
-		AllowFallback:        policy.FallbackConsent && policy.FallbackAccountID != "" && policy.FallbackModel != "" && form.stateless(),
+		AllowFallback:        policy.FallbackConsent && policy.FallbackModel != "" && form.stateless(),
 		ExcludeCredentialIDs: map[string]bool{}, ExcludeBucketIDs: map[string]bool{}, ExcludeAccountIDs: map[string]bool{}}
 	attempts := policy.MaxAttempts
 	if attempts <= 0 {
 		attempts = 3
 	}
-	if policy.ExperimentalMultiAccountPool && attempts < 3 {
-		attempts = 3
+	if policy.ExperimentalMultiAccountPool {
+		attempts = max(attempts, 8)
 	}
 	last := noRoute
 	for n := 1; n <= min(attempts, 16); n++ {
@@ -205,11 +210,11 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request, id, client str
 		until := s.throttle[res.Bucket.ID]
 		s.mu.RUnlock()
 		switch {
-		case (!policy.ExperimentalMultiAccountPool && res.Account.OwnerID != policy.ActiveOwnerID) || !validID.MatchString(res.ResolvedModel) || q.ExcludeCredentialIDs[res.Credential.ID] || q.ExcludeBucketIDs[res.Bucket.ID]:
+		case (!poolAcrossOwners && res.Account.OwnerID != targetOwnerID) || !validID.MatchString(res.ResolvedModel) || q.ExcludeCredentialIDs[res.Credential.ID] || q.ExcludeBucketIDs[res.Bucket.ID]:
 			last = noRoute
 		case form.Previous != "" && (res.Account.ID != pinAccount || res.Credential.ID != pinCred || res.ResolvedModel != pinModel):
 			last = failure{409, "session_mismatch", "This continuation requires its original key, account and model.", ""}
-		case res.FallbackUsed && (!q.AllowFallback || res.Account.ID != policy.FallbackAccountID || res.ResolvedModel != policy.FallbackModel || res.Bucket.BucketKey != api.BucketTAMUSHosted):
+		case res.FallbackUsed && (!q.AllowFallback || (policy.FallbackAccountID != "" && res.Account.ID != policy.FallbackAccountID) || !res.Account.FallbackEligible || res.ResolvedModel != policy.FallbackModel || res.Bucket.BucketKey != api.BucketTAMUSHosted):
 			last = noRoute
 		case until.After(s.opts.Now()):
 			last = failure{429, "rate_limited", "Temporary upstream rate limit. Wait for Retry-After.", deltaSeconds(s.opts.Now(), until)}
@@ -221,7 +226,10 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request, id, client str
 			s.mu.Unlock()
 			w.Header().Set("X-TamuMux-Actual-Model", res.ResolvedModel)
 			w.Header().Set("X-TamuMux-Route-Reason", api.RedactSecrets(res.RouteReason))
-			last, retry, abort = s.dispatch(w, r, res, form.body(raw, res.ResolvedModel, responses), responses, form.Stream, in, partial, &out, anthropic)
+			last, retry, abort = s.dispatch(w, r, res, form.body(raw, res.ResolvedModel, responses), responses, form.Stream, in, partial, &out, anthropic, policy.ExperimentalMultiAccountPool)
+		}
+		if policy.ExperimentalMultiAccountPool && retry && last.code == uncertain.code && out.Status == api.AttemptUncertain {
+			_ = s.opts.Router.MarkCredentialCooldown(res.Credential.ID, s.opts.Now().Add(15*time.Second), "upstream_error")
 		}
 		if last.code != "" {
 			out.ReasonCode = last.code
@@ -240,27 +248,27 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request, id, client str
 		if last.code == "" {
 			return
 		}
-		if policy.ExperimentalMultiAccountPool && last.code == "rate_limited" {
-			retry = true
+		if policy.ExperimentalMultiAccountPool {
+			switch last.code {
+			case "rate_limited", "daily_quota_exhausted", "invalid_upstream_key":
+				q.ExcludeCredentialIDs[res.Credential.ID] = true
+				q.ExcludeBucketIDs[res.Bucket.ID] = true
+				retry = true
+			case uncertain.code:
+				q.ExcludeCredentialIDs[res.Credential.ID] = true
+			}
 		}
 		if !settled || !retry || form.Previous != "" {
 			break
+		}
+		if policy.ExperimentalMultiAccountPool {
+			continue
 		}
 		switch last.code {
 		case "invalid_upstream_key":
 			q.ExcludeCredentialIDs[res.Credential.ID] = true
 		case "daily_quota_exhausted":
-			if policy.ExperimentalMultiAccountPool {
-				q.ExcludeBucketIDs[res.Bucket.ID] = true
-				continue
-			}
 			if !q.AllowFallback || res.Bucket.BucketKey != api.BucketCommercialCloud || res.FallbackUsed {
-				last.write(w, anthropic)
-				return
-			}
-			q.ExcludeBucketIDs[res.Bucket.ID] = true
-		case "rate_limited":
-			if !policy.ExperimentalMultiAccountPool {
 				last.write(w, anthropic)
 				return
 			}
@@ -270,7 +278,26 @@ func (s *Server) generate(w http.ResponseWriter, r *http.Request, id, client str
 	last.write(w, anthropic)
 }
 
-func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, res *Reservation, body []byte, responses, stream bool, in int64, partial bool, out *AttemptOutcome, anthropic bool) (failure, bool, bool) {
+// streamWriter tracks whether the response was committed while preserving
+// ResponseController access to the underlying writer.
+type streamWriter struct {
+	http.ResponseWriter
+	committed bool
+}
+
+func (w *streamWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *streamWriter) WriteHeader(status int) {
+	w.committed = true
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *streamWriter) Write(p []byte) (int, error) {
+	w.committed = true
+	return w.ResponseWriter.Write(p)
+}
+
+func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, res *Reservation, body []byte, responses, stream bool, in int64, partial bool, out *AttemptOutcome, anthropic, pooling bool) (failure, bool, bool) {
 	path := "/chat/completions"
 	if responses {
 		path = "/responses"
@@ -281,7 +308,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, res *Reservati
 		if r.Context().Err() != nil {
 			out.Status = api.AttemptCancelled
 		}
-		return uncertain, false, false
+		return uncertain, pooling && out.Status == api.AttemptUncertain, false
 	}
 	defer resp.Body.Close()
 	out.HTTPStatus = resp.StatusCode
@@ -290,7 +317,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, res *Reservati
 		if resp.StatusCode >= 500 || resp.StatusCode < 400 || resp.StatusCode == 408 {
 			out.Status = api.AttemptUncertain
 		}
-		return f, retry, false
+		return f, retry || (pooling && resp.StatusCode >= 500), false
 	}
 	s.mu.Lock()
 	delete(s.failures, res.Bucket.ID)
@@ -303,10 +330,14 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, res *Reservati
 			out.Status = api.AttemptUncertain
 			return uncertain, false, false
 		}
+		writer := &streamWriter{ResponseWriter: w}
 		if anthropic {
-			out.Status, abort = s.relayMessages(r.Context(), w, resp.Body, obs, res.ResolvedModel, in)
+			out.Status, abort = s.relayMessages(r.Context(), writer, resp.Body, obs, res.ResolvedModel, in)
 		} else {
-			out.Status, abort = s.relay(r.Context(), w, resp.Body, obs)
+			out.Status, abort = s.relay(r.Context(), writer, resp.Body, obs)
+		}
+		if pooling && out.Status == api.AttemptUncertain && !writer.committed {
+			return uncertain, true, false
 		}
 	} else {
 		data, err = readLimited(resp.Body, maxBody)
@@ -315,7 +346,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, res *Reservati
 			if r.Context().Err() != nil {
 				out.Status = api.AttemptCancelled
 			}
-			return uncertain, false, false
+			return uncertain, pooling && err != nil && !errors.Is(err, errBodyTooLarge) && out.Status == api.AttemptUncertain, false
 		}
 		out.Status = api.AttemptCompleted
 	}

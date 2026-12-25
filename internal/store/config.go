@@ -30,20 +30,21 @@ func rejectSecrets(fields map[string]string) error {
 
 // --- Owners ---
 
-const ownerCols = `id, name, kind, approval_ref, notes, created_at`
+const ownerCols = `id, name, kind, approval_ref, notes, created_at, local_key_vault_ref, active_credential_id`
 
 func scanOwner(r scanner) (o api.Owner, err error) {
 	var created int64
-	err = r.Scan(&o.ID, &o.Name, &o.Kind, &o.InstitutionalApprovalRef, &o.Notes, &created)
+	err = r.Scan(&o.ID, &o.Name, &o.Kind, &o.InstitutionalApprovalRef, &o.Notes, &created, &o.LocalKeyVaultRef, &o.ActiveCredentialID)
 	o.CreatedAt = fromNS(created)
 	return o, err
 }
 
 func putOwner(tx *sql.Tx, o api.Owner) error {
-	_, err := tx.Exec(`INSERT INTO owners (`+ownerCols+`) VALUES (?,?,?,?,?,?)
+	_, err := tx.Exec(`INSERT INTO owners (`+ownerCols+`) VALUES (?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind,
-		approval_ref=excluded.approval_ref, notes=excluded.notes`,
-		o.ID, o.Name, o.Kind, o.InstitutionalApprovalRef, o.Notes, toNS(o.CreatedAt))
+		approval_ref=excluded.approval_ref, notes=excluded.notes,
+		local_key_vault_ref=excluded.local_key_vault_ref, active_credential_id=excluded.active_credential_id`,
+		o.ID, o.Name, o.Kind, o.InstitutionalApprovalRef, o.Notes, toNS(o.CreatedAt), o.LocalKeyVaultRef, o.ActiveCredentialID)
 	return err
 }
 
@@ -58,13 +59,7 @@ func getOwner(q querier, id string) (api.Owner, error) {
 }
 
 func experimentalPoolingEnabled(q querier) bool {
-	p, err := queryOne(q, "routing policy", func(r scanner) (p api.RoutingPolicy, err error) {
-		var body string
-		if err = r.Scan(&body); err != nil {
-			return p, err
-		}
-		return p, json.Unmarshal([]byte(body), &p)
-	}, `SELECT body FROM routing_policy WHERE id=?`, DefaultPolicyID)
+	p, err := getRoutingPolicy(q)
 	return err == nil && p.ExperimentalMultiAccountPool
 }
 
@@ -85,7 +80,7 @@ func (s *Store) UpsertOwner(o api.Owner) (api.Owner, error) {
 		return o, invalid("unknown owner kind %q", o.Kind)
 	}
 	o.InstitutionalApprovalRef = strings.TrimSpace(o.InstitutionalApprovalRef)
-	if err := rejectSecrets(map[string]string{"owner name": o.Name, "approval reference": o.InstitutionalApprovalRef, "notes": o.Notes}); err != nil {
+	if err := rejectSecrets(map[string]string{"owner name": o.Name, "approval reference": o.InstitutionalApprovalRef, "notes": o.Notes, "local key vault reference": o.LocalKeyVaultRef}); err != nil {
 		return o, err
 	}
 	if o.CreatedAt.IsZero() {
@@ -95,18 +90,32 @@ func (s *Store) UpsertOwner(o api.Owner) (api.Owner, error) {
 		if o.Kind == api.OwnerIndividual && !experimentalPoolingEnabled(tx) {
 			var bad int
 			if err := tx.QueryRow(`SELECT COUNT(*) FROM (SELECT 1 FROM buckets WHERE owner_id=? AND provider_type=?
-				GROUP BY bucket_key HAVING COUNT(*)>1 OR bucket_key NOT IN (?,?,?))`,
-				o.ID, api.ProviderTAMU, api.BucketCommercialCloud, api.BucketTAMUSHosted, api.BucketUnknown).Scan(&bad); err != nil {
+				GROUP BY bucket_key HAVING (bucket_key=? AND COUNT(*)>1) OR bucket_key NOT IN (?,?,?))`,
+				o.ID, api.ProviderTAMU, api.BucketUnknown, api.BucketCommercialCloud, api.BucketTAMUSHosted, api.BucketUnknown).Scan(&bad); err != nil {
 				return err
 			}
 			if bad > 0 {
-				return fmt.Errorf("%w: an individual has one TAMU allowance per category, but this owner has duplicate or custom TAMU buckets", ErrIsolation)
+				return fmt.Errorf("%w: an individual cannot have duplicate unknown or custom TAMU buckets", ErrIsolation)
 			}
+		}
+		existing, err := getOwner(tx, o.ID)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		if o.LocalKeyVaultRef == "" {
+			o.LocalKeyVaultRef = existing.LocalKeyVaultRef
+			if o.LocalKeyVaultRef == "" {
+				o.LocalKeyVaultRef = defaultLocalKeyVaultRef(o.ID)
+			}
+		}
+		if o.ActiveCredentialID == "" {
+			o.ActiveCredentialID = existing.ActiveCredentialID
+		} else if err := validateOwnerCredential(tx, o.ID, o.ActiveCredentialID); err != nil {
+			return err
 		}
 		if err := putOwner(tx, o); err != nil {
 			return err
 		}
-		var err error
 		o, err = getOwner(tx, o.ID)
 		return err
 	})
@@ -159,9 +168,8 @@ func canonicalTAMUBucket(k api.BucketKey) bool {
 }
 
 // UpsertBucket creates or updates a budget. A bucket never changes owner, nor
-// provider while accounts use it. An individual gets at most one TAMU bucket per
-// canonical category and no custom ones, because extra keys or profiles do not
-// grant extra budget.
+// provider while accounts use it. Credentials can each have their own
+// commercial and hosted buckets.
 func (s *Store) UpsertBucket(b api.BudgetBucket) (api.BudgetBucket, error) {
 	if b.ID == "" {
 		b.ID = newID("bkt")
@@ -223,14 +231,28 @@ func (s *Store) UpsertBucket(b api.BudgetBucket) (api.BudgetBucket, error) {
 			if !canonicalTAMUBucket(b.BucketKey) {
 				return fmt.Errorf("%w: an individual cannot have a TAMU %q bucket; use commercial_cloud, tamus_hosted or unknown", ErrIsolation, b.BucketKey)
 			}
-			var dup int
-			if err := tx.QueryRow(`SELECT COUNT(*) FROM buckets WHERE owner_id=? AND provider_type=? AND bucket_key=? AND id<>?`,
-				b.OwnerID, b.ProviderType, b.BucketKey, b.ID).Scan(&dup); err != nil {
-				return err
+			if b.BucketKey == api.BucketUnknown {
+				var duplicate bool
+				if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM buckets WHERE owner_id=? AND provider_type=? AND bucket_key=? AND id<>?)`,
+					b.OwnerID, b.ProviderType, b.BucketKey, b.ID).Scan(&duplicate); err != nil {
+					return err
+				}
+				if duplicate {
+					return fmt.Errorf("%w: this individual already has an unknown TAMU bucket", ErrIsolation)
+				}
 			}
-			if dup > 0 {
-				return fmt.Errorf("%w: this individual already has a TAMU %s bucket; all of their keys share it", ErrIsolation, b.BucketKey)
-			}
+		}
+		var incompatible bool
+		if err := tx.QueryRow(`SELECT EXISTS(
+			SELECT 1 FROM credentials c JOIN accounts a ON a.id=c.account_id
+			WHERE ?1 IN (c.commercial_bucket_id,c.hosted_bucket_id)
+				AND (a.provider_type<>?5 OR (c.commercial_bucket_id=?1 AND ?2<>?3)
+					OR (c.hosted_bucket_id=?1 AND ?2<>?4)))`,
+			b.ID, b.BucketKey, api.BucketCommercialCloud, api.BucketTAMUSHosted, b.ProviderType).Scan(&incompatible); err != nil {
+			return err
+		}
+		if incompatible {
+			return fmt.Errorf("%w: bucket %s would no longer match its credential", ErrIsolation, b.ID)
 		}
 		if err := putBucket(tx, b); err != nil {
 			return err
@@ -354,6 +376,16 @@ func (s *Store) UpsertAccount(a api.Account) (api.Account, error) {
 				return invalid("the base URL cannot change while the account has stored keys; remove them first or add a new account")
 			}
 		}
+		if err == nil && existing.ProviderType != a.ProviderType {
+			var assigned bool
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM credentials WHERE account_id=?
+				AND (commercial_bucket_id<>'' OR hosted_bucket_id<>''))`, a.ID).Scan(&assigned); err != nil {
+				return err
+			}
+			if assigned {
+				return fmt.Errorf("%w: account %s has credentials with provider-specific buckets", ErrIsolation, a.ID)
+			}
+		}
 		if _, err := tx.Exec(`INSERT INTO accounts (`+accountCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(id) DO UPDATE SET bucket_id=excluded.bucket_id,
 			provider_type=excluded.provider_type, name=excluded.name, base_url=excluded.base_url,
@@ -377,21 +409,35 @@ func (s *Store) UpsertAccount(a api.Account) (api.Account, error) {
 // kept. The caller deletes the vault entries.
 func (s *Store) DeleteAccount(id string) error {
 	return s.write(func(tx *sql.Tx) error {
-		res, err := tx.Exec(`DELETE FROM accounts WHERE id=?`, id)
-		return mustAffect(res, err, "account "+id)
+		a, err := getAccount(tx, id)
+		if err != nil {
+			return err
+		}
+		var activeDeleted bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM owners o JOIN credentials c ON c.id=o.active_credential_id
+			WHERE o.id=? AND c.account_id=?)`, a.OwnerID, id).Scan(&activeDeleted); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM accounts WHERE id=?`, id); err != nil {
+			return err
+		}
+		if activeDeleted {
+			_, err = tx.Exec(`UPDATE owners SET active_credential_id=`+firstEnabledCredentialSQL+` WHERE id=?`, a.OwnerID)
+		}
+		return err
 	})
 }
 
 // --- Credentials ---
 
 const credentialCols = `id, account_id, alias, vault_ref, has_secret, priority, enabled, state, cooldown_until,
-	last_error_code, last_tested_at, last_used_at, created_at, updated_at`
+	last_error_code, last_tested_at, last_used_at, created_at, updated_at, commercial_bucket_id, hosted_bucket_id`
 
 func scanCredential(r scanner) (c api.Credential, err error) {
 	var cooldown, tested, used sql.NullInt64
 	var created, updated int64
 	err = r.Scan(&c.ID, &c.AccountID, &c.Alias, &c.VaultRef, &c.HasSecret, &c.Priority, &c.Enabled, &c.State,
-		&cooldown, &c.LastErrorCode, &tested, &used, &created, &updated)
+		&cooldown, &c.LastErrorCode, &tested, &used, &created, &updated, &c.CommercialBucketID, &c.HostedBucketID)
 	c.CooldownUntil, c.LastTestedAt, c.LastUsedAt = fromNullNS(cooldown), fromNullNS(tested), fromNullNS(used)
 	c.CreatedAt, c.UpdatedAt = fromNS(created), fromNS(updated)
 	return c, err
@@ -440,7 +486,8 @@ func (s *Store) UpsertCredential(c api.Credential) (api.Credential, error) {
 	}
 	c.UpdatedAt = now
 	err := s.write(func(tx *sql.Tx) error {
-		if _, err := getAccount(tx, c.AccountID); err != nil {
+		a, err := getAccount(tx, c.AccountID)
+		if err != nil {
 			return err
 		}
 		existing, err := getCredential(tx, c.ID)
@@ -450,15 +497,29 @@ func (s *Store) UpsertCredential(c api.Credential) (api.Credential, error) {
 		if err == nil && existing.AccountID != c.AccountID {
 			return fmt.Errorf("%w: credential %s belongs to another account", ErrIsolation, c.ID)
 		}
-		if _, err := tx.Exec(`INSERT INTO credentials (`+credentialCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		if c.CommercialBucketID == "" {
+			c.CommercialBucketID = existing.CommercialBucketID
+		}
+		if c.HostedBucketID == "" {
+			c.HostedBucketID = existing.HostedBucketID
+		}
+		for _, spec := range credentialBucketSpecs(c) {
+			if spec.id != "" {
+				if _, err := loadCredentialBucket(tx, c, a, spec); err != nil {
+					return err
+				}
+			}
+		}
+		if _, err := tx.Exec(`INSERT INTO credentials (`+credentialCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(id) DO UPDATE SET alias=excluded.alias,
 			vault_ref=excluded.vault_ref, has_secret=excluded.has_secret, priority=excluded.priority,
 			enabled=excluded.enabled, state=excluded.state, cooldown_until=excluded.cooldown_until,
 			last_error_code=excluded.last_error_code, last_tested_at=excluded.last_tested_at,
-			last_used_at=excluded.last_used_at, updated_at=excluded.updated_at`,
+			last_used_at=excluded.last_used_at, updated_at=excluded.updated_at,
+			commercial_bucket_id=excluded.commercial_bucket_id, hosted_bucket_id=excluded.hosted_bucket_id`,
 			c.ID, c.AccountID, c.Alias, c.VaultRef, c.HasSecret, c.Priority, c.Enabled, c.State,
 			toNullNS(c.CooldownUntil), c.LastErrorCode, toNullNS(c.LastTestedAt), toNullNS(c.LastUsedAt),
-			toNS(c.CreatedAt), toNS(c.UpdatedAt)); err != nil {
+			toNS(c.CreatedAt), toNS(c.UpdatedAt), c.CommercialBucketID, c.HostedBucketID); err != nil {
 			return err
 		}
 		c, err = getCredential(tx, c.ID)
@@ -470,7 +531,11 @@ func (s *Store) UpsertCredential(c api.Credential) (api.Credential, error) {
 func (s *Store) DeleteCredential(id string) error {
 	return s.write(func(tx *sql.Tx) error {
 		res, err := tx.Exec(`DELETE FROM credentials WHERE id=?`, id)
-		return mustAffect(res, err, "credential "+id)
+		if err := mustAffect(res, err, "credential "+id); err != nil {
+			return err
+		}
+		_, err = tx.Exec(`UPDATE owners SET active_credential_id=`+firstEnabledCredentialSQL+` WHERE active_credential_id=?`, id)
+		return err
 	})
 }
 
@@ -527,7 +592,11 @@ func putPolicy(tx *sql.Tx, p api.RoutingPolicy) error {
 }
 
 func (s *Store) GetRoutingPolicy() (api.RoutingPolicy, error) {
-	return queryOne(s.db, "routing policy", func(r scanner) (p api.RoutingPolicy, err error) {
+	return getRoutingPolicy(s.db)
+}
+
+func getRoutingPolicy(q querier) (api.RoutingPolicy, error) {
+	return queryOne(q, "routing policy", func(r scanner) (p api.RoutingPolicy, err error) {
 		var body string
 		if err = r.Scan(&body); err != nil {
 			return p, err

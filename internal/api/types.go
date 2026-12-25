@@ -117,6 +117,8 @@ type Owner struct {
 	InstitutionalApprovalRef string    `json:"institutional_approval_ref,omitempty"`
 	Notes                    string    `json:"notes,omitempty"`
 	CreatedAt                time.Time `json:"created_at"`
+	LocalKeyVaultRef         string    `json:"local_key_vault_ref,omitempty"`
+	ActiveCredentialID       string    `json:"active_credential_id,omitempty"`
 }
 
 type BudgetBucket struct {
@@ -162,20 +164,22 @@ type Account struct {
 
 // Credential metadata only. Secret material lives strictly in OS Vault.
 type Credential struct {
-	ID            string          `json:"id"`
-	AccountID     string          `json:"account_id"`
-	Alias         string          `json:"alias"`
-	VaultRef      string          `json:"vault_ref"`
-	HasSecret     bool            `json:"has_secret"`
-	Priority      int             `json:"priority"`
-	Enabled       bool            `json:"enabled"`
-	State         CredentialState `json:"state"`
-	CooldownUntil *time.Time      `json:"cooldown_until,omitempty"`
-	LastErrorCode string          `json:"last_error_code,omitempty"`
-	LastTestedAt  *time.Time      `json:"last_tested_at,omitempty"`
-	LastUsedAt    *time.Time      `json:"last_used_at,omitempty"`
-	CreatedAt     time.Time       `json:"created_at"`
-	UpdatedAt     time.Time       `json:"updated_at"`
+	ID                 string          `json:"id"`
+	AccountID          string          `json:"account_id"`
+	Alias              string          `json:"alias"`
+	VaultRef           string          `json:"vault_ref"`
+	HasSecret          bool            `json:"has_secret"`
+	Priority           int             `json:"priority"`
+	Enabled            bool            `json:"enabled"`
+	State              CredentialState `json:"state"`
+	CooldownUntil      *time.Time      `json:"cooldown_until,omitempty"`
+	LastErrorCode      string          `json:"last_error_code,omitempty"`
+	LastTestedAt       *time.Time      `json:"last_tested_at,omitempty"`
+	LastUsedAt         *time.Time      `json:"last_used_at,omitempty"`
+	CreatedAt          time.Time       `json:"created_at"`
+	UpdatedAt          time.Time       `json:"updated_at"`
+	CommercialBucketID string          `json:"commercial_bucket_id,omitempty"`
+	HostedBucketID     string          `json:"hosted_bucket_id,omitempty"`
 }
 
 type PerModelCap struct {
@@ -296,24 +300,24 @@ type RequestRecord struct {
 }
 
 type AttemptRecord struct {
-	ID               string          `json:"id"`
-	RequestID        string          `json:"request_id"`
-	LocalRequestID   string          `json:"local_request_id"`
-	AttemptNumber    int             `json:"attempt_number"`
-	AccountID        string          `json:"account_id"`
-	AccountName      string          `json:"account_name,omitempty"`
-	CredentialID     string          `json:"credential_id"`
-	CredentialAlias  string          `json:"credential_alias"`
-	BucketID         string          `json:"bucket_id"`
-	BucketKey        BucketKey       `json:"bucket_key"`
-	ClientName       string          `json:"client_name,omitempty"`
-	UpstreamModel    string          `json:"upstream_model"`
-	Status           AttemptStatus   `json:"status"`
-	HTTPStatus       int             `json:"http_status"`
-	ReasonCode       string          `json:"reason_code,omitempty"`
-	StartedAt        time.Time       `json:"started_at"`
-	FinishedAt       *time.Time      `json:"finished_at,omitempty"`
-	LatencyMs        int64           `json:"latency_ms"`
+	ID                   string          `json:"id"`
+	RequestID            string          `json:"request_id"`
+	LocalRequestID       string          `json:"local_request_id"`
+	AttemptNumber        int             `json:"attempt_number"`
+	AccountID            string          `json:"account_id"`
+	AccountName          string          `json:"account_name,omitempty"`
+	CredentialID         string          `json:"credential_id"`
+	CredentialAlias      string          `json:"credential_alias"`
+	BucketID             string          `json:"bucket_id"`
+	BucketKey            BucketKey       `json:"bucket_key"`
+	ClientName           string          `json:"client_name,omitempty"`
+	UpstreamModel        string          `json:"upstream_model"`
+	Status               AttemptStatus   `json:"status"`
+	HTTPStatus           int             `json:"http_status"`
+	ReasonCode           string          `json:"reason_code,omitempty"`
+	StartedAt            time.Time       `json:"started_at"`
+	FinishedAt           *time.Time      `json:"finished_at,omitempty"`
+	LatencyMs            int64           `json:"latency_ms"`
 	InputTokens          int64           `json:"input_tokens"`
 	OutputTokens         int64           `json:"output_tokens"`
 	CachedTokens         int64           `json:"cached_tokens"`
@@ -322,8 +326,8 @@ type AttemptRecord struct {
 	CostMicroUSD         *int64          `json:"cost_microusd,omitempty"`
 	CacheSavingsMicroUSD int64           `json:"cache_savings_microusd"`
 	CostProvenance       CostProvenance  `json:"cost_provenance"`
-	ReservedMicroUSD int64           `json:"reserved_microusd"`
-	Finalized        bool            `json:"finalized"`
+	ReservedMicroUSD     int64           `json:"reserved_microusd"`
+	Finalized            bool            `json:"finalized"`
 }
 
 type AuditEvent struct {
@@ -469,48 +473,95 @@ type UsageReport struct {
 	UnknownCostCount     int64               `json:"unknown_cost_count"`
 	MeasuredCoverage     float64             `json:"measured_coverage_pct"`
 	CoverageLabel        string              `json:"coverage_label"`
-	Buckets           []BucketStatus      `json:"buckets"`
-	ByModel           []UsageBreakdownRow `json:"by_model"`
-	ByAlias           []UsageBreakdownRow `json:"by_alias"`
-	ByAccount         []UsageBreakdownRow `json:"by_account"`
-	ByBucket          []UsageBreakdownRow `json:"by_bucket"`
-	ByClient          []UsageBreakdownRow `json:"by_client"`
-	ByDay             []UsageDailyRow     `json:"by_day,omitempty"`
+	Buckets              []BucketStatus      `json:"buckets"`
+	ByModel              []UsageBreakdownRow `json:"by_model"`
+	ByAlias              []UsageBreakdownRow `json:"by_alias"`
+	ByAccount            []UsageBreakdownRow `json:"by_account"`
+	ByBucket             []UsageBreakdownRow `json:"by_bucket"`
+	ByClient             []UsageBreakdownRow `json:"by_client"`
+	ByDay                []UsageDailyRow     `json:"by_day,omitempty"`
+}
+
+type KeyPoolStatus struct {
+	Credential      Credential    `json:"credential"`
+	AccountID       string        `json:"account_id"`
+	OwnerID         string        `json:"owner_id"`
+	IsActive        bool          `json:"is_active"`
+	EffectiveStatus string        `json:"effective_status"` // active, rate_limited, cooldown, limit_reached, invalid, paused
+	StatusDetail    string        `json:"status_detail,omitempty"`
+	Commercial      *BucketStatus `json:"commercial,omitempty"`
+	Hosted          *BucketStatus `json:"hosted,omitempty"`
+}
+
+type GlobalBucketPoolSummary struct {
+	BucketKey                  BucketKey `json:"bucket_key"`
+	Name                       string    `json:"name"`
+	DailyLimitMicroUSD         int64     `json:"daily_limit_microusd"`
+	ObservedSpendMicroUSD      int64     `json:"observed_spend_microusd"`
+	ActiveReservedMicroUSD     int64     `json:"active_reserved_microusd"`
+	ProjectedRemainingMicroUSD *int64    `json:"projected_remaining_microusd,omitempty"`
+	RemainingFraction          *float64  `json:"remaining_fraction,omitempty"`
+	ResetAt                    time.Time `json:"reset_at"`
+	SecondsUntilReset          int64     `json:"seconds_until_reset"`
+	HasUnknownCosts            bool      `json:"has_unknown_costs"`
+	KeysTotal                  int       `json:"keys_total"`
+	KeysHealthy                int       `json:"keys_healthy"`
+	KeysRateLimited            int       `json:"keys_rate_limited"`
+	KeysLimitReached           int       `json:"keys_limit_reached"`
+	WarningTriggered           bool      `json:"warning_triggered"`
+	HardStopped                bool      `json:"hard_stopped"`
+}
+
+type PoolGroupSummary struct {
+	Owner                  Owner                   `json:"owner"`
+	LocalKeyMasked         string                  `json:"local_key_masked,omitempty"`
+	HasLocalKey            bool                    `json:"has_local_key"`
+	PoolingEnabled         bool                    `json:"pooling_enabled"`
+	ActiveCredentialID     string                  `json:"active_credential_id,omitempty"`
+	Keys                   []KeyPoolStatus         `json:"keys"`
+	Commercial             GlobalBucketPoolSummary `json:"commercial"`
+	Hosted                 GlobalBucketPoolSummary `json:"hosted"`
+	RequestsToday          int64                   `json:"requests_today"`
+	TotalTokensToday       int64                   `json:"total_tokens_today"`
+	KnownCostTodayMicroUSD int64                   `json:"known_cost_today_microusd"`
 }
 
 type ServiceStatus struct {
-	Running             bool                  `json:"running"`
-	PID                 int                   `json:"pid"`
-	StartedAt           time.Time             `json:"started_at"`
-	UptimeSeconds       int64                 `json:"uptime_seconds"`
-	Version             string                `json:"version"`
-	Profile             string                `json:"profile"`
-	InferenceURL        string                `json:"inference_url"`
-	AnthropicURL        string                `json:"anthropic_url,omitempty"`
-	InferencePort       int                   `json:"inference_port"`
-	ControlEndpoint     string                `json:"control_endpoint"`
-	VaultBackend        string                `json:"vault_backend"`
-	ActiveInFlight      int                   `json:"active_in_flight"`
-	LastRouteReason     string                `json:"last_route_reason,omitempty"`
-	LastRouteModel      string                `json:"last_route_model,omitempty"`
-	LastRouteAlias      string                `json:"last_route_alias,omitempty"`
-	ModelsCachedCount   int                   `json:"models_cached_count"`
-	ModelsStale         bool                  `json:"models_stale"`
-	Buckets             []BucketStatus        `json:"buckets"`
-	AccountsCount       int                   `json:"accounts_count"`
-	CredentialsCount    int                   `json:"credentials_count"`
-	ActiveOwnerID       string                `json:"active_owner_id"`
-	ActiveStrategy      RoutingStrategy       `json:"active_strategy"`
-	FallbackConsent     bool                  `json:"fallback_consent"`
-	ConfirmedClientSeen map[string]time.Time  `json:"confirmed_client_seen,omitempty"`
-	TodayRequests             int64                 `json:"today_requests"`
-	TodayInputTokens          int64                 `json:"today_input_tokens"`
-	TodayOutputTokens         int64                 `json:"today_output_tokens"`
-	TodayCachedTokens         int64                 `json:"today_cached_tokens"`
-	TodayTotalTokens          int64                 `json:"today_total_tokens"`
-	TodayCostMicroUSD         int64                 `json:"today_cost_microusd"`
-	TodayCacheSavingsMicroUSD int64                 `json:"today_cache_savings_microusd"`
-	AccountSummaries          []AccountUsageSummary `json:"account_summaries,omitempty"`
+	Running                   bool                     `json:"running"`
+	PID                       int                      `json:"pid"`
+	StartedAt                 time.Time                `json:"started_at"`
+	UptimeSeconds             int64                    `json:"uptime_seconds"`
+	Version                   string                   `json:"version"`
+	Profile                   string                   `json:"profile"`
+	InferenceURL              string                   `json:"inference_url"`
+	AnthropicURL              string                   `json:"anthropic_url,omitempty"`
+	InferencePort             int                      `json:"inference_port"`
+	ControlEndpoint           string                   `json:"control_endpoint"`
+	VaultBackend              string                   `json:"vault_backend"`
+	ActiveInFlight            int                      `json:"active_in_flight"`
+	LastRouteReason           string                   `json:"last_route_reason,omitempty"`
+	LastRouteModel            string                   `json:"last_route_model,omitempty"`
+	LastRouteAlias            string                   `json:"last_route_alias,omitempty"`
+	ModelsCachedCount         int                      `json:"models_cached_count"`
+	ModelsStale               bool                     `json:"models_stale"`
+	Buckets                   []BucketStatus           `json:"buckets"`
+	AccountsCount             int                      `json:"accounts_count"`
+	CredentialsCount          int                      `json:"credentials_count"`
+	ActiveOwnerID             string                   `json:"active_owner_id"`
+	ActiveStrategy            RoutingStrategy          `json:"active_strategy"`
+	FallbackConsent           bool                     `json:"fallback_consent"`
+	ConfirmedClientSeen       map[string]time.Time     `json:"confirmed_client_seen,omitempty"`
+	TodayRequests             int64                    `json:"today_requests"`
+	TodayInputTokens          int64                    `json:"today_input_tokens"`
+	TodayOutputTokens         int64                    `json:"today_output_tokens"`
+	TodayCachedTokens         int64                    `json:"today_cached_tokens"`
+	TodayTotalTokens          int64                    `json:"today_total_tokens"`
+	TodayCostMicroUSD         int64                    `json:"today_cost_microusd"`
+	TodayCacheSavingsMicroUSD int64                    `json:"today_cache_savings_microusd"`
+	AccountSummaries          []AccountUsageSummary    `json:"account_summaries,omitempty"`
+	GlobalCommercial          *GlobalBucketPoolSummary `json:"global_commercial,omitempty"`
+	GlobalHosted              *GlobalBucketPoolSummary `json:"global_hosted,omitempty"`
+	Groups                    []PoolGroupSummary       `json:"groups,omitempty"`
 }
 
 // ControlEvent is pushed over the control SSE stream to keep GUI, TUI, and CLI live-synced.

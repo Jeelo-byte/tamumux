@@ -44,6 +44,16 @@ func (m *Model) rows() []row {
 	case Overview:
 		return m.overviewRows()
 	case Keys:
+		if len(m.data.groups) > 0 {
+			now := time.Now()
+			for _, group := range orderedGroups(m.data.groups) {
+				rows = append(rows, groupRow(group, now))
+				for _, key := range group.Keys {
+					rows = append(rows, groupKeyRow(group, key, now))
+				}
+			}
+			return rows
+		}
 		for _, account := range m.data.accounts {
 			state := "PAUSED"
 			if account.Enabled {
@@ -190,9 +200,11 @@ func budgetRow(status api.BucketStatus) row {
 		detail: status.Bucket.ID + " " + status.EvidenceLabel + " " + status.CoverageLabel, payload: status}
 }
 
+const legacyKeysFooter = "a add · n acct · t test · x repl · e edit · p pause · d del · r rot · P pool"
+
 var footer = [...]string{
 	"Enter detail · a add · m models · o setup · b snap · l key · r rot · s stop",
-	"a add · n acct · t test · x repl · e edit · p pause · d del · r rot · P pool",
+	"g new group · a add key · A active · L limits · l local key · r rot · t test · x repl · e rename · p pause · d del · P pool",
 	"r refresh · Enter simulate · p set price · y sync prices · s strategy · P pool",
 	"t today · m month · d 30 days · b snapshot",
 	"Enter details · / filter",
@@ -234,13 +246,16 @@ func (m *Model) View() string {
 		}
 		tabs = append(tabs, label)
 	}
-	body := m.body(max(1, height-6))
+	controls := m.controls()
+	controlLines := wrapLines(controls, width)
+	footerHeight := len(controlLines) + 2
+	body := m.body(max(1, height-3-footerHeight))
 	content := append([]string{heading, strings.Join(tabs, "  "), ""}, body...)
-	for len(content) < height-3 {
+	for len(content) < height-footerHeight {
 		content = append(content, "")
 	}
-	if len(content) > max(0, height-3) {
-		content = content[:max(0, height-3)]
+	if len(content) > max(0, height-footerHeight) {
+		content = content[:max(0, height-footerHeight)]
 	}
 	feedback := m.feedback
 	if m.searching {
@@ -248,14 +263,9 @@ func (m *Model) View() string {
 	} else if m.search != "" {
 		feedback = "Filter: " + m.search
 	}
-	controls := footer[m.view]
-	if m.offline {
-		controls = "Enter or s start service"
-	}
-	if m.detail != "" {
-		controls = "↑/↓ or j/k scroll · Esc close"
-	}
-	content = append(content, feedback, controls, "Tab switch view · ↑/↓ or j/k move · / search · ? help · q quit")
+	content = append(content, feedback)
+	content = append(content, controlLines...)
+	content = append(content, "Tab switch view · ↑/↓ or j/k move · / search · ? help · q quit")
 	if len(content) > height {
 		content = content[:height]
 	}
@@ -266,6 +276,19 @@ func (m *Model) View() string {
 		content[0] = lipgloss.NewStyle().Bold(true).Render(content[0])
 	}
 	return strings.Join(content, "\n")
+}
+
+func (m *Model) controls() string {
+	switch {
+	case m.detail != "":
+		return "↑/↓ or j/k scroll · Esc close"
+	case m.offline:
+		return "Enter or s start service"
+	case m.view == Keys && len(m.data.groups) == 0:
+		return "g new group · " + legacyKeysFooter
+	default:
+		return footer[m.view]
+	}
 }
 
 func terminalText(value string) string {
@@ -286,7 +309,7 @@ func (m *Model) body(height int) []string {
 	case m.form != nil:
 		lines := []string{m.form.title}
 		if m.form.note != "" {
-			lines = append(lines, strings.Split(m.form.note, "\n")...)
+			lines = append(lines, wrapLines(m.form.note, max(1, m.size.Width))...)
 		}
 		lines = append(lines, "")
 		for i, f := range m.form.fields {
@@ -302,12 +325,20 @@ func (m *Model) body(height int) []string {
 		}
 		return append(lines, "", "Tab next field · Enter continue/save · Ctrl+U clear · Esc cancel")
 	case m.showHelp:
-		return []string{"Keyboard shortcuts", "", "1 - 7             Jump to view", "Tab / Shift+Tab   Next / previous view",
+		lines := []string{"Keyboard shortcuts", ""}
+		if m.view == Keys {
+			lines = append(lines, wrapLines(footer[Keys], max(1, m.size.Width))...)
+			if len(m.data.groups) == 0 {
+				lines = append(lines, "n new account · e edit account or key priority")
+			}
+			lines = append(lines, "T test all keys · Enter details or activate key in single-key mode", "")
+		}
+		return append(lines, "1 - 7             Jump to view", "Tab / Shift+Tab   Next / previous view",
 			"↑ / ↓ or k / j    Move selection", "Enter            Open or run selected action",
 			"/                Filter the current list", "Esc              Close dialog or clear filter",
 			"F5               Refresh the current view", "U                Apply available update",
-			"?                Toggle help", "q / Ctrl+C       Quit", "",
-			footer[m.view]}
+			"?                Toggle help", "q / Ctrl+C       Quit", "", m.controls())
+
 	case m.detail != "":
 		detail := m.detail
 		if m.overviewDetail != "" {
@@ -331,6 +362,9 @@ func (m *Model) body(height int) []string {
 		empty = "No budget buckets or accounts available."
 	case Keys:
 		header = []string{"Accounts and keys (1 TAMU key covers Commercial $20/day + Hosted $100/day)"}
+		if len(m.data.groups) > 0 {
+			header = []string{"Groups / Pools"}
+		}
 		if m.data.routing.ExperimentalMultiAccountPool {
 			header = append(header, "[EXPERIMENTAL POOLING ON]  Multi-account pooling enabled (P to disable)")
 		}
@@ -393,20 +427,30 @@ func (m *Model) body(height int) []string {
 		return append(header, "", empty)
 	}
 	room := max(1, height-len(header)-1)
-	if m.view == Overview {
-		room = max(1, room/2)
+	showSecondary := room > 1
+	rowHeight := func(r row) int {
+		if r.secondary != "" && showSecondary {
+			return 2
+		}
+		return 1
 	}
-	start := max(0, m.selection-room+1)
+	start := min(m.selection, len(rows)-1)
+	used := rowHeight(rows[start])
+	for start > 0 && used+rowHeight(rows[start-1]) <= room {
+		start--
+		used += rowHeight(rows[start])
+	}
 	lines := append(header, "")
-	for i := start; i < len(rows) && i < start+room; i++ {
+	for i := start; i < len(rows) && room >= rowHeight(rows[i]); i++ {
 		marker := "  "
 		if i == m.selection {
 			marker = "› "
 		}
 		lines = append(lines, marker+rows[i].text)
-		if rows[i].secondary != "" {
+		if rowHeight(rows[i]) == 2 {
 			lines = append(lines, "    "+rows[i].secondary)
 		}
+		room -= rowHeight(rows[i])
 	}
 	return lines
 }

@@ -480,6 +480,151 @@ func exactMatchOnly(key string) bool {
 	return strings.HasPrefix(key, "gpt-5") || strings.HasPrefix(key, "gpt-6") || strings.HasPrefix(key, "claude-")
 }
 
+func isAuthoritativeBucket(key api.BucketKey) bool {
+	return key == api.BucketCommercialCloud || key == api.BucketTAMUSHosted
+}
+
+func lookupUserPrice(userPrices []api.ModelPrice, trimmed, norm string) *api.ModelPrice {
+	for i := range userPrices {
+		if strings.EqualFold(userPrices[i].ModelID, trimmed) {
+			return &userPrices[i]
+		}
+	}
+	bestIdx := -1
+	bestLen := -1
+	for i := range userPrices {
+		keyNorm := normalizeModelID(userPrices[i].ModelID)
+		if keyNorm == "" || keyNorm != norm {
+			continue
+		}
+		if len(keyNorm) > bestLen {
+			bestLen = len(keyNorm)
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 {
+		return nil
+	}
+	return &userPrices[bestIdx]
+}
+
+func lookupDefaultCatalogBucket(modelID string) api.BucketKey {
+	trimmed := strings.TrimSpace(modelID)
+	norm := normalizeModelID(trimmed)
+	if norm == "" {
+		return ""
+	}
+	for _, e := range defaultCatalog {
+		exactOnly := exactMatchOnly(e.key)
+		if norm == e.normKey || (!exactOnly && strings.HasPrefix(norm, e.normKey+"-")) {
+			return e.bucketKey
+		}
+	}
+	return ""
+}
+
+func hasAnyPrefix(s string, prefixes []string) bool {
+	for _, p := range prefixes {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func equalsOrHasPrefix(s, token string) bool {
+	return s == token || strings.HasPrefix(s, token)
+}
+
+func classifyByFamily(trimmed string) api.BucketKey {
+	lower := strings.ToLower(trimmed)
+	norm := normalizeModelID(trimmed)
+
+	if hasAnyPrefix(lower, []string{
+		"tamu:",
+		"tamus.",
+		"meta-models/",
+		"meta-llama/",
+		"mistralai/",
+		"nvidia/",
+		"ornith-ai/",
+		"poolside/",
+		"google/gemma",
+		"google/embeddinggemma",
+	}) {
+		return api.BucketTAMUSHosted
+	}
+	for _, token := range []string{
+		"tamu:",
+		"tamu-",
+		"study-mode",
+		"muse-glimmer",
+		"mistral-medium",
+		"mistral-small",
+		"codestral",
+		"nvidia-nemotron",
+		"nemotron",
+		"ornith-",
+		"laguna-",
+		"gemma-",
+		"embeddinggemma",
+		"llama-",
+		"deepseek-",
+		"qwen",
+		"gpt-oss-",
+	} {
+		if equalsOrHasPrefix(norm, token) {
+			return api.BucketTAMUSHosted
+		}
+	}
+
+	if hasAnyPrefix(lower, []string{
+		"anthropic/",
+		"anthropic.",
+		"global.anthropic.",
+		"us.anthropic.",
+		"openai/",
+		"azure/",
+		"bedrock/",
+	}) {
+		return api.BucketCommercialCloud
+	}
+	if strings.HasPrefix(norm, "claude-") ||
+		(strings.HasPrefix(norm, "gpt-") && !strings.HasPrefix(norm, "gpt-oss-")) ||
+		norm == "o1" || strings.HasPrefix(norm, "o1-") ||
+		norm == "o3" || strings.HasPrefix(norm, "o3-") ||
+		norm == "o4" || strings.HasPrefix(norm, "o4-") ||
+		strings.HasPrefix(norm, "gemini-") ||
+		strings.HasPrefix(norm, "text-embedding-") ||
+		strings.HasPrefix(norm, "chatgpt-") ||
+		strings.HasPrefix(norm, "nova-") {
+		return api.BucketCommercialCloud
+	}
+	return api.BucketUnknown
+}
+
+// ClassifyModelBucket determines which TAMU budget bucket (commercial_cloud,
+// tamus_hosted, or unknown) a model belongs to.
+// Precedence: userPrices override > syncedCatalog > embedded catalog > family/prefix rules.
+func ClassifyModelBucket(modelID string, userPrices, syncedCatalog []api.ModelPrice) api.BucketKey {
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed == "" {
+		return api.BucketUnknown
+	}
+	norm := normalizeModelID(trimmed)
+
+	if p := lookupUserPrice(userPrices, trimmed, norm); p != nil && isAuthoritativeBucket(p.BucketKey) {
+		return p.BucketKey
+	}
+	if p := LookupPriceInCatalog(syncedCatalog, trimmed, ""); p != nil && isAuthoritativeBucket(p.BucketKey) {
+		return p.BucketKey
+	}
+	if bucket := lookupDefaultCatalogBucket(trimmed); isAuthoritativeBucket(bucket) {
+		return bucket
+	}
+	return classifyByFamily(trimmed)
+}
+
 // LookupPriceInCatalog matches modelID against a synced online catalog slice
 // using the same normalization and longest-key precedence as LookupDefaultPrice.
 func LookupPriceInCatalog(catalog []api.ModelPrice, modelID string, bucketKey api.BucketKey) *api.ModelPrice {

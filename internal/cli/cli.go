@@ -169,6 +169,8 @@ func (a *app) dispatch(args []string) error {
 	switch name {
 	case "owners":
 		return a.owners(args)
+	case "groups":
+		return a.groups(args)
 	case "accounts":
 		return a.accounts(args)
 	case "keys":
@@ -344,11 +346,12 @@ var helpText = map[string]string{
 Open the terminal dashboard by running tamumux in an interactive terminal.
 
   init, start, stop, status, doctor, version
-  owners, accounts, keys, models, routes, limits, usage
+  owners, groups, accounts, keys, models, routes, limits, usage
   connections, connect, disconnect, opencode, events, logs, update
 
 Use tamumux COMMAND --help for command help.`,
 	"owners":      "owners list | add NAME [--kind individual|org_pool] [--approval-ref REF] [--notes NOTES]",
+	"groups":      "groups list | add NAME | rename ID NAME | remove ID --yes | add-key GROUP_ID ALIAS [--key-stdin] [--test] | set-active GROUP_ID CRED_ID | local-key GROUP_ID | rotate-key GROUP_ID --yes | limits GROUP_ID [--commercial DOLLARS] [--hosted DOLLARS] [--warn PCT] [--hard-cap true|false]",
 	"accounts":    "accounts list | add NAME --bucket ID [--owner ID] | rename ID NAME | enable ID | pause ID | priority ID NUMBER | remove ID --yes",
 	"keys":        "keys list | add ACCOUNT ALIAS [--key-stdin] | test ID | replace ID [--key-stdin] | prioritize ID NUMBER | disable ID | enable ID | remove ID --yes | local-copy | rotate-local --yes",
 	"models":      "models list | refresh | price-list | price-sync | price-set MODEL --input MICROUSD --output MICROUSD [--cached MICROUSD] [--bucket KEY] [--source LABEL] | price-reset PRICE_ID",

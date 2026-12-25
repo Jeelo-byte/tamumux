@@ -18,6 +18,7 @@ import (
 	"github.com/jeelo-byte/tamumux/internal/config"
 	"github.com/jeelo-byte/tamumux/internal/ipc"
 	"github.com/jeelo-byte/tamumux/internal/mocktamu"
+	"github.com/jeelo-byte/tamumux/internal/store"
 	"github.com/jeelo-byte/tamumux/internal/vault"
 )
 
@@ -36,6 +37,7 @@ type fixture struct {
 	v           *vault.MemoryVault
 	mock        *mocktamu.Server
 	policy      api.RoutingPolicy
+	owners      []api.Owner
 	accounts    []api.Account
 	creds       []api.Credential
 	buckets     map[string]api.BudgetBucket
@@ -56,11 +58,11 @@ func setup(t *testing.T, opts mocktamu.Options) *fixture {
 	t.Helper()
 	m := mocktamu.NewServer(opts)
 	t.Cleanup(m.Close)
-	f := &fixture{mock: m, v: vault.NewMemoryVault(), policy: api.RoutingPolicy{ActiveOwnerID: "owner", MaxAttempts: 4, FallbackAccountID: "hosted", FallbackModel: "mock-hosted"}, buckets: map[string]api.BudgetBucket{}, pins: map[string][3]string{}, invalid: map[string]bool{}, cooldown: map[string]time.Time{}, exhausted: map[string]time.Time{}, finished: make(chan AttemptOutcome, 100)}
+	f := &fixture{mock: m, v: vault.NewMemoryVault(), policy: api.RoutingPolicy{ActiveOwnerID: store.DefaultOwnerID, MaxAttempts: 4, FallbackAccountID: "hosted", FallbackModel: "mock-hosted"}, buckets: map[string]api.BudgetBucket{}, pins: map[string][3]string{}, invalid: map[string]bool{}, cooldown: map[string]time.Time{}, exhausted: map[string]time.Time{}, finished: make(chan AttemptOutcome, 100)}
 	for i, id := range []string{"commercial", "hosted"} {
 		bucket := []api.BucketKey{api.BucketCommercialCloud, api.BucketTAMUSHosted}[i]
-		f.buckets[id] = api.BudgetBucket{ID: id, OwnerID: "owner", BucketKey: bucket, ResetTimezone: "America/Chicago"}
-		f.accounts = append(f.accounts, api.Account{ID: id, OwnerID: "owner", BudgetBucketID: id, Enabled: true, ProviderType: api.ProviderMock, BaseURL: m.URL(), UpstreamPrefix: "/openai", SupportsResponses: true, SupportsStreaming: true, SupportsTools: true, FallbackEligible: true})
+		f.buckets[id] = api.BudgetBucket{ID: id, OwnerID: store.DefaultOwnerID, BucketKey: bucket, ResetTimezone: "America/Chicago"}
+		f.accounts = append(f.accounts, api.Account{ID: id, OwnerID: store.DefaultOwnerID, BudgetBucketID: id, Enabled: true, ProviderType: api.ProviderMock, BaseURL: m.URL(), UpstreamPrefix: "/openai", SupportsResponses: true, SupportsStreaming: true, SupportsTools: true, FallbackEligible: true})
 	}
 	_ = f.v.Set(localKeyRef, local)
 	for i, k := range []string{keyA, keyB, "upstream-private-C"} {
@@ -79,6 +81,7 @@ func setup(t *testing.T, opts mocktamu.Options) *fixture {
 	return f
 }
 func (f *fixture) GetRoutingPolicy() (api.RoutingPolicy, error) { return f.policy, nil }
+func (f *fixture) ListOwners() ([]api.Owner, error)             { return f.owners, nil }
 func (f *fixture) ListAccounts() ([]api.Account, error)         { return f.accounts, nil }
 func (f *fixture) ListCredentials() ([]api.Credential, error)   { return f.creds, nil }
 func (f *fixture) GetAccount(id string) (api.Account, error) {
@@ -147,6 +150,9 @@ func (f *fixture) SelectAndReserve(ctx context.Context, q RouteRequest) (*Reserv
 				continue
 			}
 			a, _ := f.GetAccount(c.AccountID)
+			if q.OwnerID != "" && a.OwnerID != q.OwnerID {
+				continue
+			}
 			if target := a.ModelAliases[model]; target != "" {
 				model = target
 			}

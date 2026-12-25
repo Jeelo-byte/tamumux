@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,26 +49,26 @@ type Daemon struct {
 	updating     atomic.Bool
 	bus          *ipc.EventBus
 
-	lock         *ipc.InstanceLock
-	controlLn    net.Listener
-	controlSrv   *http.Server
-	inferenceLn  net.Listener
-	inferenceSrv *http.Server
+	lock              *ipc.InstanceLock
+	controlLn         net.Listener
+	controlSrv        *http.Server
+	inferenceLn       net.Listener
+	inferenceSrv      *http.Server
 	helperPath        string
 	installDir        string
 	pricingHTTPClient *http.Client
 	pricingSyncMu     sync.Mutex
 	ephemeral         bool
 	startedAt         time.Time
-	shutdownOnce sync.Once
-	shutdownCh   chan struct{}
+	shutdownOnce      sync.Once
+	shutdownCh        chan struct{}
 }
 
 type DaemonOptions struct {
-	Profile           string
-	PortOverride      int
-	EphemeralPort     bool
-	VaultOverride     vault.Store
+	Profile            string
+	PortOverride       int
+	EphemeralPort      bool
+	VaultOverride      vault.Store
 	UpdatePublicKey    string
 	UpdateManifestURL  string
 	PricingCatalogHTTP *http.Client
@@ -136,6 +137,16 @@ func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
 			_ = st.Close()
 		}
 	}()
+
+	owners, err := st.ListOwners()
+	if err != nil {
+		return nil, fmt.Errorf("list owners: %w", err)
+	}
+	for _, owner := range owners {
+		if _, err := ensureGroupLocalKey(v, owner); err != nil {
+			return nil, fmt.Errorf("ensure group local key for %s: %w", owner.ID, err)
+		}
+	}
 
 	// Recover any attempts left dangling from an unclean crash without double-charging.
 	_, _ = st.RecoverInterrupted()
@@ -247,18 +258,18 @@ func StartDaemon(ctx context.Context, opts DaemonOptions) (*Daemon, error) {
 	}
 
 	d := &Daemon{
-		paths:        paths,
-		settings:     settings,
-		store:        st,
-		vault:        v,
-		router:       eng,
-		gateway:      gw,
-		integrations: integrations.NewManager(paths),
-		updater:      upd,
-		bus:          bus,
-		lock:         lock,
-		controlLn:    ctrlLn,
-		inferenceLn:  infLn,
+		paths:             paths,
+		settings:          settings,
+		store:             st,
+		vault:             v,
+		router:            eng,
+		gateway:           gw,
+		integrations:      integrations.NewManager(paths),
+		updater:           upd,
+		bus:               bus,
+		lock:              lock,
+		controlLn:         ctrlLn,
+		inferenceLn:       infLn,
 		helperPath:        helperPath,
 		installDir:        installDir,
 		pricingHTTPClient: opts.PricingCatalogHTTP,
@@ -530,7 +541,8 @@ func (d *Daemon) buildStatus(ctx context.Context) api.ServiceStatus {
 	policy, _ := d.store.GetRoutingPolicy()
 	models, stale := d.gateway.CachedModels()
 	lastReason, lastModel, lastAlias := d.gateway.LastRoute()
-	today, _ := d.store.QueryUsage(api.UsageQuery{Range: "today", OwnerID: policy.ActiveOwnerID}, time.Now().UTC())
+	today, _ := d.store.QueryUsage(api.UsageQuery{Range: "today"}, time.Now().UTC())
+	groups, globalComm, globalHosted := d.buildGroupSummaries(ctx)
 
 	bucketByID := make(map[string]api.BucketStatus, len(buckets))
 	for _, b := range buckets {
@@ -578,30 +590,30 @@ func (d *Daemon) buildStatus(ctx context.Context) api.ServiceStatus {
 	}
 
 	return api.ServiceStatus{
-		Running:             true,
-		PID:                 os.Getpid(),
-		StartedAt:           d.startedAt,
-		UptimeSeconds:       int64(time.Since(d.startedAt).Seconds()),
-		Version:             version.Version,
-		Profile:             d.paths.Profile,
-		InferenceURL:        fmt.Sprintf("http://127.0.0.1:%d/v1", port),
-		AnthropicURL:        fmt.Sprintf("http://127.0.0.1:%d", port),
-		InferencePort:       port,
-		ControlEndpoint:     d.paths.ControlSocket,
-		VaultBackend:        d.vault.BackendName(),
-		ActiveInFlight:      d.router.ActiveInFlight(),
-		LastRouteReason:     lastReason,
-		LastRouteModel:      lastModel,
-		LastRouteAlias:      lastAlias,
-		ModelsCachedCount:   len(models),
-		ModelsStale:         stale,
-		Buckets:             buckets,
-		AccountsCount:       len(accounts),
-		CredentialsCount:    len(creds),
-		ActiveOwnerID:       policy.ActiveOwnerID,
-		ActiveStrategy:      policy.DefaultStrategy,
-		FallbackConsent:     policy.FallbackConsent,
-		ConfirmedClientSeen: d.gateway.ConfirmedClients(),
+		Running:                   true,
+		PID:                       os.Getpid(),
+		StartedAt:                 d.startedAt,
+		UptimeSeconds:             int64(time.Since(d.startedAt).Seconds()),
+		Version:                   version.Version,
+		Profile:                   d.paths.Profile,
+		InferenceURL:              fmt.Sprintf("http://127.0.0.1:%d/v1", port),
+		AnthropicURL:              fmt.Sprintf("http://127.0.0.1:%d", port),
+		InferencePort:             port,
+		ControlEndpoint:           d.paths.ControlSocket,
+		VaultBackend:              d.vault.BackendName(),
+		ActiveInFlight:            d.router.ActiveInFlight(),
+		LastRouteReason:           lastReason,
+		LastRouteModel:            lastModel,
+		LastRouteAlias:            lastAlias,
+		ModelsCachedCount:         len(models),
+		ModelsStale:               stale,
+		Buckets:                   buckets,
+		AccountsCount:             len(accounts),
+		CredentialsCount:          len(creds),
+		ActiveOwnerID:             policy.ActiveOwnerID,
+		ActiveStrategy:            policy.DefaultStrategy,
+		FallbackConsent:           policy.FallbackConsent,
+		ConfirmedClientSeen:       d.gateway.ConfirmedClients(),
 		TodayRequests:             today.TotalRequests,
 		TodayInputTokens:          today.InputTokens,
 		TodayOutputTokens:         today.OutputTokens,
@@ -610,7 +622,385 @@ func (d *Daemon) buildStatus(ctx context.Context) api.ServiceStatus {
 		TodayCostMicroUSD:         today.KnownCostMicroUSD,
 		TodayCacheSavingsMicroUSD: today.CacheSavingsMicroUSD,
 		AccountSummaries:          summaries,
+		GlobalCommercial:          globalComm,
+		GlobalHosted:              globalHosted,
+		Groups:                    groups,
 	}
+}
+
+func groupLocalKeyRef(owner api.Owner) string {
+	if owner.LocalKeyVaultRef != "" {
+		return owner.LocalKeyVaultRef
+	}
+	if owner.ID == store.DefaultOwnerID {
+		return localKeyVaultRef
+	}
+	return "local_key_group_" + owner.ID
+}
+
+func ensureGroupLocalKey(v vault.Store, owner api.Owner) (string, error) {
+	ref := groupLocalKeyRef(owner)
+	key, err := v.Get(ref)
+	if err == nil {
+		return key, nil
+	}
+	if !errors.Is(err, vault.ErrNotFound) {
+		return "", err
+	}
+	key, err = vault.GenerateLocalBearerKey()
+	if err != nil {
+		return "", err
+	}
+	if err := v.Set(ref, key); err != nil {
+		return "", err
+	}
+	return key, nil
+}
+
+func maskLocalKey(k string) string {
+	if k == "" {
+		return ""
+	}
+	tail := ""
+	if len(k) > 4 {
+		tail = k[len(k)-4:]
+	}
+	return "tmx_local_••••••••" + tail
+}
+
+func isThrottleCode(code string) bool {
+	s := strings.ToLower(code)
+	return strings.Contains(s, "429") || strings.Contains(s, "rate_limit") || strings.Contains(s, "throttl")
+}
+
+func isBucketLimitReached(bs *api.BucketStatus, now time.Time) bool {
+	if bs == nil {
+		return false
+	}
+	if bs.Bucket.ExhaustedUntil != nil && bs.Bucket.ExhaustedUntil.After(now) {
+		return true
+	}
+	if bs.HardStopped {
+		return true
+	}
+	if bs.Bucket.DailyLimitMicroUSD > 0 && bs.LocalSpendWindowMicroUSD >= bs.Bucket.DailyLimitMicroUSD {
+		return true
+	}
+	if bs.ProjectedRemainingMicroUSD != nil && *bs.ProjectedRemainingMicroUSD <= 0 {
+		return true
+	}
+	return false
+}
+
+func lookupBucketStatus(bucketByID map[string]api.BucketStatus, id string) *api.BucketStatus {
+	if id == "" {
+		return nil
+	}
+	bs, ok := bucketByID[id]
+	if !ok {
+		return nil
+	}
+	return &bs
+}
+
+func credentialBucketStatuses(c api.Credential, acc api.Account, bucketByID map[string]api.BucketStatus) (comm, host *api.BucketStatus) {
+	comm = lookupBucketStatus(bucketByID, c.CommercialBucketID)
+	if comm == nil {
+		if accBS := lookupBucketStatus(bucketByID, acc.BudgetBucketID); accBS != nil && accBS.Bucket.BucketKey == api.BucketCommercialCloud {
+			comm = accBS
+		}
+	}
+	host = lookupBucketStatus(bucketByID, c.HostedBucketID)
+	if host == nil {
+		if accBS := lookupBucketStatus(bucketByID, acc.BudgetBucketID); accBS != nil && accBS.Bucket.BucketKey == api.BucketTAMUSHosted {
+			host = accBS
+		}
+	}
+	return comm, host
+}
+
+func credentialEffectiveStatus(c api.Credential, comm, host *api.BucketStatus, now time.Time) (string, string) {
+	if !c.Enabled || c.State == api.CredStateDisabled {
+		return "paused", ""
+	}
+	if c.State == api.CredStateInvalid {
+		return "invalid", ""
+	}
+	if c.State == api.CredStateCooldown && c.CooldownUntil != nil && c.CooldownUntil.After(now) && isThrottleCode(c.LastErrorCode) {
+		return "rate_limited", ""
+	}
+	if c.State == api.CredStateCooldown && (c.CooldownUntil == nil || c.CooldownUntil.After(now)) {
+		return "cooldown", ""
+	}
+	commExhausted := isBucketLimitReached(comm, now)
+	hostExhausted := isBucketLimitReached(host, now)
+	if commExhausted || hostExhausted {
+		detail := "Commercial & Hosted limit reached"
+		switch {
+		case commExhausted && !hostExhausted:
+			detail = "Commercial limit reached"
+		case hostExhausted && !commExhausted:
+			detail = "Hosted limit reached"
+		}
+		return "limit_reached", detail
+	}
+	return "active", ""
+}
+
+func ownerDefaultPoolBucket(buckets []api.BucketStatus, ownerID string, key api.BucketKey) *api.BucketStatus {
+	for i := range buckets {
+		if buckets[i].Bucket.OwnerID == ownerID && buckets[i].Bucket.BucketKey == key && buckets[i].Bucket.ProviderType == api.ProviderTAMU {
+			bs := buckets[i]
+			return &bs
+		}
+	}
+	return nil
+}
+
+func collectUniqueBuckets(keys []api.KeyPoolStatus, commercial bool) []api.BucketStatus {
+	seen := map[string]bool{}
+	out := make([]api.BucketStatus, 0, len(keys))
+	for _, k := range keys {
+		var bs *api.BucketStatus
+		if commercial {
+			bs = k.Commercial
+		} else {
+			bs = k.Hosted
+		}
+		if bs == nil || seen[bs.Bucket.ID] {
+			continue
+		}
+		seen[bs.Bucket.ID] = true
+		out = append(out, *bs)
+	}
+	return out
+}
+
+func aggregateBucketPool(key api.BucketKey, name string, buckets []api.BucketStatus, keys []api.KeyPoolStatus, commercial bool, now time.Time) api.GlobalBucketPoolSummary {
+	sum := api.GlobalBucketPoolSummary{BucketKey: key, Name: name, KeysTotal: len(keys)}
+	allRemainingKnown := len(buckets) > 0
+	var remaining int64
+	hardStoppedAll := len(buckets) > 0
+	for _, bs := range buckets {
+		sum.DailyLimitMicroUSD += bs.Bucket.DailyLimitMicroUSD
+		sum.ObservedSpendMicroUSD += bs.LocalSpendWindowMicroUSD
+		sum.ActiveReservedMicroUSD += bs.ActiveReservedMicroUSD
+		if bs.ProjectedRemainingMicroUSD == nil {
+			allRemainingKnown = false
+		} else {
+			remaining += *bs.ProjectedRemainingMicroUSD
+		}
+		if bs.HasUnknownCosts {
+			sum.HasUnknownCosts = true
+		}
+		if bs.WarningTriggered {
+			sum.WarningTriggered = true
+		}
+		if !bs.HardStopped {
+			hardStoppedAll = false
+		}
+		if !bs.ResetAt.IsZero() && (sum.ResetAt.IsZero() || bs.ResetAt.Before(sum.ResetAt)) {
+			sum.ResetAt = bs.ResetAt
+			sum.SecondsUntilReset = bs.SecondsUntilReset
+		}
+	}
+	sum.HardStopped = hardStoppedAll
+	if allRemainingKnown {
+		sum.ProjectedRemainingMicroUSD = &remaining
+		if sum.DailyLimitMicroUSD > 0 {
+			frac := float64(remaining) / float64(sum.DailyLimitMicroUSD)
+			sum.RemainingFraction = &frac
+		}
+	}
+	for _, k := range keys {
+		switch k.EffectiveStatus {
+		case "active":
+			sum.KeysHealthy++
+		case "rate_limited":
+			sum.KeysRateLimited++
+		}
+		var side *api.BucketStatus
+		if commercial {
+			side = k.Commercial
+		} else {
+			side = k.Hosted
+		}
+		if k.EffectiveStatus == "limit_reached" || isBucketLimitReached(side, now) {
+			sum.KeysLimitReached++
+		}
+	}
+	return sum
+}
+
+func aggregateGlobalPool(key api.BucketKey, name string, groups []api.PoolGroupSummary, commercial bool) *api.GlobalBucketPoolSummary {
+	sum := api.GlobalBucketPoolSummary{BucketKey: key, Name: name}
+	allRemainingKnown := len(groups) > 0
+	var remaining int64
+	hardStoppedAll := len(groups) > 0
+	for _, g := range groups {
+		var src api.GlobalBucketPoolSummary
+		if commercial {
+			src = g.Commercial
+		} else {
+			src = g.Hosted
+		}
+		sum.DailyLimitMicroUSD += src.DailyLimitMicroUSD
+		sum.ObservedSpendMicroUSD += src.ObservedSpendMicroUSD
+		sum.ActiveReservedMicroUSD += src.ActiveReservedMicroUSD
+		sum.KeysTotal += src.KeysTotal
+		sum.KeysHealthy += src.KeysHealthy
+		sum.KeysRateLimited += src.KeysRateLimited
+		sum.KeysLimitReached += src.KeysLimitReached
+		if src.ProjectedRemainingMicroUSD == nil {
+			allRemainingKnown = false
+		} else {
+			remaining += *src.ProjectedRemainingMicroUSD
+		}
+		if src.HasUnknownCosts {
+			sum.HasUnknownCosts = true
+		}
+		if src.WarningTriggered {
+			sum.WarningTriggered = true
+		}
+		if !src.HardStopped {
+			hardStoppedAll = false
+		}
+		if !src.ResetAt.IsZero() && (sum.ResetAt.IsZero() || src.ResetAt.Before(sum.ResetAt)) {
+			sum.ResetAt = src.ResetAt
+			sum.SecondsUntilReset = src.SecondsUntilReset
+		}
+	}
+	sum.HardStopped = hardStoppedAll
+	if allRemainingKnown {
+		sum.ProjectedRemainingMicroUSD = &remaining
+		if sum.DailyLimitMicroUSD > 0 {
+			frac := float64(remaining) / float64(sum.DailyLimitMicroUSD)
+			sum.RemainingFraction = &frac
+		}
+	}
+	return &sum
+}
+
+func (d *Daemon) buildGroupSummaries(ctx context.Context) ([]api.PoolGroupSummary, *api.GlobalBucketPoolSummary, *api.GlobalBucketPoolSummary) {
+	now := time.Now().UTC()
+	owners, _ := d.store.ListOwners()
+	buckets, _ := d.router.BucketStatuses(ctx)
+	accounts, _ := d.store.ListAccounts()
+	creds, _ := d.store.ListCredentials()
+	policy, _ := d.store.GetRoutingPolicy()
+	today, _ := d.store.QueryUsage(api.UsageQuery{Range: "today"}, now)
+
+	bucketByID := make(map[string]api.BucketStatus, len(buckets))
+	for _, b := range buckets {
+		bucketByID[b.Bucket.ID] = b
+	}
+	accountByID := make(map[string]api.Account, len(accounts))
+	accountsByOwner := make(map[string][]api.Account, len(owners))
+	for _, acc := range accounts {
+		accountByID[acc.ID] = acc
+		accountsByOwner[acc.OwnerID] = append(accountsByOwner[acc.OwnerID], acc)
+	}
+	usageByAccount := make(map[string]api.UsageBreakdownRow, len(today.ByAccount))
+	for _, row := range today.ByAccount {
+		usageByAccount[row.Key] = row
+	}
+
+	groups := make([]api.PoolGroupSummary, 0, len(owners))
+	for _, owner := range owners {
+		ownerCreds := make([]api.Credential, 0)
+		for _, c := range creds {
+			acc, ok := accountByID[c.AccountID]
+			if ok && acc.OwnerID == owner.ID {
+				ownerCreds = append(ownerCreds, c)
+			}
+		}
+		sortCredentials(ownerCreds)
+
+		firstEnabledID := ""
+		for _, c := range ownerCreds {
+			if c.Enabled {
+				firstEnabledID = c.ID
+				break
+			}
+		}
+
+		keys := make([]api.KeyPoolStatus, 0, len(ownerCreds))
+		for _, c := range ownerCreds {
+			acc := accountByID[c.AccountID]
+			comm, host := credentialBucketStatuses(c, acc, bucketByID)
+			status, detail := credentialEffectiveStatus(c, comm, host, now)
+			isActive := owner.ActiveCredentialID == c.ID
+			if owner.ActiveCredentialID == "" && !policy.ExperimentalMultiAccountPool && firstEnabledID == c.ID {
+				isActive = true
+			}
+			keys = append(keys, api.KeyPoolStatus{
+				Credential:      c,
+				AccountID:       c.AccountID,
+				OwnerID:         owner.ID,
+				IsActive:        isActive,
+				EffectiveStatus: status,
+				StatusDetail:    detail,
+				Commercial:      comm,
+				Hosted:          host,
+			})
+		}
+
+		commBuckets := collectUniqueBuckets(keys, true)
+		hostBuckets := collectUniqueBuckets(keys, false)
+		if len(keys) == 0 {
+			if bs := ownerDefaultPoolBucket(buckets, owner.ID, api.BucketCommercialCloud); bs != nil {
+				commBuckets = []api.BucketStatus{*bs}
+			}
+			if bs := ownerDefaultPoolBucket(buckets, owner.ID, api.BucketTAMUSHosted); bs != nil {
+				hostBuckets = []api.BucketStatus{*bs}
+			}
+		}
+
+		ref := groupLocalKeyRef(owner)
+		masked := ""
+		hasLocal := false
+		if key, err := d.vault.Get(ref); err == nil && key != "" {
+			hasLocal = true
+			masked = maskLocalKey(key)
+		}
+
+		var reqs, tokens, cost int64
+		for _, acc := range accountsByOwner[owner.ID] {
+			ur := usageByAccount[acc.ID]
+			reqs += ur.Requests
+			tokens += ur.InputTokens + ur.OutputTokens
+			cost += ur.KnownCostMicroUSD
+		}
+
+		groups = append(groups, api.PoolGroupSummary{
+			Owner:                  owner,
+			LocalKeyMasked:         masked,
+			HasLocalKey:            hasLocal,
+			PoolingEnabled:         policy.ExperimentalMultiAccountPool,
+			ActiveCredentialID:     owner.ActiveCredentialID,
+			Keys:                   keys,
+			Commercial:             aggregateBucketPool(api.BucketCommercialCloud, "Commercial cloud", commBuckets, keys, true, now),
+			Hosted:                 aggregateBucketPool(api.BucketTAMUSHosted, "TAMUS hosted", hostBuckets, keys, false, now),
+			RequestsToday:          reqs,
+			TotalTokensToday:       tokens,
+			KnownCostTodayMicroUSD: cost,
+		})
+	}
+
+	return groups, aggregateGlobalPool(api.BucketCommercialCloud, "Commercial cloud", groups, true), aggregateGlobalPool(api.BucketTAMUSHosted, "TAMUS hosted", groups, false)
+}
+
+func sortCredentials(creds []api.Credential) {
+	sort.Slice(creds, func(i, j int) bool {
+		a, b := creds[i], creds[j]
+		if a.Priority != b.Priority {
+			return a.Priority < b.Priority
+		}
+		if !a.CreatedAt.Equal(b.CreatedAt) {
+			return a.CreatedAt.Before(b.CreatedAt)
+		}
+		return a.ID < b.ID
+	})
 }
 
 func (d *Daemon) applyAutostart(enabled bool) error {

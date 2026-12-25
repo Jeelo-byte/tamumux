@@ -10,6 +10,7 @@ import type {
   IntegrationStatus,
   ModelInfo,
   Owner,
+  PoolGroupSummary,
   RequestRecord,
   RoutingPolicy,
   ServiceStatus,
@@ -95,6 +96,7 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
   const [connection, setConnection] = useState<ConnectionState | null>(null);
   const [desktop, setDesktop] = useState<DesktopInfo | null>(null);
   const [owners, setOwners] = useState<Owner[]>([]);
+  const [groups, setGroups] = useState<PoolGroupSummary[]>([]);
   const [buckets, setBuckets] = useState<BucketStatus[]>([]);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [credentials, setCredentials] = useState<Credential[]>([]);
@@ -159,8 +161,9 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
         setLoading(false);
         return;
       }
-      const [own, bkt, acc, cred, pol, mods, reqs, logs, ints, sett] = await Promise.all([
+      const [own, grp, bkt, acc, cred, pol, mods, reqs, logs, ints, sett] = await Promise.all([
         bridge.ListOwners(),
+        bridge.ListGroups().catch(() => []),
         bridge.ListBuckets(),
         bridge.ListAccounts(),
         bridge.ListCredentials(),
@@ -172,6 +175,7 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
         bridge.GetSettings(),
       ]);
       setOwners(own ?? []);
+      setGroups(grp ?? []);
       setBuckets(bkt ?? []);
       setAccounts(acc ?? []);
       setCredentials(cred ?? []);
@@ -463,6 +467,7 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
               onToast={toast}
               onRefresh={refresh}
               buckets={buckets}
+              groups={groups}
               onCopyKey={() => setKeyConfirm(true)}
               onNavigate={navigate}
             />
@@ -475,6 +480,7 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
               bridge={bridge}
               status={status}
               policy={policy}
+              groups={groups}
               owners={owners}
               buckets={buckets}
               accounts={accounts}
@@ -485,7 +491,7 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
             />
           ) : null}
           {view === "routing" ? (
-            <RoutingView query={query} bridge={bridge} policy={policy} accounts={accounts} buckets={buckets} models={models} onToast={toast} onRefresh={refresh} />
+            <RoutingView query={query} bridge={bridge} policy={policy} groups={groups} accounts={accounts} buckets={buckets} models={models} onToast={toast} onRefresh={refresh} />
           ) : null}
           {view === "usage" ? <UsageView search={query} initialBucketId={destination.bucketId} bridge={bridge} buckets={buckets} onToast={toast} onRefresh={refresh} /> : null}
           {view === "connections" ? (
@@ -495,6 +501,7 @@ export default function App({ demo = false, bridge: injected }: { demo?: boolean
               integrations={integrations}
               models={models}
               status={status}
+              groups={groups}
               query={query}
               onToast={toast}
               onRefresh={refresh}

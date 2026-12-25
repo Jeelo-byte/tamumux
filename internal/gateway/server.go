@@ -22,6 +22,7 @@ import (
 
 	"github.com/jeelo-byte/tamumux/internal/api"
 	"github.com/jeelo-byte/tamumux/internal/config"
+	"github.com/jeelo-byte/tamumux/internal/store"
 	"github.com/jeelo-byte/tamumux/internal/version"
 )
 
@@ -38,7 +39,7 @@ type Server struct {
 	clients              map[string]time.Time
 	reason, model, alias string
 	models               []api.ModelInfo
-	modelOwner           string
+	modelScope           modelScope
 	refreshed            time.Time
 	refresh              chan struct{}
 	throttle             map[string]time.Time
@@ -209,30 +210,55 @@ func (s *Server) allowed(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	return origin == "" || (origin != "*" && origin != "null" && !strings.ContainsAny(origin, " ,\t") && slices.Contains(origins, origin))
 }
-func (s *Server) authorized(r *http.Request) bool {
+func (s *Server) authenticate(r *http.Request) (groupID string, ok bool) {
 	if s.opts.Vault == nil {
-		return false
+		return "", false
 	}
 	auths, keys := r.Header.Values("Authorization"), r.Header.Values("X-Api-Key")
 	if len(auths) > 1 || len(keys) > 1 || (len(auths) == 0 && len(keys) == 0) {
-		return false
+		return "", false
 	}
-	key, err := s.opts.Vault.Get(s.opts.LocalKeyRef)
-	if err != nil || key == "" {
-		return false
-	}
-	ok := true
+	var authHash, keyHash [sha256.Size]byte
 	if len(auths) == 1 {
-		want := sha256.Sum256([]byte("Bearer " + key))
-		got := sha256.Sum256([]byte(auths[0]))
-		ok = subtle.ConstantTimeCompare(want[:], got[:]) == 1 && ok
+		authHash = sha256.Sum256([]byte(auths[0]))
 	}
 	if len(keys) == 1 {
-		want := sha256.Sum256([]byte(key))
-		got := sha256.Sum256([]byte(keys[0]))
-		ok = subtle.ConstantTimeCompare(want[:], got[:]) == 1 && ok
+		keyHash = sha256.Sum256([]byte(keys[0]))
 	}
-	return ok
+	matches := func(ref string) bool {
+		key, err := s.opts.Vault.Get(ref)
+		if err != nil || key == "" {
+			return false
+		}
+		match := 1
+		if len(auths) == 1 {
+			want := sha256.Sum256([]byte("Bearer " + key))
+			match &= subtle.ConstantTimeCompare(want[:], authHash[:])
+		}
+		if len(keys) == 1 {
+			want := sha256.Sum256([]byte(key))
+			match &= subtle.ConstantTimeCompare(want[:], keyHash[:])
+		}
+		return match == 1
+	}
+	if matches(s.opts.LocalKeyRef) {
+		groupID = store.DefaultOwnerID
+	}
+	if lister, ok := s.opts.Store.(ownerLister); ok {
+		owners, _ := lister.ListOwners()
+		for _, owner := range owners {
+			if owner.ID == "" || owner.LocalKeyVaultRef == "" || (owner.ID == store.DefaultOwnerID && owner.LocalKeyVaultRef == s.opts.LocalKeyRef) {
+				continue
+			}
+			if matches(owner.LocalKeyVaultRef) {
+				if groupID != "" && groupID != owner.ID {
+					return "", false
+				}
+				groupID = owner.ID
+			}
+		}
+	}
+	return groupID, groupID != ""
 }
 
 // Only canonical client labels are retained. User-supplied header values can
@@ -291,7 +317,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, r, 404, "not_found", "Unknown inference endpoint.")
 		return
 	}
-	if !s.authorized(r) {
+	groupID, ok := s.authenticate(r)
+	if !ok {
 		writeProblem(w, r, 401, "invalid_local_key", "Supply the current TamuMux local bearer key.")
 		return
 	}
@@ -317,10 +344,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == "GET" {
-		s.serveModels(w, r)
+		s.serveModels(w, r, groupID)
 		return
 	}
-	s.generate(w, r, rid, client)
+	s.generate(w, r, rid, client, groupID)
 }
 
 // A timer belongs to exactly one outstanding read. Backpressure from a slow
@@ -410,10 +437,13 @@ func (s *Server) call(ctx context.Context, a api.Account, c api.Credential, path
 	resp.Body = &idleReader{resp.Body, idle, cancel}
 	return resp, nil
 }
+
+var errBodyTooLarge = errors.New("body too large")
+
 func readLimited(r io.Reader, limit int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if int64(len(data)) > limit {
-		return nil, errors.New("body too large")
+		return nil, errBodyTooLarge
 	}
 	return data, err
 }

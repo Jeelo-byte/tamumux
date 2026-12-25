@@ -170,6 +170,7 @@ func TestClientDisconnectCancelsUpstream(t *testing.T) {
 }
 func TestMidStreamDropNeverReplays(t *testing.T) {
 	f := setup(t, mocktamu.Options{Faults: "drop", ChunkDelay: 10 * time.Millisecond})
+	f.policy.ExperimentalMultiAccountPool = true
 	resp := startStream(t, f)
 	defer resp.Body.Close()
 	b, err := io.ReadAll(resp.Body)

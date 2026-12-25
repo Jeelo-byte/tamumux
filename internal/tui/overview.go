@@ -58,7 +58,16 @@ func (m *Model) overviewRows() []row {
 		totals[a.BucketID] = b
 	}
 
-	rows := make([]row, 0, len(s.Buckets)+max(len(s.AccountSummaries), len(m.data.accounts)))
+	var rows []row
+	if s.GlobalCommercial != nil {
+		rows = append(rows, globalPoolRow("Commercial", *s.GlobalCommercial, now))
+	}
+	if s.GlobalHosted != nil {
+		rows = append(rows, globalPoolRow("TAMUS Hosted", *s.GlobalHosted, now))
+	}
+	for _, group := range orderedGroups(m.data.groups) {
+		rows = append(rows, groupRow(group, now))
+	}
 	buckets := make(map[string]api.BucketStatus, len(s.Buckets))
 	for _, b := range s.Buckets {
 		buckets[b.Bucket.ID] = b
@@ -81,6 +90,15 @@ func (m *Model) overviewRows() []row {
 		}
 	}
 	return rows
+}
+
+func globalPoolRow(name string, pool api.GlobalBucketPoolSummary, now time.Time) row {
+	line := fmt.Sprintf("Global Pool · %s  %s", name, poolUsage(pool.ObservedSpendMicroUSD, pool.DailyLimitMicroUSD))
+	health := fmt.Sprintf("%d healthy · %d rate limited · %d limit reached",
+		pool.KeysHealthy, pool.KeysRateLimited, pool.KeysLimitReached)
+	reset := "Resets in " + resetCountdown(pool.ResetAt, now)
+	return row{text: line, secondary: reset + " · " + health, id: "global:" + name,
+		detail: line + "\n" + reset + " · " + resetTimestamp(pool.ResetAt) + "\n" + health}
 }
 
 func overviewBudgetRow(b api.BucketStatus, usage api.AccountUsageSummary, usageKnown bool, now time.Time) row {

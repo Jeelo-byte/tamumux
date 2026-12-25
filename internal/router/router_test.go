@@ -1041,3 +1041,132 @@ func TestExperimentalMultiAccountPoolRoutesAcrossOwners(t *testing.T) {
 		t.Fatalf("expected CodeOwnerScope after disabling pooling, got %q", r)
 	}
 }
+
+func TestCredentialBucketsRouteAndChargeByModel(t *testing.T) {
+	h := newHarness(t)
+	models := []struct {
+		id  string
+		key api.BucketKey
+	}{
+		{"claude-opus-5-5", api.BucketCommercialCloud},
+		{"protected.claude-opus-5-5", api.BucketCommercialCloud},
+		{"meta-models/Muse-Glimmer-30B", api.BucketTAMUSHosted},
+		{"ornith-ai/Ornith-1.5-397B", api.BucketTAMUSHosted},
+	}
+	h.account("legacy-hosted", store.DefaultOwnerID, store.DefaultHostedBucketID, 1, func(a *api.Account) {
+		a.AllowedModels = nil
+	})
+	h.account("unified", store.DefaultOwnerID, store.DefaultCommercialBucketID, 1, func(a *api.Account) {
+		a.AllowedModels = nil
+	})
+	commercial, hosted, err := h.st.EnsureCredentialBuckets("unified-k0")
+	h.ok(err)
+	h.policy(func(p *api.RoutingPolicy) { p.ExperimentalMultiAccountPool = true })
+	h.snapshot(commercial.ID, 5_000_000)
+	h.snapshot(hosted.ID, 100_000_000)
+
+	const cost = 250_000
+	for _, m := range models {
+		res := h.reserve(RouteRequest{Model: m.id, OwnerID: store.DefaultOwnerID, EstimatedMicroUSD: cost})
+		want := commercial
+		if m.key == api.BucketTAMUSHosted {
+			want = hosted
+		}
+		if res.Bucket.ID != want.ID || res.Bucket.BucketKey != m.key || res.ReservedMicroUSD != cost {
+			t.Fatalf("%s reserved %d in %s (%s), want %d in %s (%s)", m.id, res.ReservedMicroUSD, res.Bucket.ID, res.Bucket.BucketKey, cost, want.ID, m.key)
+		}
+		h.settle(res, cost)
+	}
+	for _, bucket := range []api.BudgetBucket{commercial, hosted} {
+		status, err := h.st.BucketStatus(bucket, 0, 0, h.now())
+		h.ok(err)
+		if status.LocalSpendWindowMicroUSD != 2*cost {
+			t.Fatalf("%s charged %d, want %d", bucket.BucketKey, status.LocalSpendWindowMicroUSD, 2*cost)
+		}
+	}
+	h.ok(h.e.MarkBucketExhausted(commercial.ID, time.Time{}))
+	h.reject(RouteRequest{Model: models[0].id, OwnerID: store.DefaultOwnerID}, CodeBucketExhausted)
+}
+
+func TestActiveCredentialAndScopedPoolFailover(t *testing.T) {
+	h := newHarness(t)
+	h.account("mine", store.DefaultOwnerID, store.DefaultCommercialBucketID, 2, nil)
+	first, firstHosted, err := h.st.EnsureCredentialBuckets("mine-k0")
+	h.ok(err)
+	second, _, err := h.st.EnsureCredentialBuckets("mine-k1")
+	h.ok(err)
+	h.ok(h.st.SetOwnerActiveCredential(store.DefaultOwnerID, "mine-k1"))
+	_, err = h.st.UpsertOwner(api.Owner{ID: "other", Name: "Other group"})
+	h.ok(err)
+	for _, b := range store.DefaultTAMUBuckets("other") {
+		_, err := h.st.UpsertBucket(b)
+		h.ok(err)
+	}
+	h.account("theirs", "other", "other-commercial_cloud", 1, nil)
+
+	model := "claude-opus-5-5"
+	for _, id := range []string{"mine", "theirs"} {
+		a, err := h.st.GetAccount(id)
+		h.ok(err)
+		a.AllowedModels = []string{model}
+		_, err = h.st.UpsertAccount(a)
+		h.ok(err)
+	}
+	req := RouteRequest{OwnerID: store.DefaultOwnerID, Model: model, EstimatedMicroUSD: 100}
+	pick := func(id string, cost int64) {
+		t.Helper()
+		res := h.reserve(req)
+		if res.Account.OwnerID != req.OwnerID || res.Credential.ID != id {
+			t.Fatalf("wanted %s in %s, routed to %s in %s", id, req.OwnerID, res.Credential.ID, res.Account.OwnerID)
+		}
+		h.settle(res, cost)
+	}
+	pick("mine-k1", 0)
+	sim := h.simulate(api.SimulateRouteRequest{Model: model, OwnerID: req.OwnerID})
+	if !slices.ContainsFunc(sim.Exclusions, func(ex api.CandidateExclusion) bool {
+		return ex.ReasonCode == CodeNotActiveKey && ex.CredentialID == "mine-k0"
+	}) {
+		t.Fatalf("missing inactive key exclusion: %+v", sim.Exclusions)
+	}
+
+	h.policy(func(p *api.RoutingPolicy) { p.ExperimentalMultiAccountPool = true })
+	h.ok(h.e.MarkCredentialCooldown("mine-k0", h.now().Add(time.Minute), "rate_limited"))
+	pick("mine-k1", 0)
+	h.e.mu.Lock()
+	rs, err := h.e.loadLocked()
+	h.e.mu.Unlock()
+	h.ok(err)
+	if rs.throttled[first.ID].IsZero() || rs.throttled[firstHosted.ID].IsZero() || !rs.throttled[second.ID].IsZero() {
+		t.Fatalf("rate limit did not stay within the key's buckets: %v", rs.throttled)
+	}
+	h.advance(2 * time.Minute)
+	h.bucket(first.ID, func(b *api.BudgetBucket) { b.DailyLimitMicroUSD = 100 })
+	h.snapshot(second.ID, 1)
+	pick("mine-k0", 100)
+	pick("mine-k1", 0)
+	h.ok(h.e.MarkBucketExhausted(second.ID, time.Time{}))
+	h.reject(req, CodeBucketExhausted)
+	req.OwnerID = "other"
+	pick("theirs-k0", 0)
+}
+
+func TestHostedFallbackWithoutConfiguredAccount(t *testing.T) {
+	h := newHarness(t)
+	const commercialModel = "claude-opus-5-5"
+	const hostedModel = "meta-models/Muse-Glimmer-30B"
+	h.account("unified", store.DefaultOwnerID, store.DefaultCommercialBucketID, 1, func(a *api.Account) {
+		a.AllowedModels, a.FallbackEligible = []string{commercialModel, hostedModel}, true
+	})
+	commercial, hosted, err := h.st.EnsureCredentialBuckets("unified-k0")
+	h.ok(err)
+	h.policy(func(p *api.RoutingPolicy) {
+		p.FallbackConsent, p.FallbackModel = true, hostedModel
+	})
+	h.ok(h.e.MarkBucketExhausted(commercial.ID, time.Time{}))
+
+	res := h.reserve(RouteRequest{OwnerID: store.DefaultOwnerID, Model: commercialModel, AllowFallback: true})
+	if !res.FallbackUsed || res.ResolvedModel != hostedModel || res.Bucket.ID != hosted.ID {
+		t.Fatalf("expected fallback in the active credential's hosted bucket, got %+v", res)
+	}
+	h.settle(res, 0)
+}

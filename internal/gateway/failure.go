@@ -195,6 +195,9 @@ func (s *Server) limit(res *Reservation, value string) failure {
 
 func (s *Server) reject(res *Reservation, resp *http.Response) (failure, bool) {
 	status := resp.StatusCode
+	if status >= 500 {
+		return uncertain, false
+	}
 	e := parseError(resp)
 	switch {
 	case e.invalid(status):

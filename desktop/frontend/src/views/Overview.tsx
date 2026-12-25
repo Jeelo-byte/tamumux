@@ -18,11 +18,12 @@ import {
 } from "../lib/format";
 import type {
   Account,
-  AccountUsageSummary,
   BucketStatus,
   Credential,
+  GlobalBucketPoolSummary,
   IntegrationStatus,
   ModelInfo,
+  PoolGroupSummary,
   RequestRecord,
   ServiceStatus,
 } from "../lib/types";
@@ -46,158 +47,180 @@ function Meter({ name, used, warning, stopped }: { name: string; used: number; w
   );
 }
 
-function BudgetCard({ status, now }: { status: BucketStatus; now: number }) {
-  const b = status.bucket;
-  const name = bucketLabel(b.bucket_key);
-  const remaining = status.projected_remaining_microusd;
-  const local = status.local_spend_window_microusd;
-  const limit = b.daily_limit_microusd;
+function GlobalPoolCard({
+  pool,
+  fallbackBucket,
+  now,
+}: {
+  pool: GlobalBucketPoolSummary;
+  fallbackBucket?: BucketStatus;
+  now: number;
+}) {
+  const name = bucketLabel(pool.bucket_key);
+  const remaining = pool.projected_remaining_microusd;
+  const observed = pool.observed_spend_microusd;
+  const limit = pool.daily_limit_microusd;
   const used =
-    status.remaining_fraction != null
-      ? 1 - status.remaining_fraction
+    pool.remaining_fraction != null
+      ? 1 - pool.remaining_fraction
       : limit > 0
-        ? (remaining == null ? local : limit - remaining) / limit
+        ? (remaining == null ? observed : limit - remaining) / limit
         : 0;
-  const evidence = provenanceBadge(status.evidence_label, status.has_unknown_costs, remaining);
+  const evidence = fallbackBucket
+    ? provenanceBadge(fallbackBucket.evidence_label, pool.has_unknown_costs, remaining)
+    : remaining != null
+      ? "Manual snapshot"
+      : pool.has_unknown_costs
+        ? "Unknown/partial"
+        : "Local spend";
+  const resetAt = pool.reset_at || fallbackBucket?.reset_at;
+  const b = fallbackBucket?.bucket;
   return (
-    <article className="card budget stack" data-testid={`budget-${b.bucket_key}`}>
+    <article className="card budget stack" data-testid={`budget-${pool.bucket_key}`}>
       <div className="row">
-        <Icon name={b.bucket_key === "commercial_cloud" ? "cloud" : "server"} size={19} />
+        <Icon name={pool.bucket_key === "commercial_cloud" ? "cloud" : "server"} size={19} />
         <h4>{name}</h4>
         <span className="spacer" />
         <Badge tone={evidence === "Unknown/partial" ? "warn" : "info"}>{evidence}</Badge>
-        {status.has_unknown_costs && evidence !== "Unknown/partial" && <Badge tone="warn">Unknown/partial</Badge>}
+        {pool.has_unknown_costs && evidence !== "Unknown/partial" ? <Badge tone="warn">Unknown/partial</Badge> : null}
       </div>
       <div className="row baseline">
-        <strong className="amount">{formatMicroUSD(remaining ?? local)}</strong>
+        <strong className="amount">{formatMicroUSD(remaining ?? observed)}</strong>
         <span className="muted">{remaining == null ? "observed" : "projected left"}</span>
         <span className="spacer" />
         <strong>{formatMicroUSD(limit)}/day</strong>
       </div>
       {limit > 0 && (
-        <Meter name={name + " budget used"} used={used} warning={status.warning_triggered} stopped={status.hard_stopped} />
+        <Meter name={name + " global pool used"} used={used} warning={pool.warning_triggered} stopped={pool.hard_stopped} />
       )}
       <div className="row small">
-        <span>{remaining == null ? "Remaining unknown" : `${formatMicroUSD(local)} observed`}</span>
+        <span>{remaining == null ? "Remaining unknown" : `${formatMicroUSD(observed)} observed`}</span>
         <span className="spacer" />
-        {status.hard_stopped && <Badge tone="danger">Hard stop</Badge>}
-        {limit > 0 && (
+        {pool.hard_stopped ? <Badge tone="danger">Hard stop</Badge> : null}
+        {limit > 0 ? (
           <strong>
             {pct(used)} {remaining == null ? "observed" : "used"}
           </strong>
-        )}
+        ) : null}
+      </div>
+      <div className="row small" style={{ gap: 6 }}>
+        <Badge tone="ok">{pool.keys_healthy} healthy</Badge>
+        {pool.keys_rate_limited > 0 ? <Badge tone="warn">{pool.keys_rate_limited} rate limited</Badge> : null}
+        {pool.keys_limit_reached > 0 ? <Badge tone="danger">{pool.keys_limit_reached} limit reached</Badge> : null}
+        <span className="muted">{pool.keys_total} total keys</span>
       </div>
       <div className="row small muted ruled">
         <Icon name="clock" size={14} />
         Resets in
-        <strong className="countdown" data-testid={`countdown-${b.bucket_key}`}>
-          {formatReset(status.reset_at, now)}
+        <strong className="countdown" data-testid={`countdown-${pool.bucket_key}`}>
+          {formatReset(resetAt, now)}
         </strong>
         <span className="spacer" />
-        {resetClockLabel(b.reset_hour, b.reset_minute, b.reset_timezone)}
+        {resetClockLabel(b?.reset_hour ?? 0, b?.reset_minute ?? 0, b?.reset_timezone ?? "America/Chicago")}
       </div>
     </article>
   );
 }
 
-// Older daemons lack account-level usage. Never attribute a shared bucket's spend to each account.
-function fallbackSummary(account: Account, credentials: Credential[], buckets: BucketStatus[]) {
-  const keys = credentials.filter((c) => c.account_id === account.id);
-  const b = buckets.find((bs) => bs.bucket.id === account.budget_bucket_id);
-  return {
-    account_id: account.id,
-    account_name: account.name,
-    enabled: account.enabled,
-    bucket_id: account.budget_bucket_id,
-    bucket_name: b?.bucket.name ?? "Unknown",
-    keys_healthy: keys.filter((c) => c.enabled && c.has_secret && c.state === "active").length,
-    keys_total: keys.length,
-    daily_limit_microusd: b?.bucket.daily_limit_microusd,
-    projected_remaining_microusd: b?.projected_remaining_microusd,
-    remaining_fraction: b?.remaining_fraction,
-    reset_at: b?.reset_at,
-    warning_triggered: b?.warning_triggered ?? false,
-    hard_stopped: b?.hard_stopped ?? false,
-  };
-}
-
-function AccountCard({
-  account,
+function GroupCard({
+  group,
+  buckets,
   now,
   navigate,
+  onCopyGroupKey,
 }: {
-  account: AccountUsageSummary | ReturnType<typeof fallbackSummary>;
+  group: PoolGroupSummary;
+  buckets: BucketStatus[];
   now: number;
   navigate: Navigate;
+  onCopyGroupKey: (group: PoolGroupSummary) => void;
 }) {
-  const a = account;
-  const usage = "requests_today" in a ? a : undefined;
-  const limit = a.daily_limit_microusd;
-  const cost = usage?.known_cost_today_microusd;
-  const share = limit && cost != null ? cost / limit : null;
+  const activeKey = group.keys.find((k) => k.is_active)?.credential.alias;
+  const commUsed = group.commercial.daily_limit_microusd > 0
+    ? group.commercial.observed_spend_microusd / group.commercial.daily_limit_microusd
+    : 0;
+  const hostUsed = group.hosted.daily_limit_microusd > 0
+    ? group.hosted.observed_spend_microusd / group.hosted.daily_limit_microusd
+    : 0;
+  const commBucket = buckets.find((b) => b.bucket.owner_id === group.owner.id && b.bucket.bucket_key === "commercial_cloud");
   return (
-    <article className="card account stack" data-testid={`account-${a.account_id}`} aria-label={a.account_name}>
+    <article className="card account stack" data-testid={`group-card-${group.owner.id}`} aria-label={group.owner.name}>
       <div className="row">
-        <h4>{a.account_name}</h4>
+        <h4>{group.owner.name}</h4>
         <span className="spacer" />
-        <Badge tone={a.enabled ? "ok" : "default"}>{a.enabled ? "Enabled" : "Paused"}</Badge>
+        <Badge tone={group.pooling_enabled ? "warn" : "info"}>
+          {group.pooling_enabled ? "Auto-pooling" : activeKey ? `Active: ${activeKey}` : "No active key"}
+        </Badge>
       </div>
       <div className="row small">
-        <Badge>{a.bucket_name || "Unknown"}</Badge>
-        <span className={a.keys_healthy ? "muted" : "warning"}>
-          {a.keys_healthy}/{a.keys_total} healthy keys
+        <span className={group.commercial.keys_healthy ? "muted" : "warning"}>
+          {group.commercial.keys_healthy}/{group.keys.length} healthy keys
         </span>
+        {group.commercial.keys_rate_limited > 0 ? <Badge tone="warn">{group.commercial.keys_rate_limited} rate limited</Badge> : null}
+        {group.commercial.keys_limit_reached > 0 ? <Badge tone="danger">{group.commercial.keys_limit_reached} limit reached</Badge> : null}
       </div>
       <dl className="stats">
         <div>
           <dt>Requests</dt>
-          <dd>{formatInt(usage?.requests_today)}</dd>
+          <dd>{formatInt(group.requests_today)}</dd>
         </div>
         <div>
           <dt>Tokens</dt>
-          <dd>{formatInt(usage?.total_tokens_today)}</dd>
+          <dd>{formatInt(group.total_tokens_today)}</dd>
         </div>
         <div>
           <dt>Spend</dt>
-          <dd>{formatMicroUSD(cost)}</dd>
+          <dd>{formatMicroUSD(group.known_cost_today_microusd)}</dd>
         </div>
       </dl>
-      <div className="row small">
-        <span>{share != null ? `${pct(share)} of ${formatMicroUSD(limit)}` : "Account usage unavailable"}</span>
-        <span className="spacer" />
-        {a.hard_stopped ? (
-          <Badge tone="danger">Hard stop</Badge>
-        ) : usage?.unknown_cost_today_count ? (
-          <Badge tone="warn">Partial</Badge>
-        ) : null}
+      <div className="stack" style={{ gap: 6 }}>
+        <div>
+          <div className="row small">
+            <span>Commercial</span>
+            <span className="spacer" />
+            <strong>
+              {formatMicroUSD(group.commercial.observed_spend_microusd)} / {formatMicroUSD(group.commercial.daily_limit_microusd)}
+            </strong>
+          </div>
+          <Meter
+            name={`${group.owner.name} Commercial pool`}
+            used={commUsed}
+            warning={group.commercial.warning_triggered}
+            stopped={group.commercial.hard_stopped || (group.commercial.daily_limit_microusd > 0 && commUsed >= 1)}
+          />
+        </div>
+        <div>
+          <div className="row small">
+            <span>TAMUS Hosted</span>
+            <span className="spacer" />
+            <strong>
+              {formatMicroUSD(group.hosted.observed_spend_microusd)} / {formatMicroUSD(group.hosted.daily_limit_microusd)}
+            </strong>
+          </div>
+          <Meter
+            name={`${group.owner.name} TAMUS Hosted pool`}
+            used={hostUsed}
+            warning={group.hosted.warning_triggered}
+            stopped={group.hosted.hard_stopped || (group.hosted.daily_limit_microusd > 0 && hostUsed >= 1)}
+          />
+        </div>
       </div>
-      {share != null && (
-        <Meter
-          name={a.account_name + " share of daily limit"}
-          used={share}
-          warning={a.warning_triggered}
-          stopped={a.hard_stopped}
-        />
-      )}
       <div className="row small muted">
-        <span>
-          {a.projected_remaining_microusd == null
-            ? "Bucket balance unknown"
-            : `${formatMicroUSD(a.projected_remaining_microusd)} projected left`}
-        </span>
-        <span className="spacer" />
-        <span>Reset in {formatReset(a.reset_at, now)}</span>
+        <span>Reset in {formatReset(group.commercial.reset_at || commBucket?.reset_at, now)}</span>
       </div>
       <div className="row ruled">
-        <button type="button" className="link" onClick={() => navigate("accounts", { search: a.account_name })}>
+        <button type="button" className="link" onClick={() => navigate("accounts", { search: group.owner.name })}>
           Manage keys
         </button>
         <span className="spacer" />
+        <button type="button" className="link" onClick={() => onCopyGroupKey(group)}>
+          Copy group key
+        </button>
         <button
           type="button"
           className="link"
-          disabled={!a.bucket_id}
-          onClick={() => navigate("usage", { bucketId: a.bucket_id })}
+          disabled={!commBucket}
+          onClick={() => commBucket && navigate("usage", { bucketId: commBucket.bucket.id })}
         >
           Record snapshot
         </button>
@@ -206,13 +229,35 @@ function AccountCard({
   );
 }
 
+function poolFromBucket(bs: BucketStatus, allKeysCount: number, healthyCount: number): GlobalBucketPoolSummary {
+  return {
+    bucket_key: bs.bucket.bucket_key,
+    name: bucketLabel(bs.bucket.bucket_key),
+    daily_limit_microusd: bs.bucket.daily_limit_microusd,
+    observed_spend_microusd: bs.local_spend_window_microusd,
+    active_reserved_microusd: bs.active_reserved_microusd,
+    projected_remaining_microusd: bs.projected_remaining_microusd,
+    remaining_fraction: bs.remaining_fraction,
+    reset_at: bs.reset_at,
+    seconds_until_reset: bs.seconds_until_reset,
+    has_unknown_costs: bs.has_unknown_costs,
+    keys_total: allKeysCount,
+    keys_healthy: healthyCount,
+    keys_rate_limited: 0,
+    keys_limit_reached: 0,
+    warning_triggered: bs.warning_triggered,
+    hard_stopped: bs.hard_stopped,
+  };
+}
+
 export function OverviewView({
   bridge,
   status,
   requests,
-  accounts,
+  accounts: _accounts,
   credentials,
   buckets,
+  groups: propGroups,
   models,
   integrations,
   query,
@@ -227,6 +272,7 @@ export function OverviewView({
   accounts: Account[];
   credentials: Credential[];
   buckets: BucketStatus[];
+  groups?: PoolGroupSummary[];
   models: ModelInfo[];
   integrations: IntegrationStatus[];
   query: string;
@@ -238,19 +284,26 @@ export function OverviewView({
   const [now, setNow] = useState(Date.now);
   const [busy, setBusy] = useState(false);
   const [confirmStop, setConfirmStop] = useState(false);
+  const [copyGroupTarget, setCopyGroupTarget] = useState<PoolGroupSummary | null>(null);
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
 
   const allBuckets = status?.buckets?.length ? status.buckets : buckets;
-  const budgets = allBuckets.filter(
-    ({ bucket }) => bucket.bucket_key === "commercial_cloud" || bucket.bucket_key === "tamus_hosted",
+  const commBucket = allBuckets.find((b) => b.bucket.bucket_key === "commercial_cloud");
+  const hostBucket = allBuckets.find((b) => b.bucket.bucket_key === "tamus_hosted");
+  const healthyKeys = credentials.filter((c) => c.enabled && c.has_secret && c.state === "active").length;
+
+  const globalCommercial =
+    status?.global_commercial ?? (commBucket ? poolFromBucket(commBucket, credentials.length, healthyKeys) : null);
+  const globalHosted =
+    status?.global_hosted ?? (hostBucket ? poolFromBucket(hostBucket, credentials.length, healthyKeys) : null);
+
+  const allGroups = propGroups?.length ? propGroups : status?.groups?.length ? status.groups : [];
+  const visibleGroups = allGroups.filter((g) =>
+    matchesQuery(query, g.owner.name, g.owner.id, ...g.keys.map((k) => k.credential.alias)),
   );
-  const summaries = status?.account_summaries?.length
-    ? status.account_summaries
-    : accounts.map((a) => fallbackSummary(a, credentials, allBuckets));
-  const visible = summaries.filter((a) => matchesQuery(query, a.account_name, a.bucket_name, a.enabled ? "enabled" : "paused"));
   const feed = requests.filter((r) =>
     matchesQuery(query, r.local_request_id, r.client_name, r.requested_model, r.selected_model, r.status, r.route_reason),
   );
@@ -310,12 +363,12 @@ export function OverviewView({
         </div>
         <div className="card metric">
           <div>
-            <Icon name="accounts" />
-            Connected accounts
+            <Icon name="layers" />
+            Pools &amp; keys
           </div>
-          <strong>{status.accounts_count}</strong>
+          <strong>{allGroups.length || status.accounts_count}</strong>
           <span>
-            {status.accounts_count} accounts · {status.credentials_count} keys
+            {allGroups.length || status.accounts_count} {allGroups.length === 1 ? "group" : "groups"} · {status.credentials_count} keys
           </span>
         </div>
       </section>
@@ -386,11 +439,14 @@ export function OverviewView({
             View usage <Icon name="arrow" size={15} />
           </button>
         </div>
-        {budgets.length ? (
+        {globalCommercial || globalHosted ? (
           <div className="grid two">
-            {budgets.map((b) => (
-              <BudgetCard key={b.bucket.id} status={b} now={now} />
-            ))}
+            {globalCommercial ? (
+              <GlobalPoolCard pool={globalCommercial} fallbackBucket={commBucket} now={now} />
+            ) : null}
+            {globalHosted ? (
+              <GlobalPoolCard pool={globalHosted} fallbackBucket={hostBucket} now={now} />
+            ) : null}
           </div>
         ) : (
           <Empty>No daily budgets available.</Empty>
@@ -399,20 +455,27 @@ export function OverviewView({
 
       <section className="stack">
         <div className="row">
-          <h3>Accounts today</h3>
+          <h3>Pools &amp; groups</h3>
           <span className="spacer" />
           <button type="button" className="link" onClick={() => onNavigate("accounts")}>
             Accounts &amp; Keys <Icon name="arrow" size={15} />
           </button>
         </div>
-        {visible.length ? (
+        {visibleGroups.length ? (
           <div className="grid account-grid">
-            {visible.map((a) => (
-              <AccountCard key={a.account_id} account={a} now={now} navigate={onNavigate} />
+            {visibleGroups.map((g) => (
+              <GroupCard
+                key={g.owner.id}
+                group={g}
+                buckets={allBuckets}
+                now={now}
+                navigate={onNavigate}
+                onCopyGroupKey={(target) => setCopyGroupTarget(target)}
+              />
             ))}
           </div>
         ) : (
-          <Empty>{query ? "No matching accounts." : "Add a TAMU API key to connect your first account."}</Empty>
+          <Empty>{query ? "No matching groups." : "Add a TAMU API key to connect your first group."}</Empty>
         )}
       </section>
 
@@ -514,6 +577,27 @@ export function OverviewView({
           </div>
         )}
       </section>
+
+      {copyGroupTarget ? (
+        <ConfirmDialog
+          title={`Copy local key for ${copyGroupTarget.owner.name}?`}
+          confirmLabel="Copy key to clipboard"
+          onCancel={() => setCopyGroupTarget(null)}
+          onConfirm={() => {
+            const target = copyGroupTarget;
+            setCopyGroupTarget(null);
+            void bridge
+              .GetGroupLocalKey(target.owner.id, true)
+              .then((res) => onToast("success", `Local key copied for ${target.owner.name} (${res.masked}).`))
+              .catch((e) => onToast("error", toError(e).message));
+          }}
+        >
+          <p>
+            Copying this group&apos;s local key is a deliberate action. Requests using it route only to keys in{" "}
+            <strong>{copyGroupTarget.owner.name}</strong>. The full key goes to the OS clipboard and is never shown here.
+          </p>
+        </ConfirmDialog>
+      ) : null}
 
       {confirmStop && (
         <ConfirmDialog

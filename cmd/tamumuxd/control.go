@@ -224,6 +224,9 @@ func (d *Daemon) controlMux() http.Handler {
 		}
 	})
 
+	mux.HandleFunc("/control/v1/groups", d.handleGroups)
+	mux.HandleFunc("/control/v1/groups/", d.handleGroupSubroutes)
+
 	mux.HandleFunc("/control/v1/buckets", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
@@ -398,6 +401,17 @@ func (d *Daemon) controlMux() http.Handler {
 					}
 					writeErr(w, http.StatusInternalServerError, "vault write failed: "+err.Error())
 					return
+				}
+			}
+			if existingCred == nil {
+				if acct, aerr := d.store.GetAccount(saved.AccountID); aerr == nil && acct.ProviderType == api.ProviderTAMU {
+					if _, _, err := d.store.EnsureCredentialBuckets(saved.ID); err != nil {
+						writeStoreErr(w, err)
+						return
+					}
+					if reloaded, gerr := d.store.GetCredential(saved.ID); gerr == nil {
+						saved = reloaded
+					}
 				}
 			}
 			_ = d.store.AppendAudit(api.AuditEvent{
@@ -1087,6 +1101,508 @@ func (d *Daemon) runDoctor(ctx context.Context) api.DoctorReport {
 	}
 
 	return api.DoctorReport{OK: okAll, CheckedAt: time.Now().UTC(), Checks: checks}
+}
+
+func (d *Daemon) handleGroups(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		groups, _, _ := d.buildGroupSummaries(r.Context())
+		if groups == nil {
+			groups = []api.PoolGroupSummary{}
+		}
+		writeJSON(w, http.StatusOK, groups)
+	case http.MethodPost:
+		var o api.Owner
+		if err := json.NewDecoder(r.Body).Decode(&o); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid group JSON")
+			return
+		}
+		if o.Kind == "" {
+			o.Kind = api.OwnerIndividual
+		}
+		saved, err := d.store.UpsertOwner(o)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		if _, err := ensureGroupLocalKey(d.vault, saved); err != nil {
+			writeErr(w, http.StatusInternalServerError, "could not provision group local key")
+			return
+		}
+		if err := d.ensureOwnerTAMUBuckets(saved.ID); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		if err := d.ensureOwnerTAMUAccount(saved); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		d.bus.Publish("owner", "group saved: "+saved.Name, saved)
+		summary, ok := d.groupSummaryByID(r.Context(), saved.ID)
+		if !ok {
+			writeErr(w, http.StatusInternalServerError, "group summary unavailable")
+			return
+		}
+		writeJSON(w, http.StatusOK, summary)
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (d *Daemon) handleGroupSubroutes(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/control/v1/groups/")
+	if rest == "" {
+		writeErr(w, http.StatusNotFound, "missing group id")
+		return
+	}
+	parts := strings.Split(rest, "/")
+	id, err := url.PathUnescape(parts[0])
+	if err != nil || id == "" {
+		writeErr(w, http.StatusBadRequest, "missing group id")
+		return
+	}
+	action := ""
+	if len(parts) > 1 {
+		action = strings.Join(parts[1:], "/")
+	}
+	switch {
+	case action == "" && r.Method == http.MethodDelete:
+		d.deleteGroup(w, id)
+	case action == "local-key/reveal" && r.Method == http.MethodPost:
+		d.revealGroupLocalKey(w, r, id)
+	case action == "local-key/rotate" && r.Method == http.MethodPost:
+		d.rotateGroupLocalKey(w, r, id)
+	case action == "active-key" && r.Method == http.MethodPut:
+		d.setGroupActiveKey(w, r, id)
+	case action == "keys" && r.Method == http.MethodPost:
+		d.addGroupKey(w, r, id)
+	case action == "limits" && r.Method == http.MethodPut:
+		d.updateGroupLimits(w, r, id)
+	default:
+		if action == "" || action == "local-key/reveal" || action == "local-key/rotate" || action == "active-key" || action == "keys" || action == "limits" {
+			writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		writeErr(w, http.StatusNotFound, "unknown group action")
+	}
+}
+
+func (d *Daemon) deleteGroup(w http.ResponseWriter, id string) {
+	owner, err := d.store.GetOwner(id)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	accountIDs := map[string]bool{}
+	if accounts, lerr := d.store.ListAccounts(); lerr == nil {
+		for _, acc := range accounts {
+			if acc.OwnerID == id {
+				accountIDs[acc.ID] = true
+			}
+		}
+	}
+	var vaultRefs []string
+	if creds, lerr := d.store.ListCredentials(); lerr == nil {
+		for _, c := range creds {
+			if accountIDs[c.AccountID] && c.VaultRef != "" {
+				vaultRefs = append(vaultRefs, c.VaultRef)
+			}
+		}
+	}
+	if err := d.store.DeleteOwner(id); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if ref := groupLocalKeyRef(owner); ref != "" && ref != localKeyVaultRef {
+		_ = d.vault.Delete(ref)
+	}
+	for _, ref := range vaultRefs {
+		_ = d.vault.Delete(ref)
+	}
+	d.bus.Publish("owner", "group removed: "+id, map[string]string{"id": id})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func decodeConfirm(w http.ResponseWriter, r *http.Request, action string) bool {
+	var req struct {
+		Confirm bool `json:"confirm"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !req.Confirm {
+		writeErr(w, http.StatusBadRequest, "explicit confirmation required to "+action)
+		return false
+	}
+	return true
+}
+
+func (d *Daemon) revealGroupLocalKey(w http.ResponseWriter, r *http.Request, id string) {
+	if !decodeConfirm(w, r, "reveal local key") {
+		return
+	}
+	owner, err := d.store.GetOwner(id)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	key, err := ensureGroupLocalKey(d.vault, owner)
+	if err != nil || key == "" {
+		writeErr(w, http.StatusInternalServerError, "local key unavailable in vault")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"local_key": key})
+}
+
+func (d *Daemon) rotateGroupLocalKey(w http.ResponseWriter, r *http.Request, id string) {
+	if !decodeConfirm(w, r, "rotate local key") {
+		return
+	}
+	owner, err := d.store.GetOwner(id)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	key, err := vault.GenerateLocalBearerKey()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := d.vault.Set(groupLocalKeyRef(owner), key); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = d.store.AppendAudit(api.AuditEvent{
+		Level:           "warn",
+		Category:        "security",
+		ReasonCode:      "group_local_key_rotated",
+		MessageRedacted: "local API key rotated for group " + owner.Name + "; update connected IDE clients",
+	})
+	d.bus.Publish("status", "group local key rotated", map[string]string{"id": id})
+	writeJSON(w, http.StatusOK, map[string]string{"local_key": key})
+}
+
+func (d *Daemon) setGroupActiveKey(w http.ResponseWriter, r *http.Request, id string) {
+	var req struct {
+		CredentialID string `json:"credential_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid active key JSON")
+		return
+	}
+	if err := d.store.SetOwnerActiveCredential(id, req.CredentialID); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	d.bus.Publish("owner", "group active key updated: "+id, map[string]string{"id": id, "credential_id": req.CredentialID})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (d *Daemon) addGroupKey(w http.ResponseWriter, r *http.Request, id string) {
+	var req ipc.AddGroupKeyRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid group key JSON")
+		return
+	}
+	req.Secret = strings.TrimSpace(req.Secret)
+	if req.Secret == "" {
+		writeErr(w, http.StatusBadRequest, "secret is required")
+		return
+	}
+	req.Alias = strings.TrimSpace(req.Alias)
+	if req.Alias == "" {
+		req.Alias = "tamu-primary"
+	}
+	owner, err := d.store.GetOwner(id)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	acct, err := d.findOrCreateGroupTAMUAccount(owner)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	existingOwnerCreds := 0
+	accounts, _ := d.store.ListAccounts()
+	accountIDs := map[string]bool{}
+	for _, a := range accounts {
+		if a.OwnerID == id {
+			accountIDs[a.ID] = true
+		}
+	}
+	if creds, lerr := d.store.ListCredentials(); lerr == nil {
+		for _, c := range creds {
+			if accountIDs[c.AccountID] {
+				existingOwnerCreds++
+			}
+		}
+	}
+	credID := newCredentialID()
+	cred := api.Credential{
+		ID:        credID,
+		AccountID: acct.ID,
+		Alias:     req.Alias,
+		VaultRef:  "cred_" + credID,
+		HasSecret: true,
+		Priority:  existingOwnerCreds + 1,
+		Enabled:   true,
+		State:     api.CredStateActive,
+	}
+	saved, err := d.store.UpsertCredential(cred)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if err := d.vault.Set(saved.VaultRef, req.Secret); err != nil {
+		_ = d.store.DeleteCredential(saved.ID)
+		writeErr(w, http.StatusInternalServerError, "vault write failed: "+err.Error())
+		return
+	}
+	comm, host, err := d.store.EnsureCredentialBuckets(saved.ID)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if reloaded, gerr := d.store.GetCredential(saved.ID); gerr == nil {
+		saved = reloaded
+	}
+	result := ipc.AddGroupKeyResult{Credential: saved, Commercial: comm, Hosted: host}
+	if req.TestAfter {
+		res, terr := d.gateway.TestCredential(r.Context(), saved.ID)
+		if terr != nil {
+			writeStoreErr(w, terr)
+			return
+		}
+		now := time.Now().UTC()
+		saved.LastTestedAt = &now
+		if res.OK && saved.State == api.CredStateInvalid {
+			saved.State = api.CredStateActive
+			saved.LastErrorCode = ""
+		}
+		if updated, uerr := d.store.UpsertCredential(saved); uerr == nil {
+			saved = updated
+			result.Credential = saved
+		}
+		result.Test = &res
+	}
+	_ = d.store.AppendAudit(api.AuditEvent{
+		Level:           "info",
+		Category:        "credential",
+		CredentialAlias: saved.Alias,
+		ReasonCode:      "group_key_added",
+		MessageRedacted: "group key saved: " + saved.Alias,
+	})
+	d.bus.Publish("credential", "credential saved: "+saved.Alias, saved)
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (d *Daemon) updateGroupLimits(w http.ResponseWriter, r *http.Request, id string) {
+	if _, err := d.store.GetOwner(id); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	var req ipc.GroupLimitsUpdate
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid group limits JSON")
+		return
+	}
+	buckets, err := d.store.ListBuckets()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	for _, b := range buckets {
+		if b.OwnerID != id {
+			continue
+		}
+		switch b.BucketKey {
+		case api.BucketCommercialCloud, api.BucketTAMUSHosted:
+		default:
+			continue
+		}
+		changed := false
+		if b.BucketKey == api.BucketCommercialCloud && req.CommercialDailyLimitMicroUSD != nil {
+			b.DailyLimitMicroUSD = *req.CommercialDailyLimitMicroUSD
+			changed = true
+		}
+		if b.BucketKey == api.BucketTAMUSHosted && req.HostedDailyLimitMicroUSD != nil {
+			b.DailyLimitMicroUSD = *req.HostedDailyLimitMicroUSD
+			changed = true
+		}
+		if req.WarnThresholdPct != nil {
+			b.WarnThresholdPct = *req.WarnThresholdPct
+			changed = true
+		}
+		if req.HardCapEnabled != nil {
+			b.HardCapEnabled = *req.HardCapEnabled
+			changed = true
+		}
+		if !changed {
+			continue
+		}
+		saved, uerr := d.store.UpsertBucket(b)
+		if uerr != nil {
+			writeStoreErr(w, uerr)
+			return
+		}
+		d.bus.Publish("bucket", "budget updated: "+saved.Name, saved)
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (d *Daemon) ensureOwnerTAMUBuckets(ownerID string) error {
+	existing, err := d.store.ListBuckets()
+	if err != nil {
+		return err
+	}
+	hasKey := map[api.BucketKey]bool{}
+	any := false
+	for _, b := range existing {
+		if b.OwnerID == ownerID && b.ProviderType == api.ProviderTAMU {
+			any = true
+			hasKey[b.BucketKey] = true
+		}
+	}
+	if any {
+		for _, b := range store.DefaultTAMUBuckets(ownerID) {
+			if b.BucketKey == api.BucketCommercialCloud || b.BucketKey == api.BucketTAMUSHosted {
+				if !hasKey[b.BucketKey] {
+					if _, err := d.store.UpsertBucket(b); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	}
+	for _, b := range store.DefaultTAMUBuckets(ownerID) {
+		if _, err := d.store.UpsertBucket(b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *Daemon) ownerCommercialBucketID(ownerID string) (string, error) {
+	buckets, err := d.store.ListBuckets()
+	if err != nil {
+		return "", err
+	}
+	for _, b := range buckets {
+		if b.OwnerID == ownerID && b.ProviderType == api.ProviderTAMU && b.BucketKey == api.BucketCommercialCloud {
+			return b.ID, nil
+		}
+	}
+	return "", fmt.Errorf("%w: commercial bucket for owner %s", store.ErrNotFound, ownerID)
+}
+
+func (d *Daemon) ensureOwnerTAMUAccount(owner api.Owner) error {
+	accounts, err := d.store.ListAccounts()
+	if err != nil {
+		return err
+	}
+	for _, acc := range accounts {
+		if acc.OwnerID == owner.ID {
+			return nil
+		}
+	}
+	if err := d.ensureOwnerTAMUBuckets(owner.ID); err != nil {
+		return err
+	}
+	bucketID, err := d.ownerCommercialBucketID(owner.ID)
+	if err != nil {
+		return err
+	}
+	_, err = d.store.UpsertAccount(api.Account{
+		OwnerID:           owner.ID,
+		BudgetBucketID:    bucketID,
+		ProviderType:      api.ProviderTAMU,
+		Name:              owner.Name,
+		BaseURL:           "https://chat-api.tamu.ai",
+		UpstreamPrefix:    "/openai",
+		Enabled:           true,
+		Priority:          1,
+		Weight:            1,
+		MaxConcurrency:    4,
+		SupportsResponses: true,
+		SupportsTools:     true,
+		SupportsStreaming: true,
+		FallbackEligible:  true,
+	})
+	return err
+}
+
+func (d *Daemon) findOrCreateGroupTAMUAccount(owner api.Owner) (api.Account, error) {
+	accounts, err := d.store.ListAccounts()
+	if err != nil {
+		return api.Account{}, err
+	}
+	buckets, err := d.store.ListBuckets()
+	if err != nil {
+		return api.Account{}, err
+	}
+	bucketByID := make(map[string]api.BudgetBucket, len(buckets))
+	for _, b := range buckets {
+		bucketByID[b.ID] = b
+	}
+	var commercialMatch, enabledMatch, anyTamu *api.Account
+	for i := range accounts {
+		acc := accounts[i]
+		if acc.OwnerID != owner.ID || acc.ProviderType != api.ProviderTAMU {
+			continue
+		}
+		copy := acc
+		if anyTamu == nil {
+			anyTamu = &copy
+		}
+		if acc.Enabled && enabledMatch == nil {
+			enabledMatch = &copy
+		}
+		if b, ok := bucketByID[acc.BudgetBucketID]; ok && b.BucketKey == api.BucketCommercialCloud {
+			if commercialMatch == nil || (acc.Enabled && !commercialMatch.Enabled) {
+				commercialMatch = &copy
+			}
+		}
+	}
+	switch {
+	case commercialMatch != nil:
+		return *commercialMatch, nil
+	case enabledMatch != nil:
+		return *enabledMatch, nil
+	case anyTamu != nil:
+		return *anyTamu, nil
+	}
+	if err := d.ensureOwnerTAMUBuckets(owner.ID); err != nil {
+		return api.Account{}, err
+	}
+	bucketID, err := d.ownerCommercialBucketID(owner.ID)
+	if err != nil {
+		return api.Account{}, err
+	}
+	return d.store.UpsertAccount(api.Account{
+		OwnerID:           owner.ID,
+		BudgetBucketID:    bucketID,
+		ProviderType:      api.ProviderTAMU,
+		Name:              owner.Name,
+		BaseURL:           "https://chat-api.tamu.ai",
+		UpstreamPrefix:    "/openai",
+		Enabled:           true,
+		Priority:          1,
+		Weight:            1,
+		MaxConcurrency:    4,
+		SupportsResponses: true,
+		SupportsTools:     true,
+		SupportsStreaming: true,
+		FallbackEligible:  true,
+	})
+}
+
+func (d *Daemon) groupSummaryByID(ctx context.Context, id string) (api.PoolGroupSummary, bool) {
+	groups, _, _ := d.buildGroupSummaries(ctx)
+	for _, g := range groups {
+		if g.Owner.ID == id {
+			return g, true
+		}
+	}
+	return api.PoolGroupSummary{}, false
 }
 
 func writeJSON(w http.ResponseWriter, code int, v interface{}) {

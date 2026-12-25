@@ -43,6 +43,7 @@ var nav = struct {
 
 type viewData struct {
 	status   api.ServiceStatus
+	groups   []api.PoolGroupSummary
 	accounts []api.Account
 	keys     []api.Credential
 	models   []api.ModelInfo
@@ -187,14 +188,23 @@ func (m *Model) refresh() tea.Cmd {
 			msg.offline = true
 			return msg
 		}
+		if view == Overview || view == Keys {
+			groups, err := client.ListGroups(ctx)
+			d.groups = groups
+			if err != nil || len(groups) == 0 {
+				d.groups = d.status.Groups
+			}
+		}
 		switch view {
 		case Overview:
 			d.accounts, _ = client.ListAccounts(ctx)
 			d.routing, _ = client.GetRoutingPolicy(ctx)
 		case Keys:
-			d.accounts, msg.err = client.ListAccounts(ctx)
-			if msg.err == nil {
-				d.keys, msg.err = client.ListCredentials(ctx)
+			if len(d.groups) == 0 {
+				d.accounts, msg.err = client.ListAccounts(ctx)
+				if msg.err == nil {
+					d.keys, msg.err = client.ListCredentials(ctx)
+				}
 			}
 			d.routing, _ = client.GetRoutingPolicy(ctx)
 		case Models:

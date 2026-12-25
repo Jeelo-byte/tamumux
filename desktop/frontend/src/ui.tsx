@@ -163,12 +163,70 @@ const paths = {
   close: "M5 5l14 14M5 19 19 5",
   plus: "M4 12h16M12 4v16",
   arrow: "M4 12h16m-6-6 6 6-6 6",
+  check: "M5 12.5 9.5 17 19 7.5",
+  star: "m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2l1.1-6.2L3 9.6l6.2-.9Z",
+  bolt: "M13 2 4 14h7l-1 8 9-12h-7z",
+  pause: "M7 5h3.5v14H7zM13.5 5H17v14h-3.5z",
+  play: "M7 5v14l11-7z",
+  chevronUp: "m6 15 6-6 6 6",
+  chevronDown: "m6 9 6 6 6-6",
+  trash: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6",
+  edit: "M4 20h4L19 9l-4-4L4 16v4ZM13.5 6.5l4 4",
+  rotate: "M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5",
+  layers: "m12 3 9 4.5-9 4.5-9-4.5zM3 12l9 4.5 9-4.5M3 16.5l9 4.5 9-4.5",
+  sliders: "M4 6h16M4 12h16M4 18h16M15 3.5v5M9 9.5v5M15 15.5v5",
 };
 
-export function Icon({ name, size = 17 }: { name: keyof typeof paths; size?: number }) {
+export type IconName = keyof typeof paths;
+
+export function Icon({ name, size = 17 }: { name: IconName; size?: number }) {
   return (
     <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
       <path d={paths[name]} />
     </svg>
+  );
+}
+
+export function IconActionButton({
+  icon,
+  label,
+  onClick,
+  danger,
+  active,
+  disabled,
+  size = 15,
+  tooltipAlign,
+  type = "button",
+}: {
+  icon: IconName;
+  label: string;
+  onClick: () => void;
+  danger?: boolean;
+  active?: boolean;
+  disabled?: boolean;
+  size?: number;
+  tooltipAlign?: "center" | "end";
+  type?: "button" | "submit";
+}) {
+  const cls = [
+    "icon-action",
+    danger ? "danger" : "",
+    active ? "active" : "",
+    tooltipAlign === "end" ? "tooltip-end" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return (
+    <button
+      type={type}
+      className={cls}
+      aria-label={label}
+      title={label}
+      data-tooltip={label}
+      disabled={disabled}
+      onClick={onClick}
+    >
+      <Icon name={icon} size={size} />
+    </button>
   );
 }

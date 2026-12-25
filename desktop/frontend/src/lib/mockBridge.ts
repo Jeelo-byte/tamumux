@@ -5,18 +5,25 @@
 import type { Bridge, AppMethods } from "./bridge";
 import type {
   Account,
+  AddGroupKeyRequest,
+  AddGroupKeyResult,
   AuditEvent,
   BalanceSnapshot,
+  BucketKey,
   BucketStatus,
   BudgetBucket,
   ConnectionState,
   ControlEvent,
   Credential,
+  GlobalBucketPoolSummary,
+  GroupLimitsUpdate,
   IntegrationStatus,
+  KeyPoolStatus,
   ModelInfo,
   ModelPrice,
   Notice,
   Owner,
+  PoolGroupSummary,
   PricingCatalogStatus,
   RequestRecord,
   RouteCandidateScore,
@@ -169,8 +176,8 @@ export function defaultFixture(now = Date.now()): MockState {
     running: true,
     connected: true,
     owners: [
-      { id: ownerId, name: "Jeel Patel (individual)", kind: "individual", created_at: iso(30 * 86400_000, now) },
-      { id: "owner-lab", name: "CS Lab shared service", kind: "org_pool", institutional_approval_ref: "TAMU-IT-2026-0142", created_at: iso(5 * 86400_000, now) },
+      { id: ownerId, name: "Default", kind: "individual", active_credential_id: "cred-primary", local_key_vault_ref: "tamumux/local/default", created_at: iso(30 * 86400_000, now) },
+      { id: "owner-lab", name: "Work Pool", kind: "org_pool", institutional_approval_ref: "TAMU-IT-2026-0142", active_credential_id: "cred-lab", local_key_vault_ref: "tamumux/local/owner-lab", created_at: iso(5 * 86400_000, now) },
     ],
     buckets: [
       {
@@ -203,6 +210,24 @@ export function defaultFixture(now = Date.now()): MockState {
         snapshots: [],
       },
       {
+        bucket: bucket("bkt-lab-commercial", "commercial_cloud", "Work Commercial Cloud", 20_000_000, "owner-lab"),
+        windowSpend: 20_000_000,
+        spendSinceSnapshot: 0,
+        reserved: 0,
+        hasUnknown: false,
+        inFlight: 0,
+        snapshots: [],
+      },
+      {
+        bucket: bucket("bkt-lab-hosted", "tamus_hosted", "Work TAMUS Hosted", 100_000_000, "owner-lab"),
+        windowSpend: 4_500_000,
+        spendSinceSnapshot: 0,
+        reserved: 0,
+        hasUnknown: false,
+        inFlight: 0,
+        snapshots: [],
+      },
+      {
         bucket: bucket("bkt-lab", "custom", "Lab pool budget", 50_000_000, "owner-lab"),
         windowSpend: 1_000_000,
         spendSinceSnapshot: 0,
@@ -225,10 +250,10 @@ export function defaultFixture(now = Date.now()): MockState {
       }),
     ],
     credentials: [
-      cred({ id: "cred-primary", account_id: "acct-commercial", alias: "primary", priority: 1, last_used_at: iso(3 * MIN, now), last_tested_at: iso(60 * MIN, now) }),
-      cred({ id: "cred-backup", account_id: "acct-commercial", alias: "backup", priority: 2, state: "cooldown", cooldown_until: iso(-5 * MIN, now), last_error_code: "upstream_429_retry_after", last_used_at: iso(20 * MIN, now) }),
-      cred({ id: "cred-hosted", account_id: "acct-hosted", alias: "hosted-main", priority: 1, last_used_at: iso(45 * MIN, now) }),
-      cred({ id: "cred-lab", account_id: "acct-lab", alias: "lab-key", priority: 1, state: "invalid", last_error_code: "upstream_401" }),
+      cred({ id: "cred-primary", account_id: "acct-commercial", commercial_bucket_id: "bkt-commercial", hosted_bucket_id: "bkt-hosted", alias: "primary", priority: 1, last_used_at: iso(3 * MIN, now), last_tested_at: iso(60 * MIN, now) }),
+      cred({ id: "cred-backup", account_id: "acct-commercial", commercial_bucket_id: "bkt-commercial", hosted_bucket_id: "bkt-hosted", alias: "backup", priority: 2, state: "cooldown", cooldown_until: iso(-5 * MIN, now), last_error_code: "rate_limited", last_used_at: iso(20 * MIN, now) }),
+      cred({ id: "cred-hosted", account_id: "acct-hosted", commercial_bucket_id: "bkt-commercial", hosted_bucket_id: "bkt-hosted", alias: "hosted-main", priority: 1, last_used_at: iso(45 * MIN, now) }),
+      cred({ id: "cred-lab", account_id: "acct-lab", commercial_bucket_id: "bkt-lab-commercial", hosted_bucket_id: "bkt-lab-hosted", alias: "lab-key", priority: 1, state: "invalid", last_error_code: "upstream_401" }),
     ],
     models: [
       model("gpt-5.5", "commercial_cloud", ["acct-commercial"]),
@@ -337,7 +362,24 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
   const latency = opts.latencyMs ?? 0;
   const calls: MockCall[] = [];
   const vault = new Map<string, string>();
+  const groupLocalKeys = new Map<string, string>();
   for (const c of state.credentials) if (c.has_secret) vault.set(c.id, "fixture-secret-" + c.id);
+  const ensureGroupLocalKey = (ownerId: string): string => {
+    if (ownerId === state.policy.active_owner_id || ownerId === "owner-individual" || ownerId === "default") {
+      return state.localKey;
+    }
+    let key = groupLocalKeys.get(ownerId);
+    if (!key) {
+      const suffix = ownerId.replace(/[^a-z0-9]/gi, "").slice(-4).padEnd(4, "x");
+      key = `tmx_local_GROUP${ownerId.replace(/[^a-z0-9]/gi, "").toUpperCase().slice(0, 8)}${suffix}`;
+      groupLocalKeys.set(ownerId, key);
+    }
+    return key;
+  };
+  const maskKey = (k: string) => "tmx_local_••••••••" + k.slice(-4);
+  for (const o of state.owners) {
+    ensureGroupLocalKey(o.id);
+  }
   const listeners = { event: new Set<(e: ControlEvent) => void>(), conn: new Set<(s: ConnectionState) => void>(), menu: new Set<(a: string) => void>(), notice: new Set<(n: Notice) => void>() };
   let seq = 100;
   let idSeq = 1000;
@@ -475,12 +517,172 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
     return { from: new Date(from).toISOString(), to: new Date(to).toISOString(), daily, group };
   };
 
+  const effectiveKeyStatus = (
+    c: Credential,
+    commercial: BucketStatus | null,
+    hosted: BucketStatus | null,
+  ): { status: KeyPoolStatus["effective_status"]; detail?: string } => {
+    if (!c.enabled || c.state === "disabled") return { status: "paused", detail: "Key is paused" };
+    if (c.state === "invalid") return { status: "invalid", detail: c.last_error_code || "Rejected upstream (401)" };
+    const commLimit = Boolean(
+      commercial &&
+        (commercial.hard_stopped ||
+          (commercial.bucket.daily_limit_microusd > 0 &&
+            commercial.local_spend_window_microusd >= commercial.bucket.daily_limit_microusd)),
+    );
+    const hostLimit = Boolean(
+      hosted &&
+        (hosted.hard_stopped ||
+          (hosted.bucket.daily_limit_microusd > 0 &&
+            hosted.local_spend_window_microusd >= hosted.bucket.daily_limit_microusd)),
+    );
+    if (commLimit && hostLimit) return { status: "limit_reached", detail: "Commercial & Hosted limits reached" };
+    if (commLimit) return { status: "limit_reached", detail: "Commercial limit reached" };
+    if (hostLimit) return { status: "limit_reached", detail: "Hosted limit reached" };
+    if (c.state === "cooldown") {
+      if ((c.last_error_code || "").toLowerCase().includes("rate") || (c.last_error_code || "").includes("429")) {
+        return { status: "rate_limited", detail: c.last_error_code || "Rate limited (429)" };
+      }
+      return { status: "cooldown", detail: c.last_error_code || "Temporary cooldown" };
+    }
+    return { status: "active" };
+  };
+
+  const summarizePool = (
+    bucketKey: BucketKey,
+    name: string,
+    keys: KeyPoolStatus[],
+    bucketStatuses: BucketStatus[],
+  ): GlobalBucketPoolSummary => {
+    let dailyLimit = 0;
+    let observed = 0;
+    let reserved = 0;
+    let projectedTotal = 0;
+    let hasProjected = false;
+    let hasUnknown = false;
+    let warning = false;
+    let hardStopped = false;
+    let resetAt = "";
+    let secondsUntilReset = 0;
+    for (const bs of bucketStatuses) {
+      dailyLimit += bs.bucket.daily_limit_microusd;
+      observed += bs.local_spend_window_microusd;
+      reserved += bs.active_reserved_microusd;
+      if (bs.projected_remaining_microusd != null) {
+        projectedTotal += bs.projected_remaining_microusd;
+        hasProjected = true;
+      }
+      if (bs.has_unknown_costs) hasUnknown = true;
+      if (bs.warning_triggered) warning = true;
+      if (bs.hard_stopped) hardStopped = true;
+      if (!resetAt && bs.reset_at) {
+        resetAt = bs.reset_at;
+        secondsUntilReset = bs.seconds_until_reset;
+      }
+    }
+    const keysTotal = keys.length;
+    const keysHealthy = keys.filter((k) => k.effective_status === "active").length;
+    const keysRateLimited = keys.filter((k) => k.effective_status === "rate_limited" || k.effective_status === "cooldown").length;
+    const keysLimitReached = keys.filter((k) => k.effective_status === "limit_reached").length;
+    const projectedRemaining = hasProjected ? projectedTotal : null;
+    const remainingFraction =
+      projectedRemaining != null && dailyLimit > 0
+        ? Math.max(0, Math.min(1, projectedRemaining / dailyLimit))
+        : null;
+    return {
+      bucket_key: bucketKey,
+      name,
+      daily_limit_microusd: dailyLimit,
+      observed_spend_microusd: observed,
+      active_reserved_microusd: reserved,
+      projected_remaining_microusd: projectedRemaining,
+      remaining_fraction: remainingFraction,
+      reset_at: resetAt || undefined,
+      seconds_until_reset: secondsUntilReset,
+      has_unknown_costs: hasUnknown,
+      keys_total: keysTotal,
+      keys_healthy: keysHealthy,
+      keys_rate_limited: keysRateLimited,
+      keys_limit_reached: keysLimitReached,
+      warning_triggered: warning,
+      hard_stopped: hardStopped,
+    };
+  };
+
+  const buildGroups = (): PoolGroupSummary[] => {
+    const allBuckets = state.buckets.map(bucketStatus);
+    const poolingEnabled = Boolean(state.policy.experimental_multi_account_pool);
+    return state.owners.map((owner) => {
+      const ownerAccounts = state.accounts.filter((a) => a.owner_id === owner.id);
+      const ownerAccountIds = new Set(ownerAccounts.map((a) => a.id));
+      const ownerBuckets = allBuckets.filter((b) => b.bucket.owner_id === owner.id);
+      const commBuckets = ownerBuckets.filter((b) => b.bucket.bucket_key === "commercial_cloud");
+      const hostBuckets = ownerBuckets.filter((b) => b.bucket.bucket_key === "tamus_hosted");
+      const ownerCreds = state.credentials
+        .filter((c) => ownerAccountIds.has(c.account_id))
+        .sort((a, b) => a.priority - b.priority);
+      const activeCredId = owner.active_credential_id || ownerCreds.find((c) => c.enabled && c.state === "active")?.id || ownerCreds[0]?.id;
+      const keys: KeyPoolStatus[] = ownerCreds.map((c) => {
+        const commBkt = c.commercial_bucket_id
+          ? allBuckets.find((b) => b.bucket.id === c.commercial_bucket_id) ?? null
+          : commBuckets[0] ?? null;
+        const hostBkt = c.hosted_bucket_id
+          ? allBuckets.find((b) => b.bucket.id === c.hosted_bucket_id) ?? null
+          : hostBuckets[0] ?? null;
+        const eff = effectiveKeyStatus(c, commBkt, hostBkt);
+        return {
+          credential: clone(c),
+          account_id: c.account_id,
+          owner_id: owner.id,
+          is_active: c.id === activeCredId,
+          effective_status: eff.status,
+          status_detail: eff.detail,
+          commercial: commBkt ? clone(commBkt) : null,
+          hosted: hostBkt ? clone(hostBkt) : null,
+        };
+      });
+      const localKey = ensureGroupLocalKey(owner.id);
+      const { daily } = usage({ range: "today", owner_id: owner.id });
+      const today = daily[0];
+      return {
+        owner: clone(owner),
+        local_key_masked: maskKey(localKey),
+        has_local_key: true,
+        pooling_enabled: poolingEnabled,
+        active_credential_id: activeCredId,
+        keys,
+        commercial: summarizePool("commercial_cloud", "Commercial Cloud", keys, commBuckets),
+        hosted: summarizePool("tamus_hosted", "TAMUS Hosted", keys, hostBuckets),
+        requests_today: today?.requests ?? 0,
+        total_tokens_today: (today?.input_tokens ?? 0) + (today?.output_tokens ?? 0),
+        known_cost_today_microusd: today?.known_cost_microusd ?? 0,
+      };
+    });
+  };
+
   const status = (): ServiceStatus => {
     const buckets = state.buckets.map(bucketStatus);
+    const groups = buildGroups();
+    const allKeys = groups.flatMap((g) => g.keys);
+    const globalCommercial = summarizePool(
+      "commercial_cloud",
+      "Commercial Cloud",
+      allKeys,
+      buckets.filter((b) => b.bucket.bucket_key === "commercial_cloud"),
+    );
+    const globalHosted = summarizePool(
+      "tamus_hosted",
+      "TAMUS Hosted",
+      allKeys,
+      buckets.filter((b) => b.bucket.bucket_key === "tamus_hosted"),
+    );
     const { group, daily } = usage({ range: "today" });
     const today = daily[0];
     const accounts = group((r) => r.account.id);
     return {
+      global_commercial: globalCommercial,
+      global_hosted: globalHosted,
+      groups,
       anthropic_url: `http://127.0.0.1:${state.settings.inference_port}`,
       today_requests: today?.requests ?? 0,
       today_input_tokens: today?.input_tokens ?? 0,
@@ -612,6 +814,208 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
           { name: "Clock / timezone", status: "pass", detail: "America/Chicago tzdata embedded" },
         ],
       })),
+
+    ListGroups: () => needRunning(() => buildGroups()),
+    SaveGroup: (o) =>
+      needRunning(() => {
+        const ts = new Date(now()).toISOString();
+        const idx = state.owners.findIndex((x) => x.id === o.id && o.id);
+        let owner: Owner;
+        if (idx >= 0) {
+          owner = { ...state.owners[idx], ...clone(o) };
+          state.owners[idx] = owner;
+        } else {
+          const id = o.id || newId("owner");
+          owner = {
+            ...clone(o),
+            id,
+            kind: o.kind || "individual",
+            local_key_vault_ref: `tamumux/local/${id}`,
+            created_at: ts,
+          };
+          state.owners.push(owner);
+          ensureGroupLocalKey(owner.id);
+          const tz = state.settings.default_reset_timezone || "America/Chicago";
+          const mkBucket = (key: BudgetBucket["bucket_key"], name: string, limit: number): BucketState => ({
+            bucket: {
+              id: newId("bkt"),
+              owner_id: owner.id,
+              provider_type: "tamu",
+              bucket_key: key,
+              name,
+              daily_limit_microusd: limit,
+              reset_timezone: tz,
+              reset_hour: 0,
+              reset_minute: 0,
+              hard_cap_enabled: false,
+              warn_threshold_pct: 80,
+              soft_cap_microusd: null,
+              created_at: ts,
+              updated_at: ts,
+            },
+            windowSpend: 0,
+            spendSinceSnapshot: 0,
+            reserved: 0,
+            hasUnknown: false,
+            inFlight: 0,
+            snapshots: [],
+          });
+          const comm = mkBucket("commercial_cloud", `${owner.name} Commercial Cloud`, 20_000_000);
+          const host = mkBucket("tamus_hosted", `${owner.name} TAMUS Hosted`, 100_000_000);
+          state.buckets.push(comm, host);
+          state.accounts.push({
+            id: newId("acct"),
+            owner_id: owner.id,
+            budget_bucket_id: comm.bucket.id,
+            provider_type: "tamu",
+            name: owner.name,
+            base_url: "https://chat-api.tamu.ai",
+            upstream_prefix: "/openai",
+            enabled: true,
+            priority: 1,
+            weight: 1,
+            max_concurrency: 4,
+            allowed_models: [],
+            supports_responses: true,
+            supports_tools: true,
+            supports_streaming: true,
+            fallback_eligible: false,
+            created_at: ts,
+            updated_at: ts,
+          });
+        }
+        publish("account", `group ${owner.name} saved`, owner);
+        return buildGroups().find((g) => g.owner.id === owner.id)!;
+      }),
+    DeleteGroup: (id) =>
+      needRunning(() => {
+        if (id === "default" || id === state.policy.active_owner_id) {
+          throw new Error("control API (400): cannot delete the default group");
+        }
+        const owner = state.owners.find((o) => o.id === id);
+        if (!owner) throw new Error("control API (404): group not found");
+        const removedAccts = new Set(state.accounts.filter((a) => a.owner_id === id).map((a) => a.id));
+        for (const c of state.credentials.filter((c) => removedAccts.has(c.account_id))) vault.delete(c.id);
+        state.credentials = state.credentials.filter((c) => !removedAccts.has(c.account_id));
+        state.accounts = state.accounts.filter((a) => a.owner_id !== id);
+        state.buckets = state.buckets.filter((b) => b.bucket.owner_id !== id);
+        state.owners = state.owners.filter((o) => o.id !== id);
+        groupLocalKeys.delete(id);
+        publish("account", `group ${owner.name} deleted`, { id });
+      }),
+    GetGroupLocalKey: (groupID, confirm) =>
+      needRunning(() => {
+        if (!confirm) throw new Error("copying the local key requires explicit confirmation");
+        const key = ensureGroupLocalKey(groupID);
+        clipboard.push(key);
+        return { copied: true, masked: maskKey(key) };
+      }),
+    RotateGroupLocalKey: (groupID, confirm) =>
+      needRunning(() => {
+        if (!confirm) throw new Error("rotating the local key requires explicit confirmation");
+        const rotated = "tmx_local_ROTATED" + Math.random().toString(36).slice(2, 10) + "wxyz";
+        if (groupID === state.policy.active_owner_id || groupID === "owner-individual" || groupID === "default") {
+          state.localKey = rotated;
+        } else {
+          groupLocalKeys.set(groupID, rotated);
+        }
+        clipboard.push(rotated);
+        audit("warn", "security", `Local bearer key rotated for group ${groupID}; update client configs`);
+        return { copied: true, masked: maskKey(rotated) };
+      }),
+    SetGroupActiveKey: (groupID, credID) =>
+      needRunning(() => {
+        const owner = state.owners.find((o) => o.id === groupID);
+        if (!owner) throw new Error("control API (404): group not found");
+        const cred = state.credentials.find((c) => c.id === credID);
+        if (!cred) throw new Error("control API (404): credential not found");
+        owner.active_credential_id = credID;
+        publish("credential", `active key set to ${cred.alias} for ${owner.name}`, { groupID, credID });
+      }),
+    AddGroupKey: (groupID, req: AddGroupKeyRequest): Promise<AddGroupKeyResult> =>
+      needRunning(async () => {
+        const owner = state.owners.find((o) => o.id === groupID || (groupID === "default" && o.id === state.policy.active_owner_id));
+        if (!owner) throw new Error("control API (404): group not found");
+        if (!req.secret?.trim()) throw new Error("control API (400): API key secret is required");
+        const ts = new Date(now()).toISOString();
+        const tz = state.settings.default_reset_timezone || "America/Chicago";
+        let comm = state.buckets.find((b) => b.bucket.owner_id === owner.id && b.bucket.bucket_key === "commercial_cloud");
+        if (!comm) {
+          comm = {
+            bucket: {
+              id: newId("bkt"), owner_id: owner.id, provider_type: "tamu", bucket_key: "commercial_cloud",
+              name: `${owner.name} Commercial Cloud`, daily_limit_microusd: 20_000_000,
+              reset_timezone: tz, reset_hour: 0, reset_minute: 0, hard_cap_enabled: false, warn_threshold_pct: 80,
+              soft_cap_microusd: null, created_at: ts, updated_at: ts,
+            },
+            windowSpend: 0, spendSinceSnapshot: 0, reserved: 0, hasUnknown: false, inFlight: 0, snapshots: [],
+          };
+          state.buckets.push(comm);
+        }
+        let host = state.buckets.find((b) => b.bucket.owner_id === owner.id && b.bucket.bucket_key === "tamus_hosted");
+        if (!host) {
+          host = {
+            bucket: {
+              id: newId("bkt"), owner_id: owner.id, provider_type: "tamu", bucket_key: "tamus_hosted",
+              name: `${owner.name} TAMUS Hosted`, daily_limit_microusd: 100_000_000,
+              reset_timezone: tz, reset_hour: 0, reset_minute: 0, hard_cap_enabled: false, warn_threshold_pct: 80,
+              soft_cap_microusd: null, created_at: ts, updated_at: ts,
+            },
+            windowSpend: 0, spendSinceSnapshot: 0, reserved: 0, hasUnknown: false, inFlight: 0, snapshots: [],
+          };
+          state.buckets.push(host);
+        }
+        let acct = state.accounts.find((a) => a.owner_id === owner.id);
+        if (!acct) {
+          acct = {
+            id: newId("acct"), owner_id: owner.id, budget_bucket_id: comm.bucket.id, provider_type: "tamu",
+            name: owner.name, base_url: "https://chat-api.tamu.ai", upstream_prefix: "/openai", enabled: true,
+            priority: 1, weight: 1, max_concurrency: 4, allowed_models: [], supports_responses: true,
+            supports_tools: true, supports_streaming: true, fallback_eligible: false, created_at: ts, updated_at: ts,
+          };
+          state.accounts.push(acct);
+        }
+        const cred: Credential = {
+          id: newId("cred"),
+          account_id: acct.id,
+          commercial_bucket_id: comm.bucket.id,
+          hosted_bucket_id: host.bucket.id,
+          alias: req.alias.trim() || `key-${state.credentials.length + 1}`,
+          vault_ref: `tamumux/${owner.id}/key`,
+          has_secret: true,
+          priority: state.credentials.filter((c) => c.account_id === acct!.id).length + 1,
+          enabled: true,
+          state: "active",
+          created_at: ts,
+          updated_at: ts,
+        };
+        vault.set(cred.id, req.secret.trim());
+        state.credentials.push(cred);
+        if (!owner.active_credential_id) owner.active_credential_id = cred.id;
+        let test: AddGroupKeyResult["test"] = null;
+        if (req.test_after) {
+          cred.last_tested_at = ts;
+          test = { ok: true, http_status: 200, latency_ms: 190, models_count: state.models.length, sample_ids: state.models.slice(0, 3).map((m) => m.id) };
+        }
+        publish("credential", `key ${cred.alias} added to ${owner.name}`, cred);
+        return { credential: clone(cred), commercial: clone(comm.bucket), hosted: clone(host.bucket), test };
+      }),
+    UpdateGroupLimits: (groupID, req: GroupLimitsUpdate) =>
+      needRunning(() => {
+        const ownerBuckets = state.buckets.filter((b) => b.bucket.owner_id === groupID);
+        for (const bs of ownerBuckets) {
+          if (bs.bucket.bucket_key === "commercial_cloud" && req.commercial_daily_limit_microusd != null) {
+            bs.bucket.daily_limit_microusd = req.commercial_daily_limit_microusd;
+          }
+          if (bs.bucket.bucket_key === "tamus_hosted" && req.hosted_daily_limit_microusd != null) {
+            bs.bucket.daily_limit_microusd = req.hosted_daily_limit_microusd;
+          }
+          if (req.warn_threshold_pct != null) bs.bucket.warn_threshold_pct = req.warn_threshold_pct;
+          if (req.hard_cap_enabled != null) bs.bucket.hard_cap_enabled = req.hard_cap_enabled;
+          bs.bucket.updated_at = new Date(now()).toISOString();
+        }
+        publish("bucket", `group ${groupID} limits updated`);
+      }),
 
     ListOwners: () => needRunning(() => state.owners),
     CreateOwner: (o) =>
@@ -1008,6 +1412,7 @@ export function createMockBridge(opts: { fixture?: MockState; latencyMs?: number
     (bridge as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
       const recorded = clone(args);
       if (name === "UpsertCredential") delete (recorded[0] as { secret?: string }).secret;
+      if (name === "AddGroupKey" && recorded[1]) delete (recorded[1] as { secret?: string }).secret;
       calls.push({ method: name, args: recorded });
       return orig(...args);
     };

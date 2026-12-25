@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type InputHTMLAttributes } from "react";
 import type { Bridge } from "../lib/bridge";
 import { toError } from "../lib/bridge";
 import { bucketLabel, dollarsToMicro, matchesQuery, microToDollarsInput, strategyLabel } from "../lib/format";
-import type { Account, BucketStatus, ModelInfo, RoutingPolicy, SimulateRouteResponse } from "../lib/types";
+import type { Account, BucketStatus, ModelInfo, PoolGroupSummary, RoutingPolicy, SimulateRouteResponse } from "../lib/types";
 import { Badge, ConfirmDialog, Empty } from "../ui";
 
 function SyncedBlurInput({
@@ -51,6 +51,7 @@ export function RoutingView({
   query,
   bridge,
   policy,
+  groups: _groups,
   accounts,
   buckets,
   models,
@@ -60,6 +61,7 @@ export function RoutingView({
   query: string;
   bridge: Bridge;
   policy: RoutingPolicy | null;
+  groups?: PoolGroupSummary[];
   accounts: Account[];
   buckets: BucketStatus[];
   models: ModelInfo[];
@@ -218,8 +220,8 @@ export function RoutingView({
           <span>
             Experimental: Multi-Account &amp; Multi-Key Pooling
             <small>
-              Route and load-balance simultaneously across all enabled accounts, buckets, and keys (including across multiple owners), swapping
-              automatically if one hits a rate limit or daily quota.
+              When enabled, TamuMux automatically routes and fails over across enabled TAMU keys within each group when a key hits rate limiting,
+              API errors, or a daily budget limit, while preserving per-group local key isolation.
             </small>
           </span>
           <input
@@ -247,7 +249,7 @@ export function RoutingView({
           </div>
         ) : (
           <p className="muted">
-            Disabled by default. Single-owner isolation keeps each TAMU profile separate unless you explicitly enable pooling.
+            Disabled by default. Each group uses its selected active TAMU key unless you explicitly enable pooling.
           </p>
         )}
       </section>
@@ -480,8 +482,8 @@ export function RoutingView({
             complying with institutional policies.
           </p>
           <p className="muted">
-            When enabled, TamuMux routes and load-balances simultaneously across all enabled accounts, buckets, and keys (including across multiple
-            owners), and automatically swaps to another pooled account if one hits a rate limit or daily quota.
+            When enabled, TamuMux automatically routes and fails over across enabled TAMU keys within each group when a key hits rate limiting, API
+            errors, or a daily budget limit, while keeping each group&apos;s local API key isolated.
           </p>
         </ConfirmDialog>
       ) : null}

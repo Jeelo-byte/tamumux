@@ -40,6 +40,15 @@ type Store interface {
 	AppendAudit(api.AuditEvent) error
 }
 
+type ownerLister interface {
+	ListOwners() ([]api.Owner, error)
+}
+
+type priceLister interface {
+	ListModelPrices() ([]api.ModelPrice, error)
+	ListCatalogPrices() ([]api.ModelPrice, error)
+}
+
 type Router interface {
 	SelectAndReserve(context.Context, RouteRequest) (*Reservation, api.SimulateRouteResponse, error)
 	Settle(context.Context, *Reservation, AttemptOutcome) error

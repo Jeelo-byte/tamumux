@@ -90,9 +90,9 @@ type Reservation struct {
 }
 
 type AttemptOutcome struct {
-	Status          api.AttemptStatus
-	HTTPStatus      int
-	ReasonCode      string
+	Status               api.AttemptStatus
+	HTTPStatus           int
+	ReasonCode           string
 	InputTokens          int64
 	OutputTokens         int64
 	CachedTokens         int64

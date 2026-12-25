@@ -44,9 +44,16 @@ const (
 	CodeExcluded             = "excluded_by_request"
 	CodeAccountDisabled      = "account_disabled"
 	CodeModelNotAllowed      = "model_not_allowed"
+	CodeNotActiveKey         = "not_active_key"
+	CodeBucketMismatch       = "bucket_mismatch"
 	CodeOwnerScope           = "owner_scope"
 	CodeModelRequired        = "model_required"
 	CodeNoAccounts           = "no_accounts"
+)
+
+const (
+	notActiveKeyMessage   = "another key is set as active in this group; enable experimental pooling to route across all keys"
+	bucketMismatchMessage = "model belongs to a different budget bucket"
 )
 
 var codeMessages = []struct{ code, text string }{
@@ -79,6 +86,8 @@ var codeMessages = []struct{ code, text string }{
 	{CodeExcluded, "every remaining route was already tried"},
 	{CodeAccountDisabled, "the account is disabled"},
 	{CodeModelNotAllowed, "no account allows this model"},
+	{CodeNotActiveKey, notActiveKeyMessage},
+	{CodeBucketMismatch, bucketMismatchMessage},
 	{CodeOwnerScope, "accounts belong to a different owner"},
 }
 
@@ -114,9 +123,10 @@ type routingState struct {
 	buckets   map[string]api.BudgetBucket
 	throttled map[string]time.Time // bucket ID to end of throttling
 
-	ledgers    map[string]*ledger
-	prices     map[string]*api.ModelPrice // nil means looked up and unpriced
-	modelSpend map[string]int64
+	userPrices, syncedCatalog []api.ModelPrice
+	ledgers                   map[string]*ledger
+	prices                    map[string]*api.ModelPrice // nil means looked up and unpriced
+	modelSpend                map[string]int64
 }
 
 func (e *Engine) loadLocked() (*routingState, error) {
@@ -125,6 +135,8 @@ func (e *Engine) loadLocked() (*routingState, error) {
 		buckets: map[string]api.BudgetBucket{}, throttled: map[string]time.Time{},
 		ledgers: map[string]*ledger{}, prices: map[string]*api.ModelPrice{}, modelSpend: map[string]int64{},
 	}
+	rs.userPrices, _ = e.st.ListModelPrices()
+	rs.syncedCatalog, _ = e.st.ListCatalogPrices()
 	var err error
 	if rs.policy, err = e.st.GetRoutingPolicy(); err != nil {
 		return nil, fmt.Errorf("load routing policy: %w", err)
@@ -155,13 +167,49 @@ func (e *Engine) loadLocked() (*routingState, error) {
 	}
 	for _, a := range rs.accounts {
 		for _, c := range rs.creds[a.ID] {
-			if c.State == api.CredStateCooldown && c.CooldownUntil != nil && c.CooldownUntil.After(rs.now) &&
-				isThrottle(c.LastErrorCode) && c.CooldownUntil.After(rs.throttled[a.BudgetBucketID]) {
-				rs.throttled[a.BudgetBucketID] = *c.CooldownUntil
+			if c.State != api.CredStateCooldown || c.CooldownUntil == nil || !c.CooldownUntil.After(rs.now) || !isThrottle(c.LastErrorCode) {
+				continue
+			}
+			ids := []string{c.CommercialBucketID, c.HostedBucketID}
+			if c.CommercialBucketID == "" && c.HostedBucketID == "" {
+				ids = []string{a.BudgetBucketID}
+			}
+			for _, id := range ids {
+				if id != "" && c.CooldownUntil.After(rs.throttled[id]) {
+					rs.throttled[id] = *c.CooldownUntil
+				}
 			}
 		}
 	}
 	return rs, nil
+}
+
+func (rs *routingState) classifyModel(model string) api.BucketKey {
+	return accounting.ClassifyModelBucket(model, rs.userPrices, rs.syncedCatalog)
+}
+
+func (rs *routingState) credentialBucket(a api.Account, c api.Credential, key api.BucketKey) (api.BudgetBucket, bool) {
+	if c.CommercialBucketID != "" || c.HostedBucketID != "" {
+		id := a.BudgetBucketID
+		switch key {
+		case api.BucketCommercialCloud:
+			id = c.CommercialBucketID
+		case api.BucketTAMUSHosted:
+			id = c.HostedBucketID
+		default:
+			if _, ok := rs.buckets[id]; !ok {
+				id = c.CommercialBucketID
+			}
+		}
+		b, ok := rs.buckets[id]
+		return b, ok
+	}
+	b, ok := rs.buckets[a.BudgetBucketID]
+	if isTAMU(a) && ((key == api.BucketCommercialCloud && b.BucketKey == api.BucketTAMUSHosted) ||
+		(key == api.BucketTAMUSHosted && b.BucketKey == api.BucketCommercialCloud)) {
+		return b, false
+	}
+	return b, ok
 }
 
 func (rs *routingState) conservative() bool {
@@ -322,7 +370,7 @@ func (e *Engine) decide(rs *routingState, req RouteRequest) (*decision, error) {
 	if req.OwnerID == "" {
 		req.OwnerID = rs.policy.ActiveOwnerID
 	}
-	poolAll := rs.policy.ExperimentalMultiAccountPool && (explicitOwner == "" || explicitOwner == rs.policy.ActiveOwnerID)
+	poolAll := rs.policy.ExperimentalMultiAccountPool && explicitOwner == ""
 	d := &decision{}
 	var pinned *pin
 	unknownPin := false
@@ -345,7 +393,7 @@ func (e *Engine) decide(rs *routingState, req RouteRequest) (*decision, error) {
 		return d, nil
 	}
 
-	ev, err := e.evaluate(rs, req, pinned, "", poolAll)
+	ev, err := e.evaluate(rs, req, pinned, "", false, poolAll)
 	if err != nil {
 		return d, err
 	}
@@ -359,16 +407,14 @@ func (e *Engine) decide(rs *routingState, req RouteRequest) (*decision, error) {
 		switch {
 		case req.PreviousResponseID != "":
 			note = " Continuations never move to a fallback."
-		case !rs.policy.FallbackConsent || rs.policy.FallbackAccountID == "":
+		case !rs.policy.FallbackConsent || rs.policy.FallbackModel == "":
 			note = " No fallback is enabled."
 		case !req.AllowFallback:
 			note = " Fallback is not available for this request."
 		default:
 			freq := req
-			if rs.policy.FallbackModel != "" {
-				freq.Model = rs.policy.FallbackModel
-			}
-			fb, err := e.evaluate(rs, freq, nil, rs.policy.FallbackAccountID, poolAll)
+			freq.Model = rs.policy.FallbackModel
+			fb, err := e.evaluate(rs, freq, nil, rs.policy.FallbackAccountID, true, false)
 			if err != nil {
 				return d, err
 			}
@@ -452,7 +498,7 @@ func (d *decision) reject(ev *evaluation, code, model, note string) *decision {
 
 // evaluate filters every account and key. A non-empty target restricts it to the
 // configured fallback account.
-func (e *Engine) evaluate(rs *routingState, req RouteRequest, pinned *pin, target string, poolAll bool) (*evaluation, error) {
+func (e *Engine) evaluate(rs *routingState, req RouteRequest, pinned *pin, target string, fallback, poolAll bool) (*evaluation, error) {
 	ev := &evaluation{}
 	groups := map[string]*group{}
 	listed := false
@@ -467,7 +513,7 @@ func (e *Engine) evaluate(rs *routingState, req RouteRequest, pinned *pin, targe
 		if target != "" && a.ID != target {
 			continue
 		}
-		if err := e.evaluateAccount(rs, ev, groups, a, req, pinned, target != "", listed, poolAll); err != nil {
+		if err := e.evaluateAccount(rs, ev, groups, a, req, pinned, fallback, listed, poolAll); err != nil {
 			return nil, err
 		}
 	}
@@ -510,7 +556,6 @@ func (e *Engine) evaluateAccount(rs *routingState, ev *evaluation, groups map[st
 		ev.exclude(a, nil, CodeNotFallbackEligible, "account is not marked fallback eligible")
 		return nil
 	}
-	ev.matchedCreds += len(rs.creds[a.ID])
 	if code := missingCapability(a, req); code != "" {
 		ev.exclude(a, nil, code, "account does not advertise a required capability")
 		return nil
@@ -533,95 +578,103 @@ func (e *Engine) evaluateAccount(rs *routingState, ev *evaluation, groups map[st
 		}
 	}
 
-	// 3. Shared budget state, before request exclusions so exhaustion stays visible.
-	b := rs.buckets[a.BudgetBucketID]
-	if b.ExhaustedUntil != nil && b.ExhaustedUntil.After(rs.now) {
-		ev.exclude(a, nil, CodeBucketExhausted, "upstream reported exhaustion until "+b.ExhaustedUntil.Format(time.RFC3339))
-		ev.retry(*b.ExhaustedUntil)
-		return nil
-	}
-	if until, ok := rs.throttled[b.ID]; ok {
-		ev.exclude(a, nil, CodeBucketThrottled, "rate limited until "+until.Format(time.RFC3339)+"; other keys on this budget wait too")
-		ev.retry(until)
-		return nil
-	}
-	if req.ExcludeAccountIDs[a.ID] || req.ExcludeBucketIDs[b.ID] {
-		ev.exclude(a, nil, CodeExcluded, "already tried for this request")
-		return nil
-	}
-	est, warnings, blocked, err := e.checkBudget(rs, ev, a, b, model, caps, req)
-	if err != nil || blocked {
-		return err
-	}
-
-	// 4. Individual keys.
+	// 3. Resolve and check the budget attached to each eligible key.
 	creds := rs.creds[a.ID]
 	if len(creds) == 0 {
 		ev.exclude(a, nil, CodeNoCredentials, "account has no keys")
 	}
-	var usable []api.Credential
+	key := rs.classifyModel(model)
+	active := rs.owners[a.OwnerID].ActiveCredentialID
+	limit := maxConcurrency(a)
 	for _, c := range creds {
-		switch {
-		case pinned != nil && c.ID != pinned.credID:
+		if pinned != nil && c.ID != pinned.credID {
 			ev.exclude(a, &c, CodeSessionPinned, "conversation is pinned to another key")
+			continue
+		}
+		if pinned == nil && !rs.policy.ExperimentalMultiAccountPool && active != "" && c.ID != active {
+			ev.exclude(a, &c, CodeNotActiveKey, notActiveKeyMessage)
+			continue
+		}
+		b, ok := rs.credentialBucket(a, c, key)
+		budgetAccount := a
+		budgetAccount.BudgetBucketID = b.ID
+		if !ok || (fallback && (b.BucketKey != api.BucketTAMUSHosted ||
+			(rs.policy.FallbackAccountID == "" && key != api.BucketTAMUSHosted))) {
+			ev.exclude(budgetAccount, &c, CodeBucketMismatch, bucketMismatchMessage)
+			continue
+		}
+		ev.matchedCreds++
+		switch {
+		case b.ExhaustedUntil != nil && b.ExhaustedUntil.After(rs.now):
+			ev.exclude(budgetAccount, &c, CodeBucketExhausted, "upstream reported exhaustion until "+b.ExhaustedUntil.Format(time.RFC3339))
+			ev.retry(*b.ExhaustedUntil)
+		case rs.throttled[b.ID].After(rs.now):
+			until := rs.throttled[b.ID]
+			ev.exclude(budgetAccount, &c, CodeBucketThrottled, "rate limited until "+until.Format(time.RFC3339)+"; other keys on this budget wait too")
+			ev.retry(until)
+		case req.ExcludeAccountIDs[a.ID]:
+			ev.exclude(budgetAccount, &c, CodeExcluded, "already tried for this request")
 		case !c.Enabled || c.State == api.CredStateDisabled:
-			ev.exclude(a, &c, CodeCredentialDisabled, "key is disabled")
+			ev.exclude(budgetAccount, &c, CodeCredentialDisabled, "key is disabled")
 		case !c.HasSecret:
-			ev.exclude(a, &c, CodeMissingSecret, "no secret stored in the vault")
+			ev.exclude(budgetAccount, &c, CodeMissingSecret, "no secret stored in the vault")
 		case c.State == api.CredStateInvalid:
-			ev.exclude(a, &c, CodeCredentialInvalid, "upstream rejected this key")
+			ev.exclude(budgetAccount, &c, CodeCredentialInvalid, "upstream rejected this key")
 		case c.State == api.CredStateCooldown && (c.CooldownUntil == nil || c.CooldownUntil.After(rs.now)):
-			ev.exclude(a, &c, CodeCredentialCooldown, "cooling down after "+c.LastErrorCode)
+			ev.exclude(budgetAccount, &c, CodeCredentialCooldown, "cooling down after "+c.LastErrorCode)
 			if c.CooldownUntil != nil {
 				ev.retry(*c.CooldownUntil)
 			}
-		case req.ExcludeCredentialIDs[c.ID]:
-			ev.exclude(a, &c, CodeExcluded, "already tried for this request")
 		default:
-			usable = append(usable, c)
+			est, warnings, blocked, err := e.checkBudget(rs, ev, budgetAccount, c, b, model, caps, req)
+			if err != nil {
+				return err
+			}
+			if blocked {
+				continue
+			}
+			if req.ExcludeBucketIDs[b.ID] || req.ExcludeCredentialIDs[c.ID] {
+				ev.exclude(budgetAccount, &c, CodeExcluded, "already tried for this request")
+				continue
+			}
+			if n := e.usage(func(x *activeAttempt) bool { return x.accountID == a.ID }).inFlight; n >= limit {
+				ev.exclude(budgetAccount, &c, CodeConcurrency, fmt.Sprintf("%d of %d slots in use", n, limit))
+				continue
+			}
+			if n := e.usage(func(x *activeAttempt) bool { return x.ownerID == a.OwnerID && x.model == model }).inFlight; slices.ContainsFunc(caps, func(cap api.PerModelCap) bool {
+				return cap.MaxConcurrency > 0 && n >= cap.MaxConcurrency
+			}) {
+				ev.exclude(budgetAccount, &c, CodeModelConcurrency, fmt.Sprintf("%d slots for this model in use", n))
+				continue
+			}
+			g := groups[b.ID]
+			if g == nil {
+				g = &group{bucketID: b.ID, priority: a.Priority}
+				if err := e.fillBalance(rs, g, b); err != nil {
+					return err
+				}
+				groups[b.ID] = g
+			}
+			g.weight, g.capacity, g.priority = max(g.weight, a.Weight, 1), max(g.capacity, limit), min(g.priority, a.Priority)
+			g.cands = append(g.cands, candidate{account: a, cred: c, bucket: b, model: model, estimate: est, warnings: warnings})
 		}
-	}
-	if len(usable) == 0 {
-		return nil
-	}
-
-	// 5. Concurrency last, so only a genuinely usable route makes a request wait.
-	limit := maxConcurrency(a)
-	if n := e.usage(func(x *activeAttempt) bool { return x.accountID == a.ID }).inFlight; n >= limit {
-		ev.exclude(a, nil, CodeConcurrency, fmt.Sprintf("%d of %d slots in use", n, limit))
-		return nil
-	}
-	for _, c := range caps {
-		n := e.usage(func(x *activeAttempt) bool { return x.ownerID == a.OwnerID && x.model == model }).inFlight
-		if c.MaxConcurrency > 0 && n >= c.MaxConcurrency {
-			ev.exclude(a, nil, CodeModelConcurrency, fmt.Sprintf("%d of %d slots for this model in use", n, c.MaxConcurrency))
-			return nil
-		}
-	}
-
-	g := groups[b.ID]
-	if g == nil {
-		g = &group{bucketID: b.ID, priority: a.Priority}
-		if err := e.fillBalance(rs, g, b); err != nil {
-			return err
-		}
-		groups[b.ID] = g
-	}
-	g.weight, g.capacity, g.priority = max(g.weight, a.Weight, 1), max(g.capacity, limit), min(g.priority, a.Priority)
-	for _, c := range usable {
-		g.cands = append(g.cands, candidate{account: a, cred: c, bucket: b, model: model, estimate: est, warnings: warnings})
 	}
 	return nil
 }
 
 // checkBudget estimates the cost of this candidate and applies opt-in hard caps
 // and the unknown balance policy. Estimated limits otherwise only warn.
-func (e *Engine) checkBudget(rs *routingState, ev *evaluation, a api.Account, b api.BudgetBucket, model string, caps []api.PerModelCap, req RouteRequest) (est int64, warnings []string, blocked bool, err error) {
+func (e *Engine) checkBudget(rs *routingState, ev *evaluation, a api.Account, cred api.Credential, b api.BudgetBucket, model string, caps []api.PerModelCap, req RouteRequest) (est int64, warnings []string, blocked bool, err error) {
 	l, err := rs.ledger(b)
 	if err != nil {
 		return 0, nil, false, err
 	}
 	st := l.status
+	if rs.policy.ExperimentalMultiAccountPool && b.DailyLimitMicroUSD > 0 && l.left <= 0 {
+		ev.exclude(a, &cred, CodeBucketExhausted, "daily limit reached for this key")
+		ev.retry(st.ResetAt)
+		return 0, nil, true, nil
+	}
 	hard := b.HardCapEnabled
 	for _, c := range caps {
 		hard = hard || (c.HardCapEnabled && c.DailyCapMicroUSD != nil)
@@ -633,18 +686,18 @@ func (e *Engine) checkBudget(rs *routingState, ev *evaluation, a api.Account, b 
 	unknownBalance := st.ProjectedRemainingMicroUSD == nil || st.HasUnknownCosts
 
 	if rs.policy.UnknownBalancePolicy == api.UnknownPolicyBlock && (unknownBalance || !priced) {
-		ev.exclude(a, nil, CodeUnknownBlocked, "record a balance snapshot and a price for this model, or relax the unknown balance policy")
+		ev.exclude(a, &cred, CodeUnknownBlocked, "record a balance snapshot and a price for this model, or relax the unknown balance policy")
 		return 0, nil, true, nil
 	}
 	if hard && !priced && rs.conservative() {
-		ev.exclude(a, nil, CodeUnknownCostHardCap, "add a price for this model or relax the unknown balance policy")
+		ev.exclude(a, &cred, CodeUnknownCostHardCap, "add a price for this model or relax the unknown balance policy")
 		return 0, nil, true, nil
 	}
 
 	if b.HardCapEnabled {
 		held := e.usage(func(x *activeAttempt) bool { return x.bucketID == b.ID }).reserved
 		if code := capCode(l.left, held, est, CodeHardCap); code != "" {
-			ev.exclude(a, nil, code, fmt.Sprintf("%s left, %s reserved, %s needed", api.FormatMicroUSD(l.left), api.FormatMicroUSD(held), api.FormatMicroUSD(est)))
+			ev.exclude(a, &cred, code, fmt.Sprintf("%s left, %s reserved, %s needed", api.FormatMicroUSD(l.left), api.FormatMicroUSD(held), api.FormatMicroUSD(est)))
 			if code == CodeHardCap {
 				ev.retry(st.ResetAt)
 			}
@@ -665,7 +718,7 @@ func (e *Engine) checkBudget(rs *routingState, ev *evaluation, a api.Account, b 
 		switch {
 		case code == "":
 		case c.HardCapEnabled:
-			ev.exclude(a, nil, code, fmt.Sprintf("%s of the %s model cap left", api.FormatMicroUSD(left), api.FormatMicroUSD(*c.DailyCapMicroUSD)))
+			ev.exclude(a, &cred, code, fmt.Sprintf("%s of the %s model cap left", api.FormatMicroUSD(left), api.FormatMicroUSD(*c.DailyCapMicroUSD)))
 			if code == CodeModelCap {
 				ev.retry(st.ResetAt)
 			}

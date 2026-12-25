@@ -29,13 +29,12 @@ const (
 	DefaultHostedBucketID     = "tamus_hosted"
 	DefaultUnknownBucketID    = "unknown"
 
-	schemaVersion = 3
+	schemaVersion = 4
 )
 
 var (
 	ErrNotFound = errors.New("store: not found")
-	// ErrIsolation rejects configuration that would mix owners or multiply one
-	// individual's TAMU allowance.
+	// ErrIsolation rejects configuration that would mix owner or credential budgets.
 	ErrIsolation = errors.New("store: owner isolation violation")
 	ErrInvalid   = errors.New("store: invalid value")
 )
@@ -56,7 +55,8 @@ type Store struct {
 const schema = `
 CREATE TABLE owners (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL,
-  approval_ref TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL
+  approval_ref TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+  local_key_vault_ref TEXT NOT NULL DEFAULT '', active_credential_id TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE buckets (
   id TEXT PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES owners(id),
@@ -82,7 +82,8 @@ CREATE TABLE credentials (
   alias TEXT NOT NULL, vault_ref TEXT NOT NULL, has_secret INTEGER NOT NULL,
   priority INTEGER NOT NULL, enabled INTEGER NOT NULL, state TEXT NOT NULL,
   cooldown_until INTEGER, last_error_code TEXT NOT NULL DEFAULT '',
-  last_tested_at INTEGER, last_used_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+  last_tested_at INTEGER, last_used_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  commercial_bucket_id TEXT NOT NULL DEFAULT '', hosted_bucket_id TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX credentials_account ON credentials(account_id);
 CREATE TABLE routing_policy (id TEXT PRIMARY KEY, body TEXT NOT NULL, updated_at INTEGER NOT NULL);
@@ -209,6 +210,9 @@ func (s *Store) migrate() error {
 					return fmt.Errorf("migrate v2->v3: %w", err)
 				}
 			}
+			if err := migrateV3ToV4(tx); err != nil {
+				return fmt.Errorf("migrate v3->v4: %w", err)
+			}
 		}
 		_, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion))
 		return err
@@ -297,7 +301,7 @@ func migrateV2ToV3(tx *sql.Tx) error {
 
 func seed(tx *sql.Tx) error {
 	now := time.Now()
-	if err := putOwner(tx, api.Owner{ID: DefaultOwnerID, Name: "Default", Kind: api.OwnerIndividual, CreatedAt: now}); err != nil {
+	if err := putOwner(tx, api.Owner{ID: DefaultOwnerID, Name: "Default", LocalKeyVaultRef: defaultLocalKeyVaultRef(DefaultOwnerID), Kind: api.OwnerIndividual, CreatedAt: now}); err != nil {
 		return err
 	}
 	for _, b := range DefaultTAMUBuckets(DefaultOwnerID) {

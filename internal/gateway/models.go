@@ -95,6 +95,7 @@ func enabled(b *bool) bool { return b == nil || *b }
 func (s *Server) accountModels(ctx context.Context, a api.Account, creds []api.Credential) ([]api.ModelInfo, error) {
 	now := s.opts.Now()
 	var found []upstreamModel
+	var selected api.Credential
 	for _, c := range creds {
 		if c.AccountID != a.ID || !c.Enabled || c.State == api.CredStateDisabled || c.State == api.CredStateInvalid || (c.CooldownUntil != nil && c.CooldownUntil.After(now)) {
 			continue
@@ -109,7 +110,7 @@ func (s *Server) accountModels(ctx context.Context, a api.Account, creds []api.C
 		if err != nil {
 			return nil, err
 		}
-		found = list
+		found, selected = list, c
 		break
 	}
 	if found == nil {
@@ -119,17 +120,36 @@ func (s *Server) accountModels(ctx context.Context, a api.Account, creds []api.C
 	if err != nil {
 		return nil, errDiscovery
 	}
+	var userPrices, syncedCatalog []api.ModelPrice
+	if lister, ok := s.opts.Store.(priceLister); ok {
+		userPrices, _ = lister.ListModelPrices()
+		syncedCatalog, _ = lister.ListCatalogPrices()
+	}
 	models := make([]api.ModelInfo, 0, len(found))
 	for _, m := range found {
 		allowed := len(a.AllowedModels) == 0 || slices.Contains(a.AllowedModels, m.ID)
-		if (m.BucketKey == api.BucketCommercialCloud || m.BucketKey == api.BucketTAMUSHosted) && bucket.BucketKey != api.BucketUnknown && bucket.BucketKey != api.BucketCustom && bucket.BucketKey != m.BucketKey {
-			continue
+		modelBucket := m.BucketKey
+		if modelBucket == "" || modelBucket == api.BucketUnknown {
+			modelBucket = accounting.ClassifyModelBucket(m.ID, userPrices, syncedCatalog)
 		}
-		price, _ := s.opts.Store.FindEffectivePriceForBucket(m.ID, bucket.BucketKey, now)
+		if modelBucket == "" || modelBucket == api.BucketUnknown {
+			modelBucket = bucket.BucketKey
+		}
+		switch modelBucket {
+		case api.BucketCommercialCloud:
+			if selected.CommercialBucketID == "" && (selected.HostedBucketID != "" || bucket.BucketKey == api.BucketTAMUSHosted) {
+				continue
+			}
+		case api.BucketTAMUSHosted:
+			if selected.HostedBucketID == "" && (selected.CommercialBucketID != "" || bucket.BucketKey == api.BucketCommercialCloud) {
+				continue
+			}
+		}
+		price, _ := s.opts.Store.FindEffectivePriceForBucket(m.ID, modelBucket, now)
 		if price == nil {
-			price = accounting.LookupDefaultPrice(m.ID, bucket.BucketKey)
+			price = accounting.LookupDefaultPrice(m.ID, modelBucket)
 		}
-		info := api.ModelInfo{ID: m.ID, DisplayName: m.ID, Object: "model", Created: m.Created, OwnedBy: m.OwnedBy, BucketKey: bucket.BucketKey, AccountIDs: []string{a.ID}, SupportsChat: enabled(m.Chat), SupportsResponses: a.SupportsResponses && enabled(m.Responses), SupportsStreaming: a.SupportsStreaming && enabled(m.Streaming), SupportsTools: a.SupportsTools && enabled(m.Tools), DiscoveredAt: now, HasKnownPrice: price != nil}
+		info := api.ModelInfo{ID: m.ID, DisplayName: m.ID, Object: "model", Created: m.Created, OwnedBy: m.OwnedBy, BucketKey: modelBucket, AccountIDs: []string{a.ID}, SupportsChat: enabled(m.Chat), SupportsResponses: a.SupportsResponses && enabled(m.Responses), SupportsStreaming: a.SupportsStreaming && enabled(m.Streaming), SupportsTools: a.SupportsTools && enabled(m.Tools), DiscoveredAt: now, HasKnownPrice: price != nil}
 		if allowed {
 			models = append(models, info)
 		}
@@ -145,47 +165,54 @@ func (s *Server) accountModels(ctx context.Context, a api.Account, creds []api.C
 	return models, nil
 }
 
-func modelCacheKey(policy api.RoutingPolicy) string {
-	if policy.ExperimentalMultiAccountPool {
-		return policy.ActiveOwnerID + "|pool"
+type modelScope struct {
+	ownerID string
+	pooled  bool
+}
+
+func modelsScope(policy api.RoutingPolicy, groupID string) modelScope {
+	if groupID != "" {
+		return modelScope{ownerID: groupID}
 	}
-	return policy.ActiveOwnerID
+	return modelScope{ownerID: policy.ActiveOwnerID, pooled: policy.ExperimentalMultiAccountPool}
 }
 
 func (s *Server) RefreshModels(ctx context.Context) ([]api.ModelInfo, error) {
-	return s.refreshModels(ctx, true)
+	policy, err := s.opts.Store.GetRoutingPolicy()
+	if err != nil {
+		return nil, errDiscovery
+	}
+	models, _, err := s.refreshModels(ctx, true, modelsScope(policy, ""))
+	return models, err
 }
-func (s *Server) refreshModels(ctx context.Context, force bool) ([]api.ModelInfo, error) {
+
+func (s *Server) refreshModels(ctx context.Context, force bool, scope modelScope) ([]api.ModelInfo, bool, error) {
 	select {
 	case s.refresh <- struct{}{}:
 		defer func() { <-s.refresh }()
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, true, ctx.Err()
 	}
 	if !force {
-		if models, stale := s.CachedModels(); !stale {
-			return models, nil
+		if models, stale := s.cachedModels(scope); !stale {
+			return models, stale, nil
 		}
 	}
 	st := s.opts.Store
-	policy, err := st.GetRoutingPolicy()
-	if err != nil {
-		return nil, errDiscovery
-	}
 	accounts, err := st.ListAccounts()
 	if err != nil {
-		return nil, errDiscovery
+		return nil, true, errDiscovery
 	}
 	creds, err := st.ListCredentials()
 	if err != nil {
-		return nil, errDiscovery
+		return nil, true, errDiscovery
 	}
 	creds = slices.Clone(creds)
 	sort.SliceStable(creds, func(i, j int) bool { return creds[i].Priority < creds[j].Priority })
 	all := []api.ModelInfo{}
 	success, failed := 0, 0
 	for _, a := range accounts {
-		if !a.Enabled || (!policy.ExperimentalMultiAccountPool && a.OwnerID != policy.ActiveOwnerID) {
+		if !a.Enabled || (!scope.pooled && a.OwnerID != scope.ownerID) {
 			continue
 		}
 		entries, err := s.accountModels(ctx, a, creds)
@@ -197,18 +224,18 @@ func (s *Server) refreshModels(ctx context.Context, force bool) ([]api.ModelInfo
 		all = append(all, entries...)
 	}
 	if success == 0 {
-		return nil, errDiscovery
+		return nil, true, errDiscovery
 	}
 	s.mu.Lock()
 	s.models = all
-	s.modelOwner = modelCacheKey(policy)
+	s.modelScope = scope
 	s.refreshed = s.opts.Now()
 	if failed != 0 {
 		s.refreshed = time.Time{}
 	}
 	s.mu.Unlock()
-	models, _ := s.CachedModels()
-	return models, nil
+	models, stale := s.cachedModels(scope)
+	return models, stale, nil
 }
 
 // CachedModels returns a detached snapshot and whether it needs refreshing.
@@ -218,10 +245,13 @@ func (s *Server) CachedModels() ([]api.ModelInfo, bool) {
 	if err != nil {
 		return nil, true
 	}
-	cacheKey := modelCacheKey(policy)
+	return s.cachedModels(modelsScope(policy, ""))
+}
+
+func (s *Server) cachedModels(scope modelScope) ([]api.ModelInfo, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.modelOwner != cacheKey || s.models == nil {
+	if s.modelScope != scope || s.models == nil {
 		return nil, true
 	}
 	stale := s.opts.Now().Sub(s.refreshed) >= s.ttl
@@ -249,14 +279,17 @@ func (s *Server) CachedModels() ([]api.ModelInfo, bool) {
 	return models, stale
 }
 
-func (s *Server) serveModels(w http.ResponseWriter, r *http.Request) {
-	models, stale := s.CachedModels()
+func (s *Server) serveModels(w http.ResponseWriter, r *http.Request, groupID string) {
+	scope := modelScope{ownerID: groupID}
+	models, stale := s.cachedModels(scope)
 	if stale {
-		if _, err := s.refreshModels(r.Context(), false); err != nil && models == nil {
+		fresh, needsRefresh, err := s.refreshModels(r.Context(), false, scope)
+		if err == nil {
+			models, stale = fresh, needsRefresh
+		} else if models == nil {
 			problem(w, 502, "models_unavailable", errDiscovery.Error())
 			return
 		}
-		models, stale = s.CachedModels()
 	}
 	w.Header().Set("X-TamuMux-Models-Stale", strconv.FormatBool(stale))
 	// Local account identifiers belong only on the control plane.
@@ -268,23 +301,40 @@ func (s *Server) serveModels(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) supports(ctx context.Context, res *Reservation, req RouteRequest) bool {
 	responses := req.Endpoint == "/v1/responses"
-	if responses {
-		if !res.Account.SupportsResponses {
+	if responses && !res.Account.SupportsResponses {
+		return false
+	}
+	scope := modelScope{ownerID: res.Account.OwnerID}
+	s.mu.RLock()
+	models := s.models
+	if s.modelScope != scope && !s.modelScope.pooled {
+		models = nil
+	}
+	stale := models == nil || s.opts.Now().Sub(s.refreshed) >= s.ttl
+	s.mu.RUnlock()
+	if responses && stale {
+		if _, _, err := s.refreshModels(ctx, false, scope); err != nil {
 			return false
 		}
-		if _, stale := s.CachedModels(); stale {
-			if _, err := s.refreshModels(ctx, false); err != nil {
+		s.mu.RLock()
+		if s.modelScope == scope {
+			models = s.models
+		} else {
+			models = nil
+		}
+		s.mu.RUnlock()
+		if models == nil {
+			// A concurrent refresh may have replaced this group's cached entries.
+			var err error
+			models, err = s.accountModels(ctx, res.Account, []api.Credential{res.Credential})
+			if err != nil {
 				return false
 			}
 		}
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.modelOwner == res.Account.OwnerID || strings.HasSuffix(s.modelOwner, "|pool") {
-		for _, m := range s.models {
-			if (m.ID == res.ResolvedModel || (!res.FallbackUsed && m.ID == req.Model)) && slices.Contains(m.AccountIDs, res.Account.ID) {
-				return (!req.Stream || m.SupportsStreaming) && (!req.NeedsTools || m.SupportsTools) && ((responses && m.SupportsResponses) || (!responses && m.SupportsChat))
-			}
+	for _, m := range models {
+		if (m.ID == res.ResolvedModel || (!res.FallbackUsed && m.ID == req.Model)) && slices.Contains(m.AccountIDs, res.Account.ID) {
+			return (!req.Stream || m.SupportsStreaming) && (!req.NeedsTools || m.SupportsTools) && ((responses && m.SupportsResponses) || (!responses && m.SupportsChat))
 		}
 	}
 	return !responses

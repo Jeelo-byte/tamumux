@@ -17,6 +17,8 @@ export interface Owner {
   kind: OwnerKind;
   institutional_approval_ref?: string;
   notes?: string;
+  local_key_vault_ref?: string;
+  active_credential_id?: string;
   created_at?: ISODate;
 }
 
@@ -64,6 +66,8 @@ export interface Account {
 export interface Credential {
   id: string;
   account_id: string;
+  commercial_bucket_id?: string;
+  hosted_bucket_id?: string;
   alias: string;
   vault_ref?: string;
   has_secret: boolean;
@@ -76,6 +80,70 @@ export interface Credential {
   last_used_at?: ISODate | null;
   created_at?: ISODate;
   updated_at?: ISODate;
+}
+
+export interface KeyPoolStatus {
+  credential: Credential;
+  account_id: string;
+  owner_id: string;
+  is_active: boolean;
+  effective_status: "active" | "rate_limited" | "cooldown" | "limit_reached" | "invalid" | "paused" | string;
+  status_detail?: string;
+  commercial?: BucketStatus | null;
+  hosted?: BucketStatus | null;
+}
+
+export interface GlobalBucketPoolSummary {
+  bucket_key: BucketKey;
+  name: string;
+  daily_limit_microusd: number;
+  observed_spend_microusd: number;
+  active_reserved_microusd: number;
+  projected_remaining_microusd?: number | null;
+  remaining_fraction?: number | null;
+  reset_at?: ISODate;
+  seconds_until_reset?: number;
+  has_unknown_costs: boolean;
+  keys_total: number;
+  keys_healthy: number;
+  keys_rate_limited: number;
+  keys_limit_reached: number;
+  warning_triggered: boolean;
+  hard_stopped: boolean;
+}
+
+export interface PoolGroupSummary {
+  owner: Owner;
+  local_key_masked?: string;
+  has_local_key: boolean;
+  pooling_enabled: boolean;
+  active_credential_id?: string;
+  keys: KeyPoolStatus[];
+  commercial: GlobalBucketPoolSummary;
+  hosted: GlobalBucketPoolSummary;
+  requests_today: number;
+  total_tokens_today: number;
+  known_cost_today_microusd: number;
+}
+
+export interface AddGroupKeyRequest {
+  alias: string;
+  secret: string;
+  test_after?: boolean;
+}
+
+export interface AddGroupKeyResult {
+  credential: Credential;
+  commercial: BudgetBucket;
+  hosted: BudgetBucket;
+  test?: TestCredentialResult | null;
+}
+
+export interface GroupLimitsUpdate {
+  commercial_daily_limit_microusd?: number | null;
+  hosted_daily_limit_microusd?: number | null;
+  warn_threshold_pct?: number | null;
+  hard_cap_enabled?: boolean | null;
 }
 
 export interface UpsertCredentialRequest {
@@ -397,6 +465,9 @@ export interface ServiceStatus {
   today_cost_microusd?: number;
   today_cache_savings_microusd?: number;
   account_summaries?: AccountUsageSummary[] | null;
+  global_commercial?: GlobalBucketPoolSummary | null;
+  global_hosted?: GlobalBucketPoolSummary | null;
+  groups?: PoolGroupSummary[];
 }
 
 export interface ControlEvent {

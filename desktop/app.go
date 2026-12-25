@@ -592,6 +592,92 @@ func (a *App) CreateOwner(o api.Owner) (api.Owner, error) {
 	return out, classifyErr(err)
 }
 
+func (a *App) ListGroups() ([]api.PoolGroupSummary, error) {
+	ctx, cancel := a.call(defaultCallTimeout)
+	defer cancel()
+	out, err := a.client.ListGroups(ctx)
+	return out, classifyErr(err)
+}
+
+func (a *App) SaveGroup(o api.Owner) (api.PoolGroupSummary, error) {
+	ctx, cancel := a.call(defaultCallTimeout)
+	defer cancel()
+	out, err := a.client.SaveGroup(ctx, o)
+	return out, classifyErr(err)
+}
+
+func (a *App) DeleteGroup(id string) error {
+	ctx, cancel := a.call(defaultCallTimeout)
+	defer cancel()
+	return classifyErr(a.client.DeleteGroup(ctx, id))
+}
+
+func (a *App) GetGroupLocalKey(groupID string, confirm bool) (LocalKeyResult, error) {
+	if !confirm {
+		return LocalKeyResult{}, errors.New("copying the local key requires explicit confirmation")
+	}
+	ctx, cancel := a.call(defaultCallTimeout)
+	defer cancel()
+	key, err := a.client.GroupLocalKey(ctx, groupID)
+	if err != nil {
+		return LocalKeyResult{}, classifyErr(err)
+	}
+	res := LocalKeyResult{Masked: maskKey(key)}
+	if a.ctx != nil {
+		if err := wailsruntime.ClipboardSetText(a.ctx, key); err != nil {
+			return res, fmt.Errorf("copy to clipboard failed: %w", err)
+		}
+		res.Copied = true
+	}
+	return res, nil
+}
+
+func (a *App) RotateGroupLocalKey(groupID string, confirm bool) (LocalKeyResult, error) {
+	if !confirm {
+		return LocalKeyResult{}, errors.New("rotating the local key requires explicit confirmation")
+	}
+	ctx, cancel := a.call(defaultCallTimeout)
+	defer cancel()
+	key, err := a.client.RotateGroupLocalKey(ctx, groupID)
+	if err != nil {
+		return LocalKeyResult{}, classifyErr(err)
+	}
+	res := LocalKeyResult{Masked: maskKey(key)}
+	if a.ctx != nil {
+		if err := wailsruntime.ClipboardSetText(a.ctx, key); err == nil {
+			res.Copied = true
+		}
+	}
+	return res, nil
+}
+
+func (a *App) SetGroupActiveKey(groupID, credID string) error {
+	ctx, cancel := a.call(defaultCallTimeout)
+	defer cancel()
+	return classifyErr(a.client.SetGroupActiveKey(ctx, groupID, credID))
+}
+
+func (a *App) AddGroupKey(groupID string, req ipc.AddGroupKeyRequest) (ipc.AddGroupKeyResult, error) {
+	timeout := defaultCallTimeout
+	if req.TestAfter {
+		timeout = time.Minute
+	}
+	ctx, cancel := a.call(timeout)
+	defer cancel()
+	out, err := a.client.AddGroupKey(ctx, groupID, req)
+	req.Secret = ""
+	if err != nil {
+		return out, classifyErr(err)
+	}
+	return out, nil
+}
+
+func (a *App) UpdateGroupLimits(groupID string, req ipc.GroupLimitsUpdate) error {
+	ctx, cancel := a.call(defaultCallTimeout)
+	defer cancel()
+	return classifyErr(a.client.UpdateGroupLimits(ctx, groupID, req))
+}
+
 func (a *App) ListBuckets() ([]api.BucketStatus, error) {
 	ctx, cancel := a.call(defaultCallTimeout)
 	defer cancel()

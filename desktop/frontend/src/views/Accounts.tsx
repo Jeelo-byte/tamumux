@@ -1,34 +1,147 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { Bridge } from "../lib/bridge";
 import { toError } from "../lib/bridge";
-import { bucketLabel, formatDateTime, matchesQuery, relativeTime } from "../lib/format";
-import type { Account, BucketStatus, Credential, Owner, RoutingPolicy, ServiceStatus } from "../lib/types";
+import { formatDateTime, formatMicroUSD, formatReset, matchesQuery, relativeTime } from "../lib/format";
+import type {
+  Account,
+  BucketStatus,
+  Credential,
+  KeyPoolStatus,
+  Owner,
+  PoolGroupSummary,
+  RoutingPolicy,
+  ServiceStatus,
+} from "../lib/types";
 import type { Destination, ViewId } from "../App";
-import { Badge, ConfirmDialog, Empty, healthTone, Icon } from "../ui";
+import { Badge, ConfirmDialog, Empty, Icon, IconActionButton } from "../ui";
 
-const PRESET_BOTH = "__new_tamu_both__";
-const PRESET_NEW_POOLED_OWNER = "__new_tamu_pooled_owner__";
-const PRESET_COMMERCIAL = "__new_tamu_commercial__";
-const PRESET_HOSTED = "__new_tamu_hosted__";
+function MiniMeter({
+  label,
+  bucket,
+  defaultLimitMicro,
+}: {
+  label: string;
+  bucket?: BucketStatus | null;
+  defaultLimitMicro: number;
+}) {
+  const limit = bucket?.bucket.daily_limit_microusd ?? defaultLimitMicro;
+  const observed = bucket?.local_spend_window_microusd ?? 0;
+  const remaining = bucket?.projected_remaining_microusd;
+  const used =
+    bucket?.remaining_fraction != null
+      ? 1 - bucket.remaining_fraction
+      : limit > 0
+        ? (remaining == null ? observed : limit - remaining) / limit
+        : 0;
+  const pctWidth = Math.min(100, Math.max(0, used * 100));
+  const tone = bucket?.hard_stopped || (limit > 0 && observed >= limit) ? "stop" : bucket?.warning_triggered ? "warn" : "";
+  return (
+    <div className="mini-meter">
+      <div className="mini-meter-label">
+        <strong>{formatMicroUSD(observed)}</strong>
+        <span>/ {formatMicroUSD(limit)}</span>
+      </div>
+      <div
+        className={`mini-meter-bar ${tone}`}
+        role="meter"
+        aria-label={`${label} usage`}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(pctWidth)}
+      >
+        <span style={{ width: `${pctWidth}%` }} />
+      </div>
+    </div>
+  );
+}
 
-const emptyAccount = (ownerId: string, bucketId: string): Account => ({
-  id: "",
-  owner_id: ownerId,
-  budget_bucket_id: bucketId,
-  provider_type: "tamu",
-  name: "",
-  base_url: "https://chat-api.tamu.ai",
-  upstream_prefix: "/openai",
-  enabled: true,
-  priority: 1,
-  weight: 1,
-  max_concurrency: 4,
-  allowed_models: [],
-  supports_responses: true,
-  supports_tools: true,
-  supports_streaming: true,
-  fallback_eligible: false,
-});
+function PoolStripItem({
+  name,
+  observed,
+  limit,
+  warning,
+  stopped,
+  healthy,
+  total,
+}: {
+  name: string;
+  observed: number;
+  limit: number;
+  warning: boolean;
+  stopped: boolean;
+  healthy: number;
+  total: number;
+}) {
+  const used = limit > 0 ? Math.min(1, Math.max(0, observed / limit)) : 0;
+  const tone = stopped || (limit > 0 && observed >= limit) ? "stop" : warning ? "warn" : "";
+  return (
+    <div className="group-pool-item">
+      <div className="row small">
+        <strong>{name}</strong>
+        <span className="spacer" />
+        <span>
+          {formatMicroUSD(observed)} / {formatMicroUSD(limit)}
+        </span>
+      </div>
+      <div className={`mini-meter-bar ${tone}`}>
+        <span style={{ width: `${Math.round(used * 100)}%` }} />
+      </div>
+      <div className="muted" style={{ fontSize: 11.5 }}>
+        {healthy}/{total} healthy keys
+      </div>
+    </div>
+  );
+}
+
+function StatusCell({ item, now, poolingEnabled }: { item: KeyPoolStatus; now: number; poolingEnabled: boolean }) {
+  const eff = item.effective_status;
+  const cooldownUntil = item.credential.cooldown_until;
+  const futureCooldown = cooldownUntil && Date.parse(cooldownUntil) > now;
+  const countdown = futureCooldown ? formatReset(cooldownUntil, now) : "";
+
+  if (eff === "rate_limited") {
+    return (
+      <div className="stack" style={{ gap: 2 }}>
+        <Badge tone="warn">Rate limited</Badge>
+        {countdown ? <span className="muted small">Retry in {countdown}</span> : null}
+        {item.status_detail && !countdown ? <span className="muted small">{item.status_detail}</span> : null}
+      </div>
+    );
+  }
+  if (eff === "cooldown") {
+    return (
+      <div className="stack" style={{ gap: 2 }}>
+        <Badge tone="warn">Cooldown</Badge>
+        {countdown ? <span className="muted small">Resumes in {countdown}</span> : null}
+        {item.status_detail && !countdown ? <span className="muted small">{item.status_detail}</span> : null}
+      </div>
+    );
+  }
+  if (eff === "limit_reached") {
+    return (
+      <div className="stack" style={{ gap: 2 }}>
+        <Badge tone="danger">Limit reached</Badge>
+        {item.status_detail ? <span className="muted small">{item.status_detail}</span> : null}
+      </div>
+    );
+  }
+  if (eff === "invalid") {
+    return (
+      <div className="stack" style={{ gap: 2 }}>
+        <Badge tone="danger">Invalid</Badge>
+        {item.status_detail ? <span className="muted small">{item.status_detail}</span> : null}
+      </div>
+    );
+  }
+  if (eff === "paused") {
+    return <Badge tone="default">Paused</Badge>;
+  }
+  return (
+    <div className="row" style={{ gap: 4 }}>
+      <Badge tone="ok">{!poolingEnabled && item.is_active ? "Active" : "Ready"}</Badge>
+    </div>
+  );
+}
 
 export function AccountsView({
   bridge,
@@ -37,6 +150,7 @@ export function AccountsView({
   quickAdd,
   onCopyKey,
   onNavigate: _onNavigate,
+  groups: propGroups,
   owners,
   buckets,
   accounts,
@@ -51,6 +165,7 @@ export function AccountsView({
   onNavigate?: (id: ViewId, target?: Destination) => void;
   status: ServiceStatus | null;
   policy: RoutingPolicy | null;
+  groups?: PoolGroupSummary[];
   owners: Owner[];
   buckets: BucketStatus[];
   accounts: Account[];
@@ -59,58 +174,119 @@ export function AccountsView({
   onToast: (level: string, message: string) => void;
   onRefresh: () => Promise<void>;
 }) {
-  const [editing, setEditing] = useState<Account | null>(null);
-  const [inlineKeyAlias, setInlineKeyAlias] = useState("");
-  const [inlineKeySecret, setInlineKeySecret] = useState("");
-  const [secretFor, setSecretFor] = useState<{ accountId: string; cred?: Credential } | null>(null);
-  const [secret, setSecret] = useState("");
-  const [alias, setAlias] = useState("");
-  const activeOwner = owners.find((o) => o.id === status?.active_owner_id) ?? owners[0];
-  const activeOwnerBuckets = activeOwner
-    ? buckets.filter((b) => b.bucket.owner_id === activeOwner.id).map((b) => b.bucket)
-    : [];
-  const commercialBucket = activeOwnerBuckets.find((b) => b.bucket_key === "commercial_cloud");
-  const hostedBucket = activeOwnerBuckets.find((b) => b.bucket_key === "tamus_hosted");
-  const hasBothTamuBuckets = Boolean(commercialBucket && hostedBucket);
-  const existingCommercial = activeOwner && commercialBucket
-    ? accounts.find((a) => a.owner_id === activeOwner.id && a.budget_bucket_id === commercialBucket.id && a.provider_type === "tamu")
-    : undefined;
-  const existingHosted = activeOwner && hostedBucket
-    ? accounts.find((a) => a.owner_id === activeOwner.id && a.budget_bucket_id === hostedBucket.id && a.provider_type === "tamu")
-    : undefined;
-  const defaultQuickTarget = accounts.length === 0 || hasBothTamuBuckets ? PRESET_BOTH : (accounts[0]?.id ?? PRESET_COMMERCIAL);
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
 
+  const allGroups: PoolGroupSummary[] = useMemo(() => {
+    const src = propGroups?.length ? propGroups : status?.groups?.length ? status.groups : [];
+    if (src.length) {
+      return [...src].sort((a, b) => {
+        const aDef = a.owner.id === "default" || a.owner.id === status?.active_owner_id || a.owner.name.toLowerCase() === "default";
+        const bDef = b.owner.id === "default" || b.owner.id === status?.active_owner_id || b.owner.name.toLowerCase() === "default";
+        if (aDef !== bDef) return aDef ? -1 : 1;
+        return a.owner.name.localeCompare(b.owner.name);
+      });
+    }
+    // Graceful fallback if daemon hasn't populated groups yet.
+    return owners.map((owner) => {
+      const ownerAcctIds = new Set(accounts.filter((a) => a.owner_id === owner.id).map((a) => a.id));
+      const ownerCreds = credentials.filter((c) => ownerAcctIds.has(c.account_id)).sort((a, b) => a.priority - b.priority);
+      const comm = buckets.find((b) => b.bucket.owner_id === owner.id && b.bucket.bucket_key === "commercial_cloud") ?? null;
+      const host = buckets.find((b) => b.bucket.owner_id === owner.id && b.bucket.bucket_key === "tamus_hosted") ?? null;
+      const activeId = owner.active_credential_id || ownerCreds[0]?.id;
+      const keys: KeyPoolStatus[] = ownerCreds.map((c) => ({
+        credential: c,
+        account_id: c.account_id,
+        owner_id: owner.id,
+        is_active: c.id === activeId,
+        effective_status: !c.enabled || c.state === "disabled" ? "paused" : c.state === "invalid" ? "invalid" : c.state === "cooldown" ? "cooldown" : "active",
+        status_detail: c.last_error_code,
+        commercial: comm,
+        hosted: host,
+      }));
+      const emptyPool = (key: "commercial_cloud" | "tamus_hosted", name: string, bs: BucketStatus | null, defLimit: number) => ({
+        bucket_key: key,
+        name,
+        daily_limit_microusd: bs?.bucket.daily_limit_microusd ?? defLimit,
+        observed_spend_microusd: bs?.local_spend_window_microusd ?? 0,
+        active_reserved_microusd: bs?.active_reserved_microusd ?? 0,
+        projected_remaining_microusd: bs?.projected_remaining_microusd ?? null,
+        remaining_fraction: bs?.remaining_fraction ?? null,
+        reset_at: bs?.reset_at,
+        seconds_until_reset: bs?.seconds_until_reset ?? 0,
+        has_unknown_costs: bs?.has_unknown_costs ?? false,
+        keys_total: keys.length,
+        keys_healthy: keys.filter((k) => k.effective_status === "active").length,
+        keys_rate_limited: keys.filter((k) => k.effective_status === "rate_limited" || k.effective_status === "cooldown").length,
+        keys_limit_reached: keys.filter((k) => k.effective_status === "limit_reached").length,
+        warning_triggered: bs?.warning_triggered ?? false,
+        hard_stopped: bs?.hard_stopped ?? false,
+      });
+      return {
+        owner,
+        local_key_masked: undefined,
+        has_local_key: true,
+        pooling_enabled: Boolean(policy?.experimental_multi_account_pool),
+        active_credential_id: activeId,
+        keys,
+        commercial: emptyPool("commercial_cloud", "Commercial Cloud", comm, 20_000_000),
+        hosted: emptyPool("tamus_hosted", "TAMUS Hosted", host, 100_000_000),
+        requests_today: 0,
+        total_tokens_today: 0,
+        known_cost_today_microusd: 0,
+      };
+    });
+  }, [propGroups, status, owners, accounts, credentials, buckets, policy]);
+
+  const defaultGroupId = allGroups[0]?.owner.id ?? status?.active_owner_id ?? "default";
+  const isDefaultGroup = (o: Owner) => o.id === "default" || o.id === status?.active_owner_id || o.name.toLowerCase() === "default";
+
+  const filteredGroups = useMemo(() => {
+    if (!query.trim()) return allGroups;
+    return allGroups
+      .map((g) => {
+        const groupMatch = matchesQuery(query, g.owner.name, g.owner.id, g.local_key_masked);
+        const matchingKeys = g.keys.filter((k) =>
+          matchesQuery(query, k.credential.alias, k.credential.id, k.effective_status, k.status_detail),
+        );
+        if (groupMatch) return g;
+        if (matchingKeys.length) return { ...g, keys: matchingKeys };
+        return null;
+      })
+      .filter((g): g is PoolGroupSummary => g !== null);
+  }, [allGroups, query]);
+
+  const poolingEnabled = Boolean(policy?.experimental_multi_account_pool);
+  const [busy, setBusy] = useState(false);
+
+  // Modals / dialogs state
   const [quickOpen, setQuickOpen] = useState(!!quickAdd);
-  const [quickTarget, setQuickTarget] = useState(defaultQuickTarget);
+  const [quickGroupId, setQuickGroupId] = useState(defaultGroupId);
   const [quickAlias, setQuickAlias] = useState(credentials.length ? `key-${credentials.length + 1}` : "tamu-primary");
   const [quickSecret, setQuickSecret] = useState("");
-  const [quickName, setQuickName] = useState("");
-  const [quickOwnerName, setQuickOwnerName] = useState("");
   const [quickTestAfter, setQuickTestAfter] = useState(true);
-  const [confirmLocalRotate, setConfirmLocalRotate] = useState(false);
-  const [confirmPoolEnable, setConfirmPoolEnable] = useState(false);
-  const [remove, setRemove] = useState<{ kind: "account" | "credential"; id: string; name: string } | null>(null);
-  const [busy, setBusy] = useState(false);
-  const poolingEnabled = Boolean(policy?.experimental_multi_account_pool);
-  const nextPoolIndex = owners.filter((o) => o.kind === "individual").length + 1;
 
-  const grouped = useMemo(() => {
-    return owners
-      .map((owner) => {
-        const ownerBuckets = buckets.filter((b) => b.bucket.owner_id === owner.id);
-        return {
-          owner,
-          buckets: ownerBuckets.map((bs) => ({
-            bucket: bs.bucket,
-            accounts: accounts
-              .filter((a) => a.owner_id === owner.id && a.budget_bucket_id === bs.bucket.id)
-              .filter((a) => matchesQuery(query, a.name, a.base_url, owner.name, bs.bucket.name, ...credentials.filter((c) => c.account_id === a.id).map((c) => c.alias)))
-              .sort((a, b) => a.priority - b.priority),
-          })),
-        };
-      })
-      .filter((g) => g.buckets.some((b) => b.accounts.length) || matchesQuery(query, g.owner.name));
-  }, [owners, buckets, accounts, credentials, query]);
+  const [groupDialog, setGroupDialog] = useState<{ mode: "create" | "rename"; owner?: Owner; name: string } | null>(null);
+  const [limitsDialog, setLimitsDialog] = useState<{
+    group: PoolGroupSummary;
+    commercial: string;
+    hosted: string;
+    warnPct: string;
+    hardCap: boolean;
+  } | null>(null);
+  const [deleteGroup, setDeleteGroup] = useState<Owner | null>(null);
+  const [copyGroupKey, setCopyGroupKey] = useState<PoolGroupSummary | null>(null);
+  const [rotateGroupKey, setRotateGroupKey] = useState<PoolGroupSummary | null>(null);
+
+  const [secretFor, setSecretFor] = useState<{ cred: Credential } | null>(null);
+  const [secret, setSecret] = useState("");
+  const [alias, setAlias] = useState("");
+
+  const [removeCred, setRemoveCred] = useState<Credential | null>(null);
+  const [confirmPoolEnable, setConfirmPoolEnable] = useState(false);
 
   const run = async (fn: () => Promise<void>, ok?: string) => {
     setBusy(true);
@@ -125,36 +301,102 @@ export function AccountsView({
     }
   };
 
-  const saveAccount = () => {
-    if (!editing) return;
-    const isNew = !editing.id;
-    const trimmedSecret = inlineKeySecret.trim();
-    const trimmedAlias = inlineKeyAlias.trim() || "tamu-primary";
-    void run(async () => {
-      const saved = await bridge.UpsertAccount(editing);
-      if (isNew && trimmedSecret) {
-        await bridge.UpsertCredential({
-          account_id: saved.id,
-          alias: trimmedAlias,
-          secret: trimmedSecret,
-          priority: 1,
-          enabled: true,
-        });
-      }
-      setEditing(null);
-      setInlineKeyAlias("");
-      setInlineKeySecret("");
-    }, isNew && trimmedSecret ? "Account and key saved" : "Account saved");
-  };
-
-  const openQuickAdd = () => {
-    setQuickTarget(defaultQuickTarget);
+  const openQuickAdd = (groupId?: string) => {
+    setQuickGroupId(groupId || defaultGroupId);
     setQuickAlias(credentials.length === 0 ? "tamu-primary" : `key-${credentials.length + 1}`);
     setQuickSecret("");
-    setQuickName("");
-    setQuickOwnerName("");
     setQuickTestAfter(true);
     setQuickOpen(true);
+  };
+
+  const saveQuickKey = () => {
+    const trimmedSecret = quickSecret.trim();
+    if (!trimmedSecret) {
+      onToast("error", "Enter an API key to save in the OS vault.");
+      return;
+    }
+    const targetGroupId = quickGroupId || defaultGroupId;
+    const trimmedAlias = quickAlias.trim() || "tamu-primary";
+    void run(async () => {
+      const res = await bridge.AddGroupKey(targetGroupId, {
+        alias: trimmedAlias,
+        secret: trimmedSecret,
+        test_after: quickTestAfter,
+      });
+      setQuickSecret("");
+      setQuickOpen(false);
+      if (quickTestAfter && res.test) {
+        if (res.test.ok) {
+          onToast("success", `Key ${res.credential.alias} saved & verified (${res.test.models_count} models, ${res.test.latency_ms} ms)`);
+        } else {
+          onToast("warning", `Key ${res.credential.alias} saved, but test failed: ${res.test.error || `HTTP ${res.test.http_status}`}`);
+        }
+      } else {
+        onToast("success", `Key ${res.credential.alias} saved in OS vault`);
+      }
+    });
+  };
+
+  const saveGroup = () => {
+    if (!groupDialog) return;
+    const name = groupDialog.name.trim();
+    if (!name) {
+      onToast("error", "Enter a group name.");
+      return;
+    }
+    const payload: Owner =
+      groupDialog.mode === "rename" && groupDialog.owner
+        ? { ...groupDialog.owner, name }
+        : { id: "", name, kind: "individual" };
+    void run(async () => {
+      await bridge.SaveGroup(payload);
+      setGroupDialog(null);
+    }, groupDialog.mode === "rename" ? "Group renamed" : `Group "${name}" created`);
+  };
+
+  const openLimitsDialog = (group: PoolGroupSummary) => {
+    const firstKey = group.keys[0];
+    const commMicro = firstKey?.commercial?.bucket.daily_limit_microusd ?? group.commercial.daily_limit_microusd;
+    const hostMicro = firstKey?.hosted?.bucket.daily_limit_microusd ?? group.hosted.daily_limit_microusd;
+    const warnPct = firstKey?.commercial?.bucket.warn_threshold_pct ?? 80;
+    const hardCap = firstKey?.commercial?.bucket.hard_cap_enabled ?? group.commercial.hard_stopped;
+    setLimitsDialog({
+      group,
+      commercial: (commMicro / 1_000_000).toFixed(2),
+      hosted: (hostMicro / 1_000_000).toFixed(2),
+      warnPct: String(warnPct),
+      hardCap: Boolean(hardCap),
+    });
+  };
+
+  const saveLimits = () => {
+    if (!limitsDialog) return;
+    const commVal = Number(limitsDialog.commercial.trim());
+    const hostVal = Number(limitsDialog.hosted.trim());
+    const warnVal = Number(limitsDialog.warnPct.trim());
+    if (!limitsDialog.commercial.trim() || !Number.isFinite(commVal) || commVal < 0) {
+      onToast("error", "Enter a valid Commercial daily limit ($).");
+      return;
+    }
+    if (!limitsDialog.hosted.trim() || !Number.isFinite(hostVal) || hostVal < 0) {
+      onToast("error", "Enter a valid TAMUS Hosted daily limit ($).");
+      return;
+    }
+    if (!limitsDialog.warnPct.trim() || !Number.isFinite(warnVal) || warnVal < 0 || warnVal > 100) {
+      onToast("error", "Alert threshold (%) must be between 0 and 100.");
+      return;
+    }
+    const targetGroupId = limitsDialog.group.owner.id;
+    const hardCap = limitsDialog.hardCap;
+    void run(async () => {
+      await bridge.UpdateGroupLimits(targetGroupId, {
+        commercial_daily_limit_microusd: Math.round(commVal * 1_000_000),
+        hosted_daily_limit_microusd: Math.round(hostVal * 1_000_000),
+        warn_threshold_pct: Math.round(warnVal),
+        hard_cap_enabled: hardCap,
+      });
+      setLimitsDialog(null);
+    }, "Group limits updated");
   };
 
   const setMultiAccountPool = (enabled: boolean) => {
@@ -168,136 +410,35 @@ export function AccountsView({
     });
   };
 
-  const saveQuickKey = () => {
-    const trimmedSecret = quickSecret.trim();
-    if (!trimmedSecret) {
-      onToast("error", "Enter an API key to save in the OS vault.");
-      return;
-    }
-    const trimmedAlias = quickAlias.trim() || "tamu-primary";
-    const owner = owners.find((o) => o.id === status?.active_owner_id) ?? owners[0];
-    if (!owner && quickTarget !== PRESET_NEW_POOLED_OWNER) {
-      onToast("error", "Create an owner before adding an API key.");
-      return;
-    }
+  const saveSecret = () => {
+    if (!secretFor) return;
+    const c = secretFor.cred;
     void run(async () => {
-      const targetAccountIds: string[] = [];
+      await bridge.UpsertCredential({
+        id: c.id,
+        account_id: c.account_id,
+        alias: alias.trim() || c.alias,
+        secret: secret.trim() || undefined,
+        priority: c.priority,
+        enabled: c.enabled,
+      });
+      setSecret("");
+      setAlias("");
+      setSecretFor(null);
+    }, "Key updated");
+  };
 
-      if (quickTarget === PRESET_NEW_POOLED_OWNER) {
-        const ownerName = quickOwnerName.trim() || `Account ${nextPoolIndex}`;
-        const createdOwner = await bridge.CreateOwner({
-          id: "",
-          name: ownerName,
-          kind: "individual",
-        });
-        const refreshedBuckets = await bridge.ListBuckets();
-        const newOwnerBuckets = (refreshedBuckets ?? [])
-          .filter((b) => b.bucket.owner_id === createdOwner.id)
-          .map((b) => b.bucket);
-        const commercialBkt = newOwnerBuckets.find((b) => b.bucket_key === "commercial_cloud");
-        const hostedBkt = newOwnerBuckets.find((b) => b.bucket_key === "tamus_hosted");
-        if (!commercialBkt || !hostedBkt) {
-          throw new Error("New pooled owner needs both Commercial Cloud and TAMUS Hosted budget buckets.");
-        }
-        const createdCommercial = await bridge.UpsertAccount({
-          ...emptyAccount(createdOwner.id, commercialBkt.id),
-          name: `TAMU Commercial (${ownerName})`,
-        });
-        const createdHosted = await bridge.UpsertAccount({
-          ...emptyAccount(createdOwner.id, hostedBkt.id),
-          name: `TAMU Hosted (${ownerName})`,
-          supports_responses: false,
-          fallback_eligible: true,
-        });
-        targetAccountIds.push(createdCommercial.id, createdHosted.id);
-      } else if (quickTarget === PRESET_BOTH) {
-        const ownerBuckets = buckets.filter((b) => b.bucket.owner_id === owner!.id).map((b) => b.bucket);
-        const commercialBkt = ownerBuckets.find((b) => b.bucket_key === "commercial_cloud");
-        const hostedBkt = ownerBuckets.find((b) => b.bucket_key === "tamus_hosted");
-        if (!commercialBkt || !hostedBkt) {
-          throw new Error("This owner needs both Commercial Cloud and TAMUS Hosted budget buckets.");
-        }
-        const specs = [
-          { bucket: commercialBkt, name: "TAMU Commercial" },
-          { bucket: hostedBkt, name: "TAMU Hosted" },
-        ];
-        for (const spec of specs) {
-          const existing = accounts.find(
-            (a) => a.owner_id === owner!.id && a.budget_bucket_id === spec.bucket.id && a.provider_type === "tamu",
-          );
-          if (existing) {
-            targetAccountIds.push(existing.id);
-          } else {
-            const created = await bridge.UpsertAccount({
-              ...emptyAccount(owner!.id, spec.bucket.id),
-              name: spec.name,
-            });
-            targetAccountIds.push(created.id);
-          }
-        }
-      } else if (quickTarget === PRESET_COMMERCIAL || quickTarget === PRESET_HOSTED) {
-        const ownerBuckets = buckets.filter((b) => b.bucket.owner_id === owner!.id).map((b) => b.bucket);
-        const commercial = quickTarget === PRESET_COMMERCIAL;
-        const bucket = ownerBuckets.find((b) => b.bucket_key === (commercial ? "commercial_cloud" : "tamus_hosted"));
-        if (!bucket) throw new Error("This owner has no matching TAMU budget bucket.");
-        const created = await bridge.UpsertAccount({
-          ...emptyAccount(owner!.id, bucket.id),
-          name: quickName.trim() || (commercial ? "TAMU Commercial" : "TAMU Hosted"),
-        });
-        targetAccountIds.push(created.id);
-      } else {
-        targetAccountIds.push(quickTarget);
-      }
-
-      const savedCreds: Credential[] = [];
-      for (const accountId of targetAccountIds) {
-        const savedCred = await bridge.UpsertCredential({
-          account_id: accountId,
-          alias: trimmedAlias,
-          secret: trimmedSecret,
-          priority: credentials.filter((c) => c.account_id === accountId).length + 1,
-          enabled: true,
-        });
-        savedCreds.push(savedCred);
-      }
-
-      setQuickSecret("");
-      setQuickOwnerName("");
-      setQuickOpen(false);
-
-      const both = savedCreds.length > 1;
-      if (quickTestAfter) {
-        const results = [];
-        for (const cred of savedCreds) {
-          results.push(await bridge.TestCredential(cred.id));
-        }
-        const failed = results.find((r) => !r.ok);
-        if (!failed) {
-          const mods = await bridge.ListModels(true).catch(() => []);
-          const first = results[0];
-          onToast(
-            "success",
-            both
-              ? `Key ${trimmedAlias} saved to Commercial Cloud & TAMUS Hosted and verified (${mods.length || first.models_count} models, ${first.latency_ms} ms)`
-              : `Key ${savedCreds[0].alias} saved & verified (${mods.length || first.models_count} models, ${first.latency_ms} ms)`,
-          );
-        } else {
-          onToast(
-            "warning",
-            both
-              ? `Key ${trimmedAlias} saved to both TAMU buckets, but test failed: ${failed.error || `HTTP ${failed.http_status}`}`
-              : `Key ${savedCreds[0].alias} saved, but test failed: ${failed.error || `HTTP ${failed.http_status}`}`,
-          );
-        }
-      } else {
-        onToast(
-          "success",
-          both
-            ? `Key ${trimmedAlias} saved to Commercial Cloud & TAMUS Hosted in OS vault`
-            : `Key ${savedCreds[0].alias} saved in OS vault`,
-        );
-      }
-    });
+  const reorder = (group: PoolGroupSummary, cred: Credential, dir: -1 | 1) => {
+    const idx = group.keys.findIndex((k) => k.credential.id === cred.id);
+    const swapItem = group.keys[idx + dir];
+    if (!swapItem) return;
+    const swap = swapItem.credential;
+    const pA = cred.priority === swap.priority ? idx + 1 : cred.priority;
+    const pB = cred.priority === swap.priority ? idx + dir + 1 : swap.priority;
+    void run(async () => {
+      await bridge.UpsertCredential({ id: cred.id, account_id: cred.account_id, alias: cred.alias, priority: pB, enabled: cred.enabled });
+      await bridge.UpsertCredential({ id: swap.id, account_id: swap.account_id, alias: swap.alias, priority: pA, enabled: swap.enabled });
+    }, "Key order updated");
   };
 
   const testAllKeys = () => {
@@ -318,42 +459,14 @@ export function AccountsView({
     });
   };
 
-  const saveSecret = () => {
-    if (!secretFor) return;
-    void run(async () => {
-      await bridge.UpsertCredential({
-        id: secretFor.cred?.id,
-        account_id: secretFor.accountId,
-        alias: alias || secretFor.cred?.alias || "key",
-        secret: secret || undefined,
-        priority: secretFor.cred?.priority ?? 1,
-        enabled: secretFor.cred?.enabled ?? true,
-      });
-      setSecret("");
-      setAlias("");
-      setSecretFor(null);
-    }, secretFor.cred ? "Key updated" : "Key added");
-  };
-
-  const reorder = (cred: Credential, dir: -1 | 1) => {
-    const siblings = credentials.filter((c) => c.account_id === cred.account_id).sort((a, b) => a.priority - b.priority);
-    const idx = siblings.findIndex((c) => c.id === cred.id);
-    const swap = siblings[idx + dir];
-    if (!swap) return;
-    void run(async () => {
-      await bridge.UpsertCredential({ id: cred.id, account_id: cred.account_id, alias: cred.alias, priority: swap.priority, enabled: cred.enabled });
-      await bridge.UpsertCredential({ id: swap.id, account_id: swap.account_id, alias: swap.alias, priority: cred.priority, enabled: swap.enabled });
-    }, "Key order updated");
-  };
-
   return (
     <div className="stack">
       {poolingEnabled ? (
         <div className="banner warn" role="status" data-testid="experimental-pool-banner">
           <div className="stack" style={{ gap: 6 }}>
             <div>
-              <strong>Experimental Multi-Account Pooling is enabled.</strong> TamuMux will simultaneously load-balance and swap across all enabled
-              accounts, buckets, and keys in the pool (including across multiple owners) if one hits a rate limit or daily quota.
+              <strong>Experimental Multi-Account Pooling is enabled.</strong> TamuMux automatically routes and fails over across enabled TAMU keys
+              within each group when a key hits rate limiting, API errors, or a daily budget limit.
             </div>
             <div>
               Pooling API keys across multiple Texas A&amp;M accounts is an experimental feature and may violate Texas A&amp;M University AI
@@ -364,45 +477,30 @@ export function AccountsView({
             Disable pooling
           </button>
         </div>
-      ) : null}
-      <div className="banner info" role="note">
-        <div className="stack" style={{ gap: 6 }}>
-          {!poolingEnabled ? (
+      ) : (
+        <div className="banner info" role="note">
+          <div className="stack" style={{ gap: 4 }}>
             <div>
-              Single-owner isolation is active by default: TamuMux isolates TAMU profiles by owner and never pools another person&apos;s keys or daily
-              budget unless Experimental Multi-Account Pooling is enabled.
+              <strong>Single active key mode.</strong> Each group uses its selected active TAMU key and its own isolated local API key. Each TAMU key
+              tracks <strong>Commercial Cloud</strong> ($20/day) and <strong>TAMUS Hosted</strong> ($100/day) separately.
             </div>
-          ) : null}
-          <div>
-            One TAMU API key grants access to both <strong>Commercial Cloud</strong> ($20/day) and <strong>TAMUS Hosted</strong> ($100/day) models.
-            TamuMux creates one account per bucket using the same key so it can track and enforce the two daily budgets separately.
           </div>
+          {policy ? (
+            <button type="button" disabled={busy} onClick={() => setConfirmPoolEnable(true)}>
+              Enable Experimental Pooling…
+            </button>
+          ) : null}
         </div>
-        {!poolingEnabled && policy ? (
-          <button type="button" disabled={busy} onClick={() => setConfirmPoolEnable(true)}>
-            Enable Experimental Pooling…
-          </button>
-        ) : null}
-      </div>
+      )}
+
       <div className="row">
-        <button type="button" className="primary" onClick={openQuickAdd}>
-          <Icon name="plus" size={15} />Add API Key
+        <button type="button" className="primary" onClick={() => openQuickAdd()}>
+          <Icon name="plus" size={15} />
+          Add API Key
         </button>
-        <button
-          type="button"
-          onClick={() => {
-            const owner = owners.find((o) => o.id === status?.active_owner_id) ?? owners[0];
-            const bucket = buckets.find((b) => b.bucket.owner_id === owner?.id)?.bucket;
-            if (!owner || !bucket) {
-              onToast("error", "Create an owner and budget bucket before adding an account.");
-              return;
-            }
-            setInlineKeyAlias("");
-            setInlineKeySecret("");
-            setEditing(emptyAccount(owner.id, bucket.id));
-          }}
-        >
-          Add account
+        <button type="button" onClick={() => setGroupDialog({ mode: "create", name: "" })}>
+          <Icon name="layers" size={15} />
+          New Group
         </button>
         <button type="button" disabled={busy || credentials.length === 0} onClick={testAllKeys}>
           Test all keys
@@ -421,145 +519,253 @@ export function AccountsView({
         </button>
       </div>
 
-      {grouped.length === 0 ? <Empty>No accounts match this search.</Empty> : null}
+      {filteredGroups.length === 0 ? <Empty>No groups or keys match this search.</Empty> : null}
 
-      {grouped.map(({ owner, buckets: ownerBuckets }) => (
-        <section key={owner.id} className="owner">
-          <div className="row">
-            <h3>{owner.name}</h3>
-            <Badge>{owner.kind === "org_pool" ? "Org pool" : "Individual"}</Badge>
-            {owner.institutional_approval_ref ? <Badge tone="info">{owner.institutional_approval_ref}</Badge> : null}
-          </div>
-          {ownerBuckets.map(({ bucket, accounts: accts }) => (
-            <div key={bucket.id} className="stack owner-group">
-              <h4>
-                {bucket.name || bucketLabel(bucket.bucket_key)}
-              </h4>
-              {accts.length === 0 ? (
-                <p className="muted">
-                  {bucket.bucket_key === "commercial_cloud" || bucket.bucket_key === "tamus_hosted"
-                    ? "No account configured for this budget yet. One TAMU API key covers both Commercial Cloud and TAMUS Hosted — use Add API Key to set up both budgets with the same key."
-                    : "No accounts in this budget."}
-                </p>
+      {filteredGroups.map((group) => {
+        const isDef = isDefaultGroup(group.owner);
+        const maskedKey = group.local_key_masked || (group.has_local_key ? "tmx_local_••••••••" : "not generated");
+        return (
+          <section key={group.owner.id} className="card stack group-card keys" data-testid={`group-${group.owner.id}`}>
+            <div className="row">
+              <Icon name="layers" size={18} />
+              <h3>{group.owner.name}</h3>
+              <Badge>{group.keys.length} {group.keys.length === 1 ? "key" : "keys"}</Badge>
+              <Badge tone={poolingEnabled ? "warn" : "info"}>
+                {poolingEnabled ? "Auto-pooling" : "Single active key"}
+              </Badge>
+              {group.owner.institutional_approval_ref ? (
+                <Badge tone="info">{group.owner.institutional_approval_ref}</Badge>
               ) : null}
-              {accts.map((acct) => {
-                const keys = credentials.filter((c) => c.account_id === acct.id).sort((a, b) => a.priority - b.priority);
-                return (
-                  <article key={acct.id} className="card keys">
-                    <div className="row">
-                      <strong>{acct.name}</strong>
-                      <Badge tone={acct.enabled ? "ok" : "default"}>{acct.enabled ? "enabled" : "paused"}</Badge>
-                      <span className="muted">
-                        priority {acct.priority} · weight {acct.weight} · concurrency {acct.max_concurrency}
-                      </span>
-                      <span className="spacer" />
-                      <button type="button" onClick={() => setEditing({ ...acct })}>
-                        Rename / edit
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => run(() => bridge.UpsertAccount({ ...acct, enabled: !acct.enabled }).then(() => undefined), acct.enabled ? "Account paused" : "Account enabled")}
-                      >
-                        {acct.enabled ? "Pause" : "Enable"}
-                      </button>
-                      <button type="button" onClick={() => { setSecretFor({ accountId: acct.id }); setAlias(""); setSecret(""); }}>
-                        Add key
-                      </button>
-                      <button type="button" className="danger" onClick={() => setRemove({ kind: "account", id: acct.id, name: acct.name })}>
-                        Remove
-                      </button>
-                    </div>
-                    <p className="muted">
-                      {acct.provider_type} · {acct.base_url}
-                      {acct.allowed_models?.length ? ` · allowlist ${acct.allowed_models.join(", ")}` : " · discovered models in this budget"}
-                    </p>
-                    {keys.length === 0 ? <Empty>No keys on this account.</Empty> : null}
-                    <div className="table-wrap">
-                      <table>
-                        <thead>
-                          <tr>
-                            <th>Alias</th>
-                            <th>Health</th>
-                            <th>Last used</th>
-                            <th>Last tested</th>
-                            <th>Secret</th>
-                            <th>Actions</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {keys.map((c) => (
-                            <tr key={c.id}>
-                              <td>
-                                <div>{c.alias}</div>
-                                <div className="muted" style={{ fontSize: 12 }}>
-                                  {c.id}
-                                </div>
-                              </td>
-                              <td>
-                                <div className="row">
-                                  <Badge tone={healthTone(c.state)}>{c.state}</Badge>
-                                  {c.last_error_code ? <Badge tone="warn">{c.last_error_code}</Badge> : null}
-                                </div>
-                              </td>
-                              <td>{c.last_used_at ? `${relativeTime(c.last_used_at)} (${formatDateTime(c.last_used_at)})` : "never"}</td>
-                              <td>{c.last_tested_at ? formatDateTime(c.last_tested_at) : "never"}</td>
-                              <td className="secret-mask">{c.has_secret ? "•••••••• saved in OS vault" : "no secret"}</td>
-                              <td>
-                                <div className="row">
-                                  <button type="button" disabled={busy} onClick={() => run(async () => { const r = await bridge.TestCredential(c.id); onToast(r.ok ? "success" : "error", r.ok ? `Key ${c.alias} ok (${r.latency_ms} ms)` : r.error || "test failed"); })}>
-                                    Test
-                                  </button>
-                                  <button type="button" onClick={() => { setSecretFor({ accountId: acct.id, cred: c }); setAlias(c.alias); setSecret(""); }}>
-                                    Replace
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={busy}
-                                    onClick={() =>
-                                      run(
-                                        () => bridge.UpsertCredential({ id: c.id, account_id: c.account_id, alias: c.alias, priority: c.priority, enabled: !c.enabled }).then(() => undefined),
-                                        c.enabled ? "Key paused" : "Key enabled",
-                                      )
-                                    }
-                                  >
-                                    {c.enabled ? "Pause" : "Enable"}
-                                  </button>
-                                  <button type="button" disabled={busy} onClick={() => reorder(c, -1)}>
-                                    Up
-                                  </button>
-                                  <button type="button" disabled={busy} onClick={() => reorder(c, 1)}>
-                                    Down
-                                  </button>
-                                  <button type="button" className="danger" onClick={() => setRemove({ kind: "credential", id: c.id, name: c.alias })}>
-                                    Remove
-                                  </button>
-                                </div>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </article>
-                );
-              })}
+              <span className="spacer" />
+              <button type="button" className="primary" onClick={() => openQuickAdd(group.owner.id)}>
+                <Icon name="plus" size={14} />
+                Add Key
+              </button>
+              <div className="actions-row">
+                <IconActionButton
+                  icon="sliders"
+                  label="Edit group limits"
+                  onClick={() => openLimitsDialog(group)}
+                />
+                <IconActionButton
+                  icon="edit"
+                  label={`Rename ${group.owner.name}`}
+                  onClick={() => setGroupDialog({ mode: "rename", owner: group.owner, name: group.owner.name })}
+                />
+                {!isDef ? (
+                  <IconActionButton
+                    icon="trash"
+                    label={`Delete ${group.owner.name}`}
+                    danger
+                    tooltipAlign="end"
+                    onClick={() => setDeleteGroup(group.owner)}
+                  />
+                ) : null}
+              </div>
             </div>
-          ))}
-        </section>
-      ))}
+
+            <div className="group-local-key">
+              <Icon name="key" size={15} />
+              <span className="muted">Local API key:</span>
+              <code>{maskedKey}</code>
+              <span className="spacer" />
+              <button
+                type="button"
+                onClick={() => {
+                  if (isDef && !propGroups?.length && !status?.groups?.length) {
+                    onCopyKey();
+                  } else {
+                    setCopyGroupKey(group);
+                  }
+                }}
+              >
+                <Icon name="copy" size={14} />
+                Copy Local Key
+              </button>
+              <IconActionButton
+                icon="rotate"
+                label={`Rotate local key for ${group.owner.name}`}
+                tooltipAlign="end"
+                onClick={() => setRotateGroupKey(group)}
+              />
+            </div>
+
+            <div className="group-pool-strip">
+              <PoolStripItem
+                name="Commercial Cloud"
+                observed={group.commercial.observed_spend_microusd}
+                limit={group.commercial.daily_limit_microusd}
+                warning={group.commercial.warning_triggered}
+                stopped={group.commercial.hard_stopped}
+                healthy={group.commercial.keys_healthy}
+                total={group.commercial.keys_total}
+              />
+              <PoolStripItem
+                name="TAMUS Hosted"
+                observed={group.hosted.observed_spend_microusd}
+                limit={group.hosted.daily_limit_microusd}
+                warning={group.hosted.warning_triggered}
+                stopped={group.hosted.hard_stopped}
+                healthy={group.hosted.keys_healthy}
+                total={group.hosted.keys_total}
+              />
+            </div>
+
+            {group.keys.length === 0 ? (
+              <Empty>No TAMU API keys in {group.owner.name} yet. Click Add Key to add one.</Empty>
+            ) : (
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Alias</th>
+                      <th>Status</th>
+                      <th>Commercial ($20)</th>
+                      <th>TAMUS Hosted ($100)</th>
+                      <th>Last used / tested</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {group.keys.map((item, idx) => {
+                      const c = item.credential;
+                      const isActiveKey = item.is_active && !poolingEnabled;
+                      return (
+                        <tr key={c.id} data-testid={`key-row-${c.id}`}>
+                          <td>
+                            <div className="row" style={{ gap: 6 }}>
+                              <strong>{c.alias}</strong>
+                              {isActiveKey ? <Badge tone="ok">Active</Badge> : null}
+                            </div>
+                            <div className="muted" style={{ fontSize: 11.5 }}>
+                              {c.id}
+                            </div>
+                          </td>
+                          <td>
+                            <StatusCell item={item} now={now} poolingEnabled={poolingEnabled} />
+                          </td>
+                          <td>
+                            <MiniMeter label={`${c.alias} Commercial`} bucket={item.commercial} defaultLimitMicro={20_000_000} />
+                          </td>
+                          <td>
+                            <MiniMeter label={`${c.alias} TAMUS Hosted`} bucket={item.hosted} defaultLimitMicro={100_000_000} />
+                          </td>
+                          <td>
+                            <div className="small">{c.last_used_at ? relativeTime(c.last_used_at) : "never used"}</div>
+                            <div className="muted" style={{ fontSize: 11.5 }}>
+                              {c.last_tested_at ? `tested ${formatDateTime(c.last_tested_at)}` : "never tested"}
+                            </div>
+                          </td>
+                          <td>
+                            <div className="actions-row">
+                              {!poolingEnabled ? (
+                                <IconActionButton
+                                  icon={item.is_active ? "check" : "star"}
+                                  label={item.is_active ? `Active key (${c.alias})` : `Set active key`}
+                                  active={item.is_active}
+                                  disabled={busy || item.is_active}
+                                  onClick={() =>
+                                    run(
+                                      () => bridge.SetGroupActiveKey(group.owner.id, c.id),
+                                      `Active key set to ${c.alias}`,
+                                    )
+                                  }
+                                />
+                              ) : null}
+                              <IconActionButton
+                                icon="bolt"
+                                label="Test key"
+                                disabled={busy}
+                                onClick={() =>
+                                  run(async () => {
+                                    const r = await bridge.TestCredential(c.id);
+                                    onToast(
+                                      r.ok ? "success" : "error",
+                                      r.ok ? `Key ${c.alias} ok (${r.latency_ms} ms)` : r.error || "Test failed",
+                                    );
+                                  })
+                                }
+                              />
+                              <IconActionButton
+                                icon="key"
+                                label="Replace secret"
+                                disabled={busy}
+                                onClick={() => {
+                                  setSecretFor({ cred: c });
+                                  setAlias(c.alias);
+                                  setSecret("");
+                                }}
+                              />
+                              <IconActionButton
+                                icon={c.enabled ? "pause" : "play"}
+                                label={c.enabled ? "Pause key" : "Enable key"}
+                                disabled={busy}
+                                onClick={() =>
+                                  run(
+                                    () =>
+                                      bridge
+                                        .UpsertCredential({
+                                          id: c.id,
+                                          account_id: c.account_id,
+                                          alias: c.alias,
+                                          priority: c.priority,
+                                          enabled: !c.enabled,
+                                        })
+                                        .then(() => undefined),
+                                    c.enabled ? "Key paused" : "Key enabled",
+                                  )
+                                }
+                              />
+                              <IconActionButton
+                                icon="chevronUp"
+                                label="Move up"
+                                disabled={busy || idx === 0}
+                                onClick={() => reorder(group, c, -1)}
+                              />
+                              <IconActionButton
+                                icon="chevronDown"
+                                label="Move down"
+                                disabled={busy || idx === group.keys.length - 1}
+                                onClick={() => reorder(group, c, 1)}
+                              />
+                              <IconActionButton
+                                icon="trash"
+                                label="Remove key locally"
+                                danger
+                                tooltipAlign="end"
+                                disabled={busy}
+                                onClick={() => setRemoveCred(c)}
+                              />
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        );
+      })}
 
       <section className="card" data-testid="local-gateway-key">
-        <h3>Local Gateway Key</h3>
+        <h3>Default Local Gateway Key</h3>
         <p className="muted">
-          Endpoint <strong>{status?.inference_url || "http://127.0.0.1:4000/v1"}</strong> · Vault {status?.vault_backend || "OS vault"}. Use this local
-          key (never your upstream TAMU key) when connecting IDEs.
+          Endpoint <strong>{status?.inference_url || "http://127.0.0.1:4000/v1"}</strong> · Vault {status?.vault_backend || "OS vault"}. Use your
+          group&apos;s local key (never your upstream TAMU key) when connecting IDEs.
         </p>
         <div className="row">
           <button type="button" onClick={onCopyKey}>
             Copy Local Key
           </button>
-          <button type="button" onClick={() => setConfirmLocalRotate(true)}>
+          <button
+            type="button"
+            onClick={() => {
+              const def = allGroups[0];
+              if (def) setRotateGroupKey(def);
+            }}
+          >
             Rotate Local Key
           </button>
         </div>
@@ -567,7 +773,7 @@ export function AccountsView({
 
       {quickOpen ? (
         <ConfirmDialog
-          title="Quick Add API Key"
+          title="Add API Key"
           confirmLabel="Save API Key"
           onCancel={() => {
             setQuickSecret("");
@@ -577,61 +783,18 @@ export function AccountsView({
         >
           <p className="muted">
             One TAMU API key gives access to both <strong>Commercial Cloud</strong> ($20/day) and <strong>TAMUS Hosted</strong> ($100/day)
-            allowances. TamuMux creates one account per bucket so it can track and enforce each daily budget separately. Keys are stored strictly in
-            your OS credential vault and are never displayed again after saving.
+            allowances. TamuMux stores keys strictly in your OS credential vault and never displays them again after saving.
           </p>
           <label>
-            Account or new preset
-            <select value={quickTarget} onChange={(e) => setQuickTarget(e.target.value)}>
-              <option value={PRESET_BOTH}>+ New TAMU key (Commercial Cloud $20/day + TAMUS Hosted $100/day)</option>
-              {poolingEnabled ? (
-                <option value={PRESET_NEW_POOLED_OWNER}>+ Add another TAMU account to pool (new owner + separate $20/$100 budgets)</option>
-              ) : null}
-              {accounts.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.name} ({a.provider_type})
+            Group
+            <select value={quickGroupId} onChange={(e) => setQuickGroupId(e.target.value)}>
+              {allGroups.map((g) => (
+                <option key={g.owner.id} value={g.owner.id}>
+                  {g.owner.name}
                 </option>
               ))}
-              <option value={PRESET_COMMERCIAL}>+ New TAMU Commercial Cloud only ($20/day)</option>
-              <option value={PRESET_HOSTED}>+ New TAMU Hosted only ($100/day)</option>
             </select>
           </label>
-          {quickTarget === PRESET_NEW_POOLED_OWNER ? (
-            <>
-              <p className="muted">
-                Creates a new individual owner with separate Commercial Cloud ($20/day) and TAMUS Hosted ($100/day) budgets, creates TAMU Commercial
-                and TAMU Hosted accounts under it, and saves this key to both in the OS vault.
-              </p>
-              <label>
-                Profile / Owner name
-                <input
-                  value={quickOwnerName}
-                  onChange={(e) => setQuickOwnerName(e.target.value)}
-                  placeholder={`Account ${nextPoolIndex}`}
-                  autoComplete="off"
-                />
-              </label>
-            </>
-          ) : null}
-          {quickTarget === PRESET_BOTH ? (
-            <p className="muted">
-              {existingCommercial && existingHosted
-                ? `Saves this key to your existing ${existingCommercial.name} and ${existingHosted.name} accounts.`
-                : existingCommercial || existingHosted
-                  ? `Reuses ${existingCommercial ? existingCommercial.name : existingHosted!.name}, creates ${existingCommercial ? "TAMU Hosted" : "TAMU Commercial"}, and saves this key to both.`
-                  : "Creates TAMU Commercial and TAMU Hosted accounts and saves this key to both."}
-            </p>
-          ) : null}
-          {quickTarget === PRESET_COMMERCIAL || quickTarget === PRESET_HOSTED ? (
-            <label>
-              Account name
-              <input
-                value={quickName}
-                onChange={(e) => setQuickName(e.target.value)}
-                placeholder={quickTarget === PRESET_COMMERCIAL ? "TAMU Commercial" : "TAMU Hosted"}
-              />
-            </label>
-          ) : null}
           <label>
             Key alias
             <input value={quickAlias} onChange={(e) => setQuickAlias(e.target.value)} autoComplete="off" />
@@ -653,150 +816,132 @@ export function AccountsView({
         </ConfirmDialog>
       ) : null}
 
-      {editing ? (
+      {groupDialog ? (
         <ConfirmDialog
-          title={editing.id ? "Edit account" : "Add account"}
-          confirmLabel="Save account"
-          onCancel={() => {
-            setEditing(null);
-            setInlineKeyAlias("");
-            setInlineKeySecret("");
-          }}
-          onConfirm={saveAccount}
+          title={groupDialog.mode === "create" ? "New Group / Pool" : `Rename ${groupDialog.owner?.name}`}
+          confirmLabel={groupDialog.mode === "create" ? "Create group" : "Save name"}
+          onCancel={() => setGroupDialog(null)}
+          onConfirm={saveGroup}
         >
+          <p className="muted">
+            Each group has its own isolated local API key, active TAMU key, and dual Commercial Cloud ($20/day) / TAMUS Hosted ($100/day) tracking.
+          </p>
           <label>
-            Name
-            <input value={editing.name} onChange={(e) => setEditing({ ...editing, name: e.target.value })} />
-          </label>
-          <label>
-            Owner
-            <select value={editing.owner_id} onChange={(e) => setEditing({
-              ...editing, owner_id: e.target.value,
-              budget_bucket_id: buckets.find((b) => b.bucket.owner_id === e.target.value)?.bucket.id ?? "",
-            })}>
-              {owners.map((o) => (
-                <option key={o.id} value={o.id}>
-                  {o.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Budget bucket
-            <select value={editing.budget_bucket_id} onChange={(e) => setEditing({ ...editing, budget_bucket_id: e.target.value })}>
-              {buckets
-                .filter((b) => b.bucket.owner_id === editing.owner_id)
-                .map((b) => (
-                  <option key={b.bucket.id} value={b.bucket.id}>
-                    {b.bucket.name}
-                  </option>
-                ))}
-            </select>
-          </label>
-          <label>
-            Base URL
-            <input value={editing.base_url} readOnly />
-          </label>
-          <div className="grid three">
-            <label>
-              Priority
-              <input type="number" min={0} value={editing.priority} onChange={(e) => setEditing({ ...editing, priority: Number(e.target.value) })} />
-            </label>
-            <label>
-              Weight
-              <input type="number" min={1} value={editing.weight} onChange={(e) => setEditing({ ...editing, weight: Number(e.target.value) })} />
-            </label>
-            <label>
-              Max concurrency
-              <input
-                type="number"
-                min={0}
-                value={editing.max_concurrency}
-                onChange={(e) => setEditing({ ...editing, max_concurrency: Number(e.target.value) })}
-              />
-            </label>
-          </div>
-          <div className="grid two">
-            <label className="inline">
-              <input
-                type="checkbox"
-                checked={editing.supports_tools}
-                onChange={(e) => setEditing({ ...editing, supports_tools: e.target.checked })}
-              />
-              Supports tool calls
-            </label>
-            <label className="inline">
-              <input
-                type="checkbox"
-                checked={editing.supports_responses}
-                onChange={(e) => setEditing({ ...editing, supports_responses: e.target.checked })}
-              />
-              Supports /v1/responses
-            </label>
-            <label className="inline">
-              <input
-                type="checkbox"
-                checked={editing.supports_streaming}
-                onChange={(e) => setEditing({ ...editing, supports_streaming: e.target.checked })}
-              />
-              Supports streaming
-            </label>
-            <label className="inline">
-              <input
-                type="checkbox"
-                checked={editing.fallback_eligible}
-                onChange={(e) => setEditing({ ...editing, fallback_eligible: e.target.checked })}
-              />
-              Fallback eligible
-            </label>
-          </div>
-          <label>
-            Model allowlist (comma separated, empty = all)
+            Group name
             <input
-              value={(editing.allowed_models ?? []).join(", ")}
-              onChange={(e) =>
-                setEditing({
-                  ...editing,
-                  allowed_models: e.target.value
-                    .split(",")
-                    .map((s) => s.trim())
-                    .filter(Boolean),
-                })
-              }
+              value={groupDialog.name}
+              onChange={(e) => setGroupDialog({ ...groupDialog, name: e.target.value })}
+              placeholder="e.g. Work Pool"
+              autoComplete="off"
             />
           </label>
-          {!editing.id ? (
-            <div className="stack" style={{ marginTop: 8 }}>
-              <h4>Optional API Key</h4>
-              <label>
-                Key alias
-                <input value={inlineKeyAlias} onChange={(e) => setInlineKeyAlias(e.target.value)} autoComplete="off" placeholder="tamu-primary" />
-              </label>
-              <label>
-                API key secret
-                <input
-                  type="password"
-                  value={inlineKeySecret}
-                  onChange={(e) => setInlineKeySecret(e.target.value)}
-                  autoComplete="new-password"
-                  placeholder="Optional — paste upstream key to save immediately"
-                />
-              </label>
-            </div>
-          ) : null}
         </ConfirmDialog>
       ) : null}
 
-      {confirmLocalRotate ? (
+      {limitsDialog ? (
         <ConfirmDialog
-          title="Rotate local gateway key?"
+          title={`Edit limits: ${limitsDialog.group.owner.name}`}
+          confirmLabel="Save limits"
+          onCancel={() => setLimitsDialog(null)}
+          onConfirm={saveLimits}
+        >
+          <p className="muted">
+            Updates daily budget limits, alert threshold, and opt-in hard cap behavior for all keys in{" "}
+            <strong>{limitsDialog.group.owner.name}</strong>.
+          </p>
+          <label>
+            Commercial daily limit ($)
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              value={limitsDialog.commercial}
+              onChange={(e) => setLimitsDialog({ ...limitsDialog, commercial: e.target.value })}
+            />
+          </label>
+          <label>
+            TAMUS Hosted daily limit ($)
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              value={limitsDialog.hosted}
+              onChange={(e) => setLimitsDialog({ ...limitsDialog, hosted: e.target.value })}
+            />
+          </label>
+          <label>
+            Alert threshold (%)
+            <input
+              type="number"
+              min="0"
+              max="100"
+              step="1"
+              value={limitsDialog.warnPct}
+              onChange={(e) => setLimitsDialog({ ...limitsDialog, warnPct: e.target.value })}
+            />
+          </label>
+          <label className="inline">
+            <input
+              type="checkbox"
+              checked={limitsDialog.hardCap}
+              onChange={(e) => setLimitsDialog({ ...limitsDialog, hardCap: e.target.checked })}
+            />
+            Opt-in hard cap (stop routing when limit reached)
+          </label>
+        </ConfirmDialog>
+      ) : null}
+
+      {deleteGroup ? (
+        <ConfirmDialog
+          title={`Delete group ${deleteGroup.name}?`}
+          confirmLabel="Delete group"
+          danger
+          onCancel={() => setDeleteGroup(null)}
+          onConfirm={() => {
+            const target = deleteGroup;
+            setDeleteGroup(null);
+            void run(() => bridge.DeleteGroup(target.id), `Group "${target.name}" deleted`);
+          }}
+        >
+          <p>
+            This deletes the group <strong>{deleteGroup.name}</strong> and removes its keys from TamuMux and the local OS vault. It does{" "}
+            <strong>not</strong> revoke keys at TAMU.
+          </p>
+        </ConfirmDialog>
+      ) : null}
+
+      {copyGroupKey ? (
+        <ConfirmDialog
+          title={`Copy local key for ${copyGroupKey.owner.name}?`}
+          confirmLabel="Copy key to clipboard"
+          onCancel={() => setCopyGroupKey(null)}
+          onConfirm={() => {
+            const target = copyGroupKey;
+            setCopyGroupKey(null);
+            void bridge
+              .GetGroupLocalKey(target.owner.id, true)
+              .then((res) => onToast("success", `Local key copied for ${target.owner.name} (${res.masked}).`))
+              .catch((e) => onToast("error", toError(e).message));
+          }}
+        >
+          <p>
+            Copying this group&apos;s local key is a deliberate action. Requests using it route only to keys in{" "}
+            <strong>{copyGroupKey.owner.name}</strong>. The full key goes to the OS clipboard and is never shown here.
+          </p>
+        </ConfirmDialog>
+      ) : null}
+
+      {rotateGroupKey ? (
+        <ConfirmDialog
+          title={`Rotate local key for ${rotateGroupKey.owner.name}?`}
           confirmLabel="Rotate key"
           danger
-          onCancel={() => setConfirmLocalRotate(false)}
+          onCancel={() => setRotateGroupKey(null)}
           onConfirm={() => {
-            setConfirmLocalRotate(false);
+            const target = rotateGroupKey;
+            setRotateGroupKey(null);
             void run(async () => {
-              const res = await bridge.RotateLocalKey(true);
+              const res = await bridge.RotateGroupLocalKey(target.owner.id, true);
               if (res.copied) {
                 onToast("warning", `Local key rotated and copied (${res.masked}). Update connected IDE clients.`);
               } else {
@@ -805,28 +950,37 @@ export function AccountsView({
             });
           }}
         >
-          <p>Rotating invalidates the current local bearer key. Connected clients (OpenCode, Continue, Cline) will need the new key.</p>
+          <p>
+            Rotating invalidates the current local bearer key for <strong>{rotateGroupKey.owner.name}</strong>. Connected clients using this group
+            will need the new key.
+          </p>
         </ConfirmDialog>
       ) : null}
 
       {secretFor ? (
         <ConfirmDialog
-          title={secretFor.cred ? `Replace key ${secretFor.cred.alias}` : "Add key"}
-          confirmLabel={secretFor.cred ? "Replace secret" : "Save key"}
+          title={`Replace key ${secretFor.cred.alias}`}
+          confirmLabel="Replace secret"
           onCancel={() => {
             setSecret("");
             setSecretFor(null);
           }}
           onConfirm={saveSecret}
         >
-          <p className="muted">Saved upstream secrets are never shown again. Enter a new secret only when adding or replacing a key.</p>
+          <p className="muted">Saved upstream secrets are never shown again. Enter a new secret only when replacing a key.</p>
           <label>
             Alias
             <input value={alias} onChange={(e) => setAlias(e.target.value)} autoComplete="off" />
           </label>
           <label>
             Secret
-            <input type="password" value={secret} onChange={(e) => setSecret(e.target.value)} autoComplete="new-password" placeholder={secretFor.cred ? "Leave blank to keep the saved secret" : "Paste upstream API key"} />
+            <input
+              type="password"
+              value={secret}
+              onChange={(e) => setSecret(e.target.value)}
+              autoComplete="new-password"
+              placeholder="Leave blank to keep the saved secret"
+            />
           </label>
         </ConfirmDialog>
       ) : null}
@@ -848,30 +1002,27 @@ export function AccountsView({
             complying with institutional policies.
           </p>
           <p className="muted">
-            When enabled, TamuMux routes and load-balances simultaneously across all enabled accounts, buckets, and keys (including across multiple
-            owners), and automatically swaps to another pooled account if one hits a rate limit or daily quota.
+            When enabled, TamuMux automatically routes and fails over across enabled TAMU keys within each group when a key hits rate limiting, API
+            errors, or a daily budget limit.
           </p>
         </ConfirmDialog>
       ) : null}
 
-      {remove ? (
+      {removeCred ? (
         <ConfirmDialog
-          title={`Remove ${remove.name} locally?`}
+          title={`Remove ${removeCred.alias} locally?`}
           confirmLabel="Remove locally"
           danger
-          onCancel={() => setRemove(null)}
+          onCancel={() => setRemoveCred(null)}
           onConfirm={() => {
-            const target = remove;
-            setRemove(null);
-            void run(
-              () => (target.kind === "account" ? bridge.DeleteAccount(target.id) : bridge.DeleteCredential(target.id)),
-              `${target.name} removed from TamuMux`,
-            );
+            const target = removeCred;
+            setRemoveCred(null);
+            void run(() => bridge.DeleteCredential(target.id), `${target.alias} removed from TamuMux`);
           }}
         >
           <p>
-            This removes the {remove.kind} from TamuMux and the local OS vault only. It does <strong>not</strong> revoke the key at TAMU or any
-            upstream provider. Revoke compromised keys in the provider console separately.
+            This removes <strong>{removeCred.alias}</strong> from TamuMux and the local OS vault only. It does <strong>not</strong> revoke the key
+            at TAMU or any upstream provider. Revoke compromised keys in the provider console separately.
           </p>
         </ConfirmDialog>
       ) : null}

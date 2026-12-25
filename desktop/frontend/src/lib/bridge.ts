@@ -3,6 +3,8 @@
 // install a driver via setBridge() — see mockBridge.ts.
 import type {
   Account,
+  AddGroupKeyRequest,
+  AddGroupKeyResult,
   AuditEvent,
   BalanceSnapshot,
   BucketStatus,
@@ -13,6 +15,7 @@ import type {
   DesktopInfo,
   DoctorReport,
   ExportResult,
+  GroupLimitsUpdate,
   IntegrationActionRequest,
   IntegrationActionResult,
   IntegrationStatus,
@@ -21,6 +24,7 @@ import type {
   ModelPrice,
   Notice,
   Owner,
+  PoolGroupSummary,
   PricingCatalogStatus,
   RequestRecord,
   RoutingPolicy,
@@ -63,6 +67,15 @@ export interface AppMethods {
   CopyEndpointURL(): Promise<string>;
   CopyAnthropicURL(): Promise<string>;
   RunDoctor(): Promise<DoctorReport>;
+  // groups / pools & keys
+  ListGroups(): Promise<PoolGroupSummary[]>;
+  SaveGroup(o: Owner): Promise<PoolGroupSummary>;
+  DeleteGroup(id: string): Promise<void>;
+  GetGroupLocalKey(groupID: string, confirm: boolean): Promise<LocalKeyResult>;
+  RotateGroupLocalKey(groupID: string, confirm: boolean): Promise<LocalKeyResult>;
+  SetGroupActiveKey(groupID: string, credID: string): Promise<void>;
+  AddGroupKey(groupID: string, req: AddGroupKeyRequest): Promise<AddGroupKeyResult>;
+  UpdateGroupLimits(groupID: string, req: GroupLimitsUpdate): Promise<void>;
   // accounts & keys
   ListOwners(): Promise<Owner[]>;
   CreateOwner(o: Owner): Promise<Owner>;
@@ -119,6 +132,8 @@ export const METHOD_NAMES: (keyof AppMethods)[] = [
   "StopServiceAndQuit", "SetWindowTheme", "OpenExternalURL", "CopyText",
   "GetStatus", "StartService", "StopService", "GetSettings", "UpdateSettings", "GetLocalKey",
   "RotateLocalKey", "CopyEndpointURL", "CopyAnthropicURL", "RunDoctor",
+  "ListGroups", "SaveGroup", "DeleteGroup", "GetGroupLocalKey", "RotateGroupLocalKey",
+  "SetGroupActiveKey", "AddGroupKey", "UpdateGroupLimits",
   "ListOwners", "CreateOwner", "ListBuckets", "UpsertBucket", "ListAccounts", "UpsertAccount",
   "DeleteAccount", "ListCredentials", "UpsertCredential", "DeleteCredential", "TestCredential",
   "GetRoutingPolicy", "UpdateRoutingPolicy", "SimulateRoute", "ListModels", "ListModelPrices",

@@ -329,3 +329,138 @@ func TestFetchRemoteCatalogAndThreeTierPrecedence(t *testing.T) {
 		t.Fatalf("expected prefixed synced gpt-5 not to match gpt-5.5-mini, got %+v", p)
 	}
 }
+
+func TestClassifyModelBucketHostedAndCommercial(t *testing.T) {
+	hosted := []string{
+		"meta-models/Muse-Glimmer-30B",
+		"mistralai/Mistral-Medium-3.5-128B",
+		"nvidia/NVIDIA-Nemotron-3-Super-120B-A12B",
+		"ornith-ai/Ornith-1.5-397B",
+		"poolside/Laguna-S-2.1",
+		"TAMU: Study Mode",
+		"google/gemma-4-31B-it",
+		"google/embeddinggemma-300m",
+		"llama-3.3-70b",
+		"deepseek-r1",
+		"qwen3-32b",
+		"gpt-oss-120b",
+	}
+	for _, id := range hosted {
+		if got := ClassifyModelBucket(id, nil, nil); got != api.BucketTAMUSHosted {
+			t.Errorf("ClassifyModelBucket(%q) = %q, want %q", id, got, api.BucketTAMUSHosted)
+		}
+	}
+
+	commercial := []string{
+		"claude-opus-5-5",
+		"protected.claude-opus-5-5",
+		"anthropic.claude-opus-5-5",
+		"claude-sonnet-5-5",
+		"gpt-5.5",
+		"protected.gpt-5.4-mini",
+		"gpt-6.3-astra",
+		"o3",
+		"o3-mini",
+		"gemini-4-neon",
+		"gpt-image-2",
+		"text-embedding-3-small",
+	}
+	for _, id := range commercial {
+		if got := ClassifyModelBucket(id, nil, nil); got != api.BucketCommercialCloud {
+			t.Errorf("ClassifyModelBucket(%q) = %q, want %q", id, got, api.BucketCommercialCloud)
+		}
+	}
+
+	for _, id := range []string{"", "   ", "custom-internal-model"} {
+		if got := ClassifyModelBucket(id, nil, nil); got != api.BucketUnknown {
+			t.Errorf("ClassifyModelBucket(%q) = %q, want %q", id, got, api.BucketUnknown)
+		}
+	}
+
+	// Unpriced hosted models stay unknown for cost lookup but still classify.
+	for _, unknown := range []string{"ornith-ai/Ornith-1.5-397B", "google/embeddinggemma-300m"} {
+		if p := LookupDefaultPrice(unknown, api.BucketTAMUSHosted); p != nil {
+			t.Errorf("LookupDefaultPrice(%q) = %+v, want nil", unknown, p)
+		}
+		if got := ClassifyModelBucket(unknown, nil, nil); got != api.BucketTAMUSHosted {
+			t.Errorf("ClassifyModelBucket(%q) = %q, want %q", unknown, got, api.BucketTAMUSHosted)
+		}
+	}
+}
+
+func TestClassifyModelBucketPrecedence(t *testing.T) {
+	user := []api.ModelPrice{{
+		ModelID:   "claude-opus-5-5",
+		BucketKey: api.BucketTAMUSHosted,
+	}}
+	synced := []api.ModelPrice{{
+		ModelID:   "claude-opus-5-5",
+		BucketKey: api.BucketCommercialCloud,
+	}}
+	if got := ClassifyModelBucket("claude-opus-5-5", user, synced); got != api.BucketTAMUSHosted {
+		t.Fatalf("user override = %q, want %q", got, api.BucketTAMUSHosted)
+	}
+
+	if got := ClassifyModelBucket("CLAUDE-OPUS-5-5", user, synced); got != api.BucketTAMUSHosted {
+		t.Fatalf("case-insensitive user override = %q, want %q", got, api.BucketTAMUSHosted)
+	}
+
+	normalizedUser := []api.ModelPrice{{
+		ModelID:   "openai/gpt-5.5",
+		BucketKey: api.BucketTAMUSHosted,
+	}}
+	if got := ClassifyModelBucket("gpt-5.5", normalizedUser, nil); got != api.BucketTAMUSHosted {
+		t.Fatalf("normalized user override = %q, want %q", got, api.BucketTAMUSHosted)
+	}
+
+	unknownUser := []api.ModelPrice{{
+		ModelID:   "claude-opus-5-5",
+		BucketKey: api.BucketUnknown,
+	}}
+	if got := ClassifyModelBucket("claude-opus-5-5", unknownUser, synced); got != api.BucketCommercialCloud {
+		t.Fatalf("unknown user bucket should fall through to synced, got %q", got)
+	}
+
+	syncedHosted := []api.ModelPrice{{
+		ModelID:   "claude-opus-5-5",
+		BucketKey: api.BucketTAMUSHosted,
+	}}
+	if got := ClassifyModelBucket("claude-opus-5-5", nil, syncedHosted); got != api.BucketTAMUSHosted {
+		t.Fatalf("synced catalog = %q, want %q", got, api.BucketTAMUSHosted)
+	}
+
+	if p := LookupPriceInCatalog(syncedHosted, "claude-opus-5-5", ""); p == nil || p.BucketKey != api.BucketTAMUSHosted {
+		t.Fatalf("LookupPriceInCatalog with empty bucket must preserve catalog BucketKey, got %+v", p)
+	}
+
+	if got := ClassifyModelBucket("claude-opus-5-5", nil, nil); got != api.BucketCommercialCloud {
+		t.Fatalf("embedded catalog = %q, want %q", got, api.BucketCommercialCloud)
+	}
+
+	if got := ClassifyModelBucket("mistral-large", nil, nil); got != api.BucketCommercialCloud {
+		t.Fatalf("embedded mistral-large = %q, want %q (catalog beats family fallback)", got, api.BucketCommercialCloud)
+	}
+
+	syncedUnknown := []api.ModelPrice{{
+		ModelID:   "custom-internal-model",
+		BucketKey: api.BucketUnknown,
+	}}
+	if got := ClassifyModelBucket("custom-internal-model", nil, syncedUnknown); got != api.BucketUnknown {
+		t.Fatalf("unknown synced bucket should fall through to rules, got %q", got)
+	}
+
+	syncedCustom := []api.ModelPrice{{
+		ModelID:   "custom-internal-model",
+		BucketKey: api.BucketCommercialCloud,
+	}}
+	if got := ClassifyModelBucket("custom-internal-model", nil, syncedCustom); got != api.BucketCommercialCloud {
+		t.Fatalf("synced custom model = %q, want %q", got, api.BucketCommercialCloud)
+	}
+
+	if got := ClassifyModelBucket("llama-99-experimental", nil, nil); got != api.BucketTAMUSHosted {
+		t.Fatalf("fallback llama family = %q, want %q", got, api.BucketTAMUSHosted)
+	}
+	if got := ClassifyModelBucket("anthropic/claude-future-preview", nil, nil); got != api.BucketCommercialCloud {
+		t.Fatalf("fallback anthropic prefix = %q, want %q", got, api.BucketCommercialCloud)
+	}
+}
